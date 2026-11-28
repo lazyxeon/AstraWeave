@@ -43,6 +43,7 @@ TESTS = (
     "test_call_checker_reports_a_crash",
     "test_benchmark_alert_gh_pages_publish_paths",
     "test_docs_no_archive_benchmark_dashboard_copy",
+    "test_pages_checker_branch_results",
 )
 
 _CMP = {
