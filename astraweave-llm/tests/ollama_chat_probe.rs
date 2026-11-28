@@ -37,7 +37,7 @@ fn ollama_chat_probe(mode: &str) -> std::process::Output {
     // use the same 4s kill. `run_until` kills at 3s. The 5s and 15s checks are
     // kill limits as well as asserts.
     let exe = probe_exe(env!("CARGO_BIN_EXE_ollama_chat_probe"));
-    let mut child = ReapedChild::spawn(
+    let (mut child, stdout_task, stderr_task) = piped_child(
         std::process::Command::new(&exe)
             .arg(mode)
             .env("OLLAMA_LOW_LATENCY", "1")
@@ -45,24 +45,8 @@ fn ollama_chat_probe(mode: &str) -> std::process::Output {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped()),
     );
-    let mut stdout = child.stdout();
-    let mut stderr = child.stderr();
-    let stdout_task = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut buf).expect("read stdout");
-        buf
-    });
-    let stderr_task = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut stderr, &mut buf).expect("read stderr");
-        buf
-    });
     let status = wait_for_exit(&mut child, std::time::Duration::from_secs(4), mode);
-    std::process::Output {
-        status,
-        stdout: stdout_task.join().expect("stdout thread"),
-        stderr: stderr_task.join().expect("stderr thread"),
-    }
+    joined_output(status, stdout_task, stderr_task)
 }
 
 #[test]
@@ -210,13 +194,23 @@ fn notify(phase: &Option<std::sync::mpsc::Sender<u8>>, value: u8) {
     }
 }
 
+/// How many `Interrupted` reads `read_once` retries before returning.
+///
+/// A timed-out or reset read is not retried. The cap stops a guard that
+/// treats every error as `Interrupted` from spinning for the rest of the suite.
+const READ_ONCE_INTERRUPT_CAP: u32 = 8;
+
 fn read_once<R: std::io::Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    loop {
+    for _ in 0..READ_ONCE_INTERRUPT_CAP {
         match reader.read(buf) {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             other => return other,
         }
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "interrupted read did not complete",
+    ))
 }
 
 fn header_block_end(buf: &[u8]) -> Option<usize> {
@@ -315,34 +309,59 @@ fn read_http_request_from<R: std::io::Read>(reader: &mut R) {
     }
 }
 
-/// Half-close a finished response, then read until the client closes or one read stays silent.
+/// `TcpStream::set_linger` is unstable on 1.89, so this does not set
+/// `SO_LINGER`. A zero linger would abort with RST anyway. Windows sends RST
+/// (`WSAECONNRESET`, os error 10054) when `closesocket` runs with unread data,
+/// and that RST discards the response that was just written. Callers drain the
+/// request before writing, and [`drain_reads`] empties whatever is left before
+/// drop. `TCP_NODELAY` keeps that response from sitting in Nagle's buffer until
+/// the close.
+fn arm_graceful_close(sock: &std::net::TcpStream) {
+    let _ = sock.set_nodelay(true);
+}
+
+/// Read at most `cap` times. A quiet or closed peer stops the loop; a peer
+/// that keeps sending is stopped by `cap` and not by [`MOCK_READ_TIMEOUT`].
+///
+/// `drain_reads_stops_at_exactly_the_read_cap` requires a counting reader to
+/// be read `DRAIN_READ_CAP` times. A one-read ceiling fails that assert.
+fn drain_reads<R: std::io::Read + ?Sized>(reader: &mut R, cap: u32) -> u32 {
+    let mut tmp = [0u8; READ_CHUNK];
+    let mut reads = 0u32;
+    while reads < cap {
+        reads += 1;
+        match read_once(reader, &mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    reads
+}
+
+/// Half-close a finished response, then read until the client closes, one read
+/// stays silent, or [`DRAIN_READ_CAP`] reads have happened.
 ///
 /// `shutdown(Write)` sends FIN after the bytes already written. The returned
 /// thread takes bytes the client still sends, so the socket is not dropped
-/// while those bytes are unread. Windows turns a drop with unread received
-/// data into `WSAECONNRESET`. The read runs off the accept loop: a 404 has to
-/// be able to accept `/api/generate` while the first client is still closing.
-/// Each of those reads uses `MOCK_READ_TIMEOUT`. The caller joins the thread.
-/// The loop also stops after `DRAIN_READ_CAP` reads. A peer that keeps sending
-/// hits that cap before a silent read can sit for `MOCK_READ_TIMEOUT`. A peer
-/// that sends nothing returns on that timeout instead.
+/// while those bytes are unread. The read runs off the accept loop: a 404 has
+/// to be able to accept `/api/generate` while the first client is still closing.
+/// Each blocking read uses `MOCK_READ_TIMEOUT`. The caller joins the thread.
 fn finish_response(mut sock: std::net::TcpStream) -> std::thread::JoinHandle<()> {
+    arm_graceful_close(&sock);
+    // Empty anything already buffered before FIN. Windows sends RST from
+    // closesocket, and some stacks also abort shutdown(SD_SEND), when those
+    // bytes are still unread. The POST body was drained first; this catches a
+    // tail that arrived after that read.
+    let _ = sock.set_nonblocking(true);
+    let _ = drain_reads(&mut sock, DRAIN_READ_CAP);
+    let _ = sock.set_nonblocking(false);
     let _ = sock.shutdown(std::net::Shutdown::Write);
     std::thread::spawn(move || {
         let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
         let _ = sock.set_write_timeout(Some(MOCK_READ_TIMEOUT));
-        let mut tmp = [0u8; READ_CHUNK];
-        let mut reads = 0u32;
-        loop {
-            if reads >= DRAIN_READ_CAP {
-                break;
-            }
-            reads += 1;
-            match read_once(&mut sock, &mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        let _ = drain_reads(&mut sock, DRAIN_READ_CAP);
+        let _ = sock.set_nonblocking(true);
+        let _ = drain_reads(&mut sock, DRAIN_READ_CAP);
     })
 }
 
@@ -442,6 +461,9 @@ fn accept_if(
         return None;
     };
     // A later read or write must not sit in TCP retransmits after the peer is gone.
+    // Nagle plus an abortive close is how a 500 written into the send buffer
+    // disappears on Windows when the POST body is still unread.
+    arm_graceful_close(&sock);
     let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
     let _ = sock.set_write_timeout(Some(MOCK_READ_TIMEOUT));
     if stop() {
@@ -614,12 +636,19 @@ fn wait_for_exit_sharing(
     }
 }
 
-/// `None` means shutdown won or a sender dropped.
+/// Polls of `wait_or_stop` before it returns without a value.
+///
+/// Each empty poll waits 20 ms, so this is 15 s. The half-close test signals
+/// inside that window. A shutdown arm that does not return hits the cap and
+/// leaves the shutdown message queued.
+const WAIT_OR_STOP_POLLS: u32 = 750;
+
+/// `None` means shutdown won, a sender dropped, or the poll cap was reached.
 fn wait_or_stop<T>(
     value: &std::sync::mpsc::Receiver<T>,
     shutdown: &std::sync::mpsc::Receiver<()>,
 ) -> Option<T> {
-    loop {
+    for _ in 0..WAIT_OR_STOP_POLLS {
         match value.try_recv() {
             Ok(item) => return Some(item),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
@@ -631,6 +660,7 @@ fn wait_or_stop<T>(
             }
         }
     }
+    None
 }
 
 fn wait_until_peek(
@@ -761,6 +791,42 @@ fn read_once_retries_a_single_interrupted_read() {
     let n = read_once(&mut reader, &mut buf).expect("read after interrupt");
     assert_eq!(&buf[..n], b"abc");
     assert!(reader.delivered);
+}
+
+struct KindReader {
+    calls: u32,
+    kind: std::io::ErrorKind,
+}
+
+impl std::io::Read for KindReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        Err(std::io::Error::new(self.kind, "kind"))
+    }
+}
+
+#[test]
+fn read_once_returns_a_timed_out_read_without_retrying() {
+    let mut reader = KindReader {
+        calls: 0,
+        kind: std::io::ErrorKind::TimedOut,
+    };
+    let mut buf = [0u8; 4];
+    let err = read_once(&mut reader, &mut buf).expect_err("timeout");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(reader.calls, 1, "a timed-out read was retried");
+}
+
+#[test]
+fn read_once_stops_after_the_interrupt_cap() {
+    let mut reader = KindReader {
+        calls: 0,
+        kind: std::io::ErrorKind::Interrupted,
+    };
+    let mut buf = [0u8; 4];
+    let err = read_once(&mut reader, &mut buf).expect_err("cap");
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(reader.calls, READ_ONCE_INTERRUPT_CAP);
 }
 
 #[test]
@@ -1567,7 +1633,7 @@ fn serve_body(body: Vec<u8>) -> MockServer {
 fn run_complete(addr: std::net::SocketAddr, early_exit: &str) -> std::process::Output {
     let exe = probe_exe(env!("CARGO_BIN_EXE_ollama_chat_probe"));
     let started = std::time::Instant::now();
-    let mut child = ReapedChild::spawn(
+    let (mut child, stdout_task, stderr_task) = piped_child(
         std::process::Command::new(&exe)
             .args(["complete", &format!("http://{addr}")])
             .env("OLLAMA_LOW_LATENCY", "1")
@@ -1578,18 +1644,6 @@ fn run_complete(addr: std::net::SocketAddr, early_exit: &str) -> std::process::O
     );
     // Drain while the child runs. A 64 KiB success fills the pipe and blocks
     // if the parent waits to read until after the child exits.
-    let mut stdout = child.stdout();
-    let mut stderr = child.stderr();
-    let stdout_task = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut buf).expect("read stdout");
-        buf
-    });
-    let stderr_task = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut stderr, &mut buf).expect("read stderr");
-        buf
-    });
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
@@ -1602,11 +1656,7 @@ fn run_complete(addr: std::net::SocketAddr, early_exit: &str) -> std::process::O
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    std::process::Output {
-        status,
-        stdout: stdout_task.join().expect("stdout thread"),
-        stderr: stderr_task.join().expect("stderr thread"),
-    }
+    joined_output(status, stdout_task, stderr_task)
 }
 
 fn serve_oversized_ok() -> MockServer {
@@ -2328,13 +2378,15 @@ fn queued_bytes(sock: &mut std::net::TcpStream) -> Vec<u8> {
 }
 
 fn hang_command() -> std::process::Command {
+    // About 5 s. A deadline that never fires used to sit in `sleep 30` until
+    // the mutant runner's own cap. The child still outlives a zero limit.
     let mut cmd = if cfg!(windows) {
         let mut cmd = std::process::Command::new("ping");
-        cmd.args(["-n", "30", "127.0.0.1"]);
+        cmd.args(["-n", "6", "127.0.0.1"]);
         cmd
     } else {
         let mut cmd = std::process::Command::new("sleep");
-        cmd.arg("30");
+        cmd.arg("5");
         cmd
     };
     cmd.stdout(std::process::Stdio::null())
@@ -2477,6 +2529,168 @@ fn deadline_exceeded_is_strictly_after_the_limit() {
         limit + std::time::Duration::from_nanos(1),
         limit
     ));
+}
+
+struct CountingReader {
+    hits: u32,
+}
+
+impl std::io::Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.hits += 1;
+        buf[0] = b'q';
+        Ok(1)
+    }
+}
+
+#[test]
+fn drain_reads_stops_at_exactly_the_read_cap() {
+    let mut reader = CountingReader { hits: 0 };
+    let reads = drain_reads(&mut reader, DRAIN_READ_CAP);
+    assert_eq!(reads, DRAIN_READ_CAP);
+    assert_eq!(reader.hits, DRAIN_READ_CAP);
+    assert_eq!(DRAIN_READ_CAP, 8192);
+}
+
+struct QuietReader;
+
+impl std::io::Read for QuietReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "quiet"))
+    }
+}
+
+#[test]
+fn drain_reads_returns_on_the_first_quiet_read() {
+    assert_eq!(drain_reads(&mut QuietReader, DRAIN_READ_CAP), 1);
+}
+
+#[test]
+fn accept_client_sets_read_and_write_timeouts() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let _client = std::net::TcpStream::connect(addr).expect("connect");
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let sock = accept_client(&listener, &rx).expect("accepted");
+    assert_eq!(
+        sock.read_timeout().expect("read timeout"),
+        Some(MOCK_READ_TIMEOUT)
+    );
+    assert_eq!(
+        sock.write_timeout().expect("write timeout"),
+        Some(MOCK_READ_TIMEOUT)
+    );
+    assert!(
+        sock.nodelay().expect("nodelay"),
+        "accepted socket nagle is on"
+    );
+}
+
+#[test]
+fn fail_deadline_records_the_shared_miss() {
+    let miss = DeadlineMiss::new();
+    let mut child = ReapedChild::spawn(&mut hang_command());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_exit_sharing(
+            &mut child,
+            &miss,
+            std::time::Duration::from_millis(40),
+            "short",
+        );
+    }));
+    let text = panic_text(panicked.expect_err("deadline did not fail").as_ref());
+    assert!(text.contains("short still running"), "{text}");
+    assert!(miss.already(), "fail_deadline did not record the miss");
+}
+
+#[test]
+fn start_server_join_bound_is_six_seconds() {
+    assert_eq!(MOCK_JOIN_BOUND, std::time::Duration::from_secs(6));
+    let server = start_server(|_listener, shutdown| {
+        let _ = shutdown.recv();
+    });
+    assert_eq!(server.join_bound, MOCK_JOIN_BOUND);
+}
+
+#[test]
+fn wait_or_stop_consumes_a_queued_shutdown() {
+    let (_value_tx, value_rx) = std::sync::mpsc::channel::<u8>();
+    let (shut_tx, shut_rx) = std::sync::mpsc::channel();
+    shut_tx.send(()).expect("queue shutdown");
+    let started = std::time::Instant::now();
+    assert!(wait_or_stop(&value_rx, &shut_rx).is_none());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "queued shutdown was not observed"
+    );
+    assert!(shut_rx.try_recv().is_err(), "shutdown was still queued");
+}
+
+fn stderr_flood_command() -> std::process::Command {
+    let mut cmd = if cfg!(windows) {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$b = New-Object byte[] 131072; [Console]::OpenStandardError().Write($b, 0, $b.Length)",
+        ]);
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "dd if=/dev/zero bs=1024 count=128 status=none >&2"]);
+        cmd
+    };
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd
+}
+
+#[test]
+fn stderr_larger_than_the_pipe_buffer_is_drained() {
+    let started = std::time::Instant::now();
+    let (mut child, _stdout, stderr_task) = piped_child(&mut stderr_flood_command());
+    let status = wait_for_exit(
+        &mut child,
+        std::time::Duration::from_secs(2),
+        "stderr flood",
+    );
+    let err = stderr_task.join().expect("stderr thread");
+    assert!(status.success(), "stderr flood exited {status}");
+    assert_eq!(
+        err.len(),
+        128 * 1024,
+        "stderr drain kept {} bytes",
+        err.len()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "stderr flood took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn try_wait_observes_a_child_that_has_exited() {
+    let mut cmd = if cfg!(windows) {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        cmd
+    } else {
+        let cmd = std::process::Command::new("true");
+        cmd
+    };
+    let mut child = ReapedChild::spawn(&mut cmd);
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_millis(500) {
+            panic!("try_wait did not observe the exit");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(status.success(), "exited child was a failure");
 }
 
 #[test]
@@ -2796,6 +3010,7 @@ fn mock_server_drop_unblocks_a_blocked_accept() {
 
 struct ParkedJoin {
     handle: Option<std::thread::JoinHandle<()>>,
+    ran: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for ParkedJoin {
@@ -2808,21 +3023,42 @@ impl Drop for ParkedJoin {
                 "a join timeout during unwind waited {:?}",
                 started.elapsed()
             );
+            self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
 
 #[test]
-#[should_panic(expected = "original failure")]
 fn join_timeout_during_unwind_keeps_the_original_panic() {
-    let (park_tx, park_rx) = std::sync::mpsc::channel::<()>();
-    let _parked = ParkedJoin {
-        handle: Some(std::thread::spawn(move || {
-            let _ = park_rx.recv();
-        })),
-    };
-    std::mem::forget(park_tx);
-    panic!("original failure");
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&ran);
+    let started = std::time::Instant::now();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (park_tx, park_rx) = std::sync::mpsc::channel::<()>();
+        let _parked = ParkedJoin {
+            handle: Some(std::thread::spawn(move || {
+                let _ = park_rx.recv();
+            })),
+            ran: flag,
+        };
+        std::mem::forget(park_tx);
+        panic!("original failure");
+    }));
+    let text = panic_text(
+        panicked
+            .expect_err("the original panic was swallowed")
+            .as_ref(),
+    );
+    assert!(text.contains("original failure"), "{text}");
+    assert!(
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        "ParkedJoin::drop did not run"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "unwind join waited {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -2900,12 +3136,12 @@ fn finish_response_drain_stops_at_the_read_cap() {
     let buf = vec![b'x'; READ_CHUNK];
     std::io::Write::write_all(&mut client, &buf).expect("prime");
     let started = std::time::Instant::now();
-    let drain = finish_response(sock);
     let writer = std::thread::spawn(move || loop {
         if std::io::Write::write_all(&mut client, &buf).is_err() {
             break;
         }
     });
+    let drain = finish_response(sock);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = drain.join();
@@ -3020,7 +3256,7 @@ fn wait_for_exit_stops_when_its_miss_is_already_set() {
         wait_for_exit_sharing(
             &mut child,
             &miss,
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(300),
             "sleep",
         );
     }));
@@ -3030,9 +3266,9 @@ fn wait_for_exit_stops_when_its_miss_is_already_set() {
             .expect_err("a recorded miss did not stop the wait")
             .as_ref(),
     );
-    assert!(text.contains("sleep still running after 30s"), "{text}");
+    assert!(text.contains("sleep still running after 300ms"), "{text}");
     assert!(
-        elapsed < std::time::Duration::from_secs(1),
+        elapsed < std::time::Duration::from_millis(150),
         "the shared miss waited {elapsed:?}"
     );
     let fresh = DeadlineMiss::new();
