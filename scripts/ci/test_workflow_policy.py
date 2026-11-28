@@ -1389,7 +1389,11 @@ def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
 
 
 def _positional_words(words: list[str]) -> list[str] | None:
-    """Words after ``set --``. None when this command does not assign them."""
+    """Words after ``set --``. None when this command does not assign them.
+
+    A leading assignment is skipped. ``command``, ``builtin``, and ``eval``
+    are removed by the caller before this scan.
+    """
     index = 0
     limit = len(words)
     previous = -1
@@ -1398,13 +1402,6 @@ def _positional_words(words: list[str]) -> list[str] | None:
             raise AssertionError("errexit scan did not advance")
         previous = index
         if _ASSIGNMENT_WORD.match(words[index]):
-            index += 1
-            continue
-        if (
-            words[index] in ("builtin", "command", "eval")
-            and index + 1 < limit
-            and not words[index + 1].startswith("-")
-        ):
             index += 1
             continue
         break
@@ -2842,6 +2839,617 @@ def _call_checker(fn, *args, **kwargs):
             f"{getattr(fn, '__name__', fn)} raised {type(exc).__name__}: {exc}"
         ) from exc
 
+
+_PAGES_BRANCH_ORACLE = 'peace=\'peaceiris/actions-gh-pages\'\nrun-none=\'\'\nrun-str=\'abc\'\nrun-list=\'a\\nb\'\nrun-miss=\'\'\nrun-int=\'1\'\nrun-blank=\'  \'\nres:docs/book/*:=\'docs/book\'\nres:docs/book/:=\'docs/book\'\nres:file:=\'file\'\nres:../x:docs/a=\'docs/x\'\nres:/*:=\'\'\nres:./a:=\'a\'\nres:a\\b:c=\'c/a/b\'\nres:  a  :=\'a\'\nres:docs/book/dashboard/*:docs=\'docs/docs/book/dashboard\'\npar:("\\")"):0=6\npar:("\\"):0=4\npar:("\\:0=2\npar:(:0=0\npar:(abc):0=4\npar:(\')\'):0=4\npar:("a\\nb"):0=7\npar:(()):0=3\npar:(a):1=2\ntick:`a`=2\ntick:`\\``=3\ntick:`=0\ntick:`a\\=2\ntick:`a\\b`=4\ntick:`\\n`=3\nwords:a b=[(\'a\', False, None), (\'b\', False, None)]\nwords:$(echo *)=[(\'$(echo *)\', False, None)]\nwords:`echo *`=[(\'`echo *`\', False, None)]\nwords:$(a=[(\'$(a\', False, None)]\nwords:a$(b)c=[(\'a$(b)c\', False, None)]\nwords:$()=[(\'$()\', False, None)]\nwords: \t=[]\nwords:a*=[(\'a*\', False, \'a*\')]\nwords:\'a*\'=[(\'a*\', True, None)]\nwords:"a*"=[(\'a*\', True, None)]\nwords:Z=[(\'Z\', False, None)]\nwords:$(*)=[(\'$(*)\', False, None)]\nwords:a$(b*)c=[(\'a$(b*)c\', False, None)]\nwords:`*`=[(\'`*`\', False, None)]\nwords:cmd $(echo a)=[(\'cmd\', False, None), (\'$(echo a)\', False, None)]\nwords:\'if\' cp=[(\'if\', True, None), (\'cp\', False, None)]\nwords:if cp=[(\'if\', False, None), (\'cp\', False, None)]\nwords:=[]\nwords:a\\ b=[(\'a\\\\\', False, None), (\'b\', False, None)]\nend:&>:0:=2\nend:&>:0:>=2\nend:&>>:0:=3\nend:&:0:=0\nend:|:0:=0\nend:|&:0:=0\nend:|&:1:a=1\nend:a& b:1:a=1\nend:>& x:1:>=2\nend:echo>&2:5:echo>=7\nend:echo&>f:5:echo=5\nend:echo&>>f:5:echo=5\nend:a>&&b:2:a>=2\nend:Z>&1:1:Z>=1\nend:2>&-:2:2>=4\nend:<&0:1:<=1\nend:echo> &:5:echo> =5\nend:echo>\t&:6:echo>\t=7\nend:&\n:0:=0\nend:&>file:0:=6\nend:a&>&b:2:a>=2\nend:foo>&:4:foo>=5\nend:x|&y:1:x=1\nend:&:5:=5\nend:|:1:ab=1\nsplit:a&&b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a||b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a|b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:ab&&cd=[(\'ab\', True, True, False), (\'cd\', True, False, True)]\nsplit:true&&=[(\'true\', True, False, False)]\nsplit:true||=[(\'true\', True, True, False)]\nsplit:a|&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:echo foo>&2=[(\'echo foo>&2\', True, False, False)]\nsplit:echo foo&>bar=[(\'echo foo&>bar\', True, False, False)]\nsplit:cmd>file=[(\'cmd>file\', True, False, False)]\nsplit:\'a&&b\'=[("\'a&&b\'", True, False, False)]\nsplit:a\\\nb=[(\'ab\', True, False, False)]\nsplit:a&=[(\'a\', False, False, False)]\nsplit:&b=[(\'b\', True, False, False)]\nsplit:a&&=[(\'a\', True, False, False)]\nsplit:a\n\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a; ;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:>& x && y=[(\'>& x\', True, True, False), (\'y\', True, False, True)]\nsplit:echo> & z=[(\'echo> & z\', True, False, False)]\nsplit:a>&&b=[(\'a>\', True, True, False), (\'b\', True, False, True)]\ndu-cd=\'.\'\ndu-cd2=\'docs\'\ndu-push=\'.\'\ndu-pushopt=\'.\'\ndu-pushd=\'docs\'\ndu-pop=\'prev\'\ndu-pop0=\'here\'\ndu-other=None\ndu-empty!IndexError:list index out of range\nrepo:=False\nrepo:/tmp=False\nrepo:docs=True\nrepo:no-such-dir-xyz=False\nrepo:..=False\nrepo:docs/archive=True\nrepo:scripts=True\nuses:=False\nuses:-=False\nuses:.=False\nuses:/=False\nuses:a/b=False\nuses:archive=True\nuses:Archive=True\nuses:docs=True\nuses-miss=False\nuses-Z=False\ncdpath:docs=\'docs/archive\'\ncdpath::docs=\'docs/archive\'\ncdpath:docs:=\'docs/archive\'\ncdpath:=None\ncdpath:/tmp:docs=\'docs/archive\'\ncdpath:nope=None\ncdpath:docs/archive=None\ncdpath-abs=None\nout:[\'cd\']=[(\'docs\', ())]\nout:[\'cd\', \'-\']=[(\'scripts\', ())]\nout:[\'cd\', \'archive\']=[(\'docs/archive\', ())]\nout:[\'pushd\', \'-P\']=[(\'docs\', ())]\nout:[\'pushd\', \'archive\']=[(\'docs/archive\', (\'docs\',))]\nout:[\'popd\']=[(\'docs\', ())]\nout:[\'cd\', \'docs/arch*\']=[(\'docs/docs/arch*\', ())]\nout:[\'cd\', \'nope\']=None\nout:[]!IndexError:list index out of range\nnext:[]:True=True\nnext:[\'builtin\', \'set\', \'-e\']:False=True\nnext:[\'command\', \'set\', \'+e\']:True=False\nnext:[\'eval\', \'set\', \'-e\']:False=True\nnext:[\'FOO=1\', \'set\', \'-e\']:False=True\nnext:[\'set\', \'-e\']:False=True\nnext:[\'set\', \'+e\']:True=False\nnext:[\'set\', \'--\', \'-e\']:False=False\nnext:[\'set\', \'-ex\']:False=True\nnext:[\'set\', \'-x\']:True=True\nnext:[\'set\', \'+o\', \'errexit\']:True=False\nnext:[\'set\', \'-o\', \'errexit\']:False=True\nnext:[\'set\', \'-o\', \'-e\']:True=True\nnext:[\'set\', \'-Z\']:True=True\nnext:[\'set\', \'-e\', \'--\', \'+e\']:False=True\nnext:[\'builtin\', \'set\', \'--\', \'a\']:True=True\nnext:[\'set\']:True=True\nnext:[\'command\', \'-v\', \'set\', \'-e\']:False=False\nbase:bin/cp=\'cp\'\nbase:cp=\'cp\'\nbase:a\\b\\cp=\'cp\'\nbase:a/b/c=\'c\'\nbase:/cp=\'cp\'\nbase:C:\\Windows\\bash=\'bash\'\nexp:$A=\'b\'\nexp:${A}=\'b\'\nexp:$1=\'one\'\nexp:${10}=\'${10}\'\nexp:$10=\'one0\'\nexp:$_=\'u\'\nexp:${}=\'${}\'\nexp:$(echo $A)=\'$(echo $A)\'\nexp:`echo`=\'`echo`\'\nexp:$A$B=\'bb\'\nexp:${A}x=\'bx\'\nexp:$Ax=\'$Ax\'\nexp:plain=\'plain\'\nexp:$=\'$\'\nexp:${A=\'${A\'\nexp:$1x=\'onex\'\nexp:${1}=\'one\'\nexp:${B}=\'b\'\nexp:pre${A}post=\'prebpost\'\nexp:${_}=\'u\'\nasg:a:b=\'a:b\'\nasg::docs=\':docs\'\nasg:docs:=\'docs:\'\nasg:$A:b=\'b:b\'\nasg:docs=\'docs\'\nasg:=\'\'\nasg:a::b=\'a::b\'\npos:[\'set\', \'--\', \'a\']=[\'a\']\npos:[\'FOO=1\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'builtin\', \'set\', \'--\', \'a\']=None\npos:[\'command\', \'set\', \'--\', \'$1\']=None\npos:[\'eval\', \'set\', \'--\', \'a\']=None\npos:[\'notset\']=None\npos:[\'set\', \'-e\']=None\npos:[\'set\', \'--\']=[]\npos:[\'builtin\', \'command\', \'set\', \'--\', \'z\']=None\nedge:abc:3=True\nedge:abc:1=False\nedge:abc:0=False\nedge:a_b:1=False\nedge:a_b:2=False\nedge::0=True\nskip:\'  a\'=2\nskip:\'\\ta\'=1\nskip:\'a\'=0\nskip:\' \\t \'=3\nskip:\'\'=0\nbrace:{a}=2\nbrace:{a{b}c}=6\nbrace:{=None\nbrace:a{b=None\nbrace:{a\'}\'b}=6\nbrace:{a"}"b}=6\nbrace:{a\\}b}=3\nbrace:x=None\nmatch:publish() { cp a b; }=(\'publish\', \' cp a b; \', 21)\nmatch:function publish { cp a b; }=(\'publish\', \' cp a b; \', 28)\nmatch:function  publish  ()  { body }=(\'publish\', \' body \', 31)\nmatch:not a function=None\nmatch:xpublish() { }=(\'xpublish\', \' \', 14)\nmatch:publish () { cp; }=(\'publish\', \' cp; \', 18)\nmatch:Date().toISOString()=None\nmatch:a_b() { z }=(\'a_b\', \' z \', 11)\nmatch:function() { }=None\nmatch: pre() { }=None\nread:=False\nread:/=False\nread:..=False\nread:docs/../scripts=False\nread:scripts/ci/test_workflow_policy.py=True\nread:missing-file-xyz=False\nstrip:[\'cp\', \'a\', \'>\', \'f\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'cp\', \'>&2\']=([\'cp\'], [False], [None])\nstrip:[\'cp\', \'"f"\']=([\'cp\', \'"f"\'], [False, True], [None, None])\nstrip:[\'2>\', \'f\', \'cp\']=([\'2>\', \'f\', \'cp\'], [False, False, False], [None, None, None])\nstrip:[\'cp\', \'a\', \'2>&1\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'>\']=([], [], [])\nstrip:[\'cp\']=([\'cp\'], [False], [None])\nalias:[\'alias\']=None\nalias:[\'alias\', \'a=b\']=(\'a\', \'b\')\nalias:[\'alias\', \'a=b=c\']=(\'a\', \'b=c\')\nalias:[\'alias\', \'=b\']=None\nalias:[\'alias\', \'1bad=cd\']=None\nalias:[\'alias\', \'a=\']=(\'a\', \'\')\nex1=\'cd docs extra\'\nex2=\'cd docs\'\nex3="\'e\'"\nex4=\'other\'\nex5=\'e\'\nshopt:[\'--\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'--\']=(False, False)\nshopt:[\'-o\', \'errexit\']=(True, False)\nshopt:[\'-\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\']=(True, False)\nshopt:[\'--\']=(True, False)\nshopt:[\'-so\', \'errexit\']=(True, False)\nshopt:[]=(True, False)\nshopt:[\'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'globstar\']=(True, False)\ntmpl:=True\ntmpl:   =True\ntmpl:{0}=True\ntmpl:bash=False\ntmpl:bash -e=True\ntmpl:bash -ex=True\ntmpl:bash +e=False\ntmpl:bash -o errexit=True\ntmpl:bash +o errexit=False\ntmpl:bash -- -e=False\ntmpl:/bin/bash -e=True\ntmpl:bash.exe -e=False\ntmpl:C:\\bin\\bash -e=True\ntmpl:pwsh -e=False\ntmpl:dash -e=True\ntmpl:sh -e=True\ntmpl:Z -e=False\ntmpl:bash -e {0}=True\ntmpl:bash {0} -e=False\ntmpl:bash -o -e=True\ntmpl:bash +o -e=True\ntmpl:bash -e -x=True\ntmpl:dash=False\ntmpl:sh=False\nred:plain=\'plain\'\nred:${{ \'a\' }}=\'a\'\nred:pre${{ \'mid\' }}post=\'premidpost\'\nred:${{ \'a\' }}${{ \'b\' }}=\'ab\'\nred:${{ \'dashboard\'=None\nred:${{=None\nred:no=\'no\'\nred:${{ \'a\\b\' }}=None\nred:${{ github.workspace }}=None\nred:x${{ \'y\' }}z${{ \'w\' }}=\'xyzw\'\nkf:None=True\nkt:None=False\nef:None=False\nbr:None=True\nru:None=True\ntr:None=True\nkf:False=True\nkt:False=False\nef:False=True\nbr:False=False\nru:False=False\ntr:False=False\nkf:True=False\nkt:True=True\nef:True=False\nbr:True=False\nru:True=False\ntr:True=False\nkf:\'false\'=True\nkt:\'false\'=False\nef:\'false\'=True\nbr:\'false\'=False\nru:\'false\'=False\ntr:\'false\'=False\nkf:\' FALSE \'=True\nkt:\' FALSE \'=False\nef:\' FALSE \'=True\nbr:\' FALSE \'=False\nru:\' FALSE \'=False\ntr:\' FALSE \'=False\nkf:\'true\'=False\nkt:\'true\'=True\nef:\'true\'=False\nbr:\'true\'=False\nru:\'true\'=False\ntr:\'true\'=False\nkf:\' TRUE \'=False\nkt:\' TRUE \'=True\nef:\' TRUE \'=False\nbr:\' TRUE \'=False\nru:\' TRUE \'=False\ntr:\' TRUE \'=False\nkf:1=False\nkt:1=False\nef:1=False\nbr:1=False\nru:1=False\ntr:1=False\nkf:\'${{ true }}\'=False\nkt:\'${{ true }}\'=False\nef:\'${{ true }}\'=False\nbr:\'${{ true }}\'=False\nru:\'${{ true }}\'=False\ntr:\'${{ true }}\'=False\nkf:\'\'=False\nkt:\'\'=False\nef:\'\'=False\nbr:\'\'=True\nru:\'\'=True\ntr:\'\'=True\npub:{}=False\njiv:{}=False\npub:{\'uses\': None}=False\njiv:{\'uses\': None}=False\npub:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=True\njiv:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=False\npub:{\'uses\': \'Z\'}=False\njiv:{\'uses\': \'Z\'}=False\npub:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\njiv:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\nforb:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\narch:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\npip:None=None\nforb:\'\'=False\narch:\'\'=False\npip:\'\'=\'\'\nforb:\'dashboard\'=True\narch:\'dashboard\'=False\npip:\'dashboard\'=\'dashboard\'\nforb:\'dashboard/benchmark_dashboard\'=True\narch:\'dashboard/benchmark_dashboard\'=False\npip:\'dashboard/benchmark_dashboard\'=\'dashboard/benchmark_dashboard\'\nforb:\'other\'=False\narch:\'other\'=False\npip:\'other\'=\'other\'\nforb:\'dashboard/benchmark_dashboard/x\'=True\narch:\'dashboard/benchmark_dashboard/x\'=False\npip:\'dashboard/benchmark_dashboard/x\'=\'dashboard/benchmark_dashboard/x\'\nforb:\'/dashboard\'=False\narch:\'/dashboard\'=False\npip:\'/dashboard\'=\'dashboard\'\nsame1=True\nsame2=False\nsame3=False\nglob1=\'[*]\'\nglob2=\'a\'\nhas1=True\nhas2=False\necho1=\'a\'\necho2=\'a\'\necho3=None\nun1=\'a/b\'\nun2="$(echo \'a b\')"\nun3="$(echo \'$a\')"\nrec1=True\nrec2=False\nrec3=False\nlook1=\'b\'\nlook2=\'x\'\nlook3=None\nlook4=None\nlook5=\'\'\nlook6=None\nsig:set -- a=[(\'\', True, False, (), \'\', (\'a\',), False, (), None)]\nsig:builtin set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:command set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:eval set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:FOO=1\nset -e=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:cd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd -P=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:popd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:OLDPWD=docs\ncd -=[(\'docs\', True, False, (), \'\', (), False, (), None)]\nsig:shopt -s expand_aliases\nalias e=\'true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'true\'),), None)]\nsig:trap \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap -- \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap \'true\' EXIT INT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap - EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:. missing-file-xyz=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:f() { true; }\nf a=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:set +e\ncd nope=[(\'\', False, False, (), \'\', (), False, (), None), (\'nope\', False, False, (), \'\', (), False, (), None)]\nsig:true && cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:true || cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:cd nope && true=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:alias=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:alias e=\'cd docs\'\ne=[(\'\', True, False, (), \'\', (), False, ((\'e\', \'cd docs\'),), None)]\nsig:shopt -s expand_aliases\nalias e=\'cd docs && true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None), (\'docs\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None)]\nsig:a() { b; }\nb() { c; }\nc() { d; }\nd() { e; }\ne() { f; }\nf() { cd docs; }\na=[(\'docs\', True, False, (), \'\', (), False, (), None)]\ncall!AssertionError:boom raised RuntimeError: crash\ndoc:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\nal:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\ndoc:list!AssertionError:p.yml: workflow root is not a mapping\nal:list!AssertionError:p.yml: workflow root is not a mapping\ndoc:nojobs!AssertionError:p.yml: missing jobs\nal:nojobs!AssertionError:p.yml: missing jobs\ndoc:emptyjobs!AssertionError:p.yml: missing jobs\nal:emptyjobs!AssertionError:p.yml: missing jobs\ndoc:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\nal:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\ndoc:nosteps!AssertionError:p.yml: job \'j\' missing steps\nal:nosteps!AssertionError:p.yml: job \'j\' missing steps\ndoc:scalarstep=None\nal:scalarstep!AssertionError:p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nal-name!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nal-with!AssertionError:p.yml: Deploy dashboard to GitHub Pages missing with:\nal-unnamed!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\ndocs-keep!AssertionError:p.yml: <unnamed> keep_files must stay true\ndocs-ok=None\npad=(None,)\nspan-gt=2\nspan-Z=0\nspan-empty=0\nspan-lt=2\nspan-ll=2\nspan-gtgt=2\nspan-amp=2\nm-bad=ok\nm-list=p.yml: workflow root is not a mapping\nm-jobs=p.yml: missing jobs\nm-def-alert=benchmark_alert.yml: missing jobs\nm-def-docs=docs.yml: missing jobs\nm-jobscalar=p.yml: job \'build\' is not a mapping\nm-nosteps=p.yml: job \'build\' missing steps\nm-al-job=p.yml: job \'build\' is not a mapping\nm-al-steps=p.yml: job \'build\' missing steps\nm-missing-pub=p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nm-name=p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nm-with=p.yml: Deploy dashboard to GitHub Pages missing with:\nm-whole=p.yml: publish_dir must not be ./docs (would publish the whole tree)\nm-bare=p.yml: destination_dir must not be bare dashboard (overwrites doc subtree)\nm-pub=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\nm-dest=p.yml: expected destination_dir \'dashboard/benchmark_data\', got \'other\'\nm-branch=p.yml: publish_branch must be \'gh-pages\', got \'main\'\nm-ext=p.yml: external_repository must stay unset\nm-force=p.yml: force-push input must stay unset or false\nm-keep=p.yml: <unnamed> keep_files must stay true\nm-copy=p.yml: step \'Copy\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-copy-unnamed=p.yml: step \'<unnamed>\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-fix=\'ok\'\nm-call=boom raised RuntimeError: crash\nm-cap=shell state cap exceeded: 33\nm-j-folder=p.yml: Deploy folder must stay off docs/archive/benchmark_dashboard\nm-j-root=p.yml: Deploy target-folder must not be the worktree root\nm-j-dash=p.yml: Deploy target-folder must not replace the published dashboard\nm-j-alert=p.yml: Deploy target-folder must not replace dashboard/benchmark_data\nm-j-branch=p.yml: Deploy branch must stay unset or \'gh-pages\', got \'main\'\nm-j-single=p.yml: Deploy single-commit must stay unset or false\nm-j-force=p.yml: Deploy force must be false\nm-orphan=p.yml: Deploy force_orphan must stay unset or false\nm-ddest=p.yml: Deploy destination_dir must not replace the published dashboard\nm-dpub=p.yml: Deploy publish_dir must stay off docs/archive/benchmark_dashboard\nm-a-folder=p.yml: Deploy dashboard to GitHub Pages folder must be docs/benchmark_data, got \'other\'\nm-a-target=p.yml: Deploy dashboard to GitHub Pages target-folder must be dashboard/benchmark_data, got \'other\'\nm-a-single=p.yml: Deploy dashboard to GitHub Pages single-commit must stay unset or false\nm-a-branch=p.yml: Deploy dashboard to GitHub Pages branch must stay unset or \'gh-pages\', got \'main\'\nm-a-repo=p.yml: Deploy dashboard to GitHub Pages repository-name must stay unset\nm-a-force=p.yml: Deploy dashboard to GitHub Pages force must be false\nresolve-star2=\'docs\'\ntick-end=2\nend-amp=5\nchain6=\'done\'\nchain9=\'done\'\ncycle=\'$B\'\nfn-esc=(\' \\n\', {\'a\': \' echo "\\\\""; \'})\nstrip2:([\'cp\', \'>\', \'f\'], [False, False, True])=([\'cp\', \'>\', \'f\'], [False, False, True], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\'], [False, True, False])=([\'cp\', \'>\', \'f\'], [False, True, False], [None, None, None])\nstrip2:([\'x\', \'>\', \'f\'], [True, False, False])=([\'x\'], [True], [None])\nstrip2:([\'>\', \'f\'], [False, False])=([], [], [])\nstrip2:([\'cp\', \'>&2\', \'f\'], [False, False, False])=([\'cp\', \'>&2\', \'f\'], [False, False, False], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\', \'>\', \'g\'], [False, False, False, False, False])=([\'cp\'], [False], [None])\nalias2=\'cd docs a b\'\nshopt2:[\'-s\', \'expand_aliases\', \'errexit\']=(False, True)\nshopt2:[\'-so\', \'errexit\', \'expand_aliases\']=(True, True)\nshopt2:[\'-s\', \'--\', \'expand_aliases\']=(False, True)\nshopt2:[\'--\', \'-s\', \'expand_aliases\']=(False, False)\ntmpl2:bash -o errexit +e=False\ntmpl2:bash -ex +e=False\ntmpl2:bash +e -o errexit=True\nalert-two=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\ndocs-nowith=p.yml: Deploy missing with:\nalert-unnamed=p.yml: <unnamed> folder must be docs/benchmark_data, got \'other\'\nfn-q=(\'("\\\\")\', {})\nfn-after-quote=(\'echo "\\\\""\\n \', {\'a\': \' true; \'})\nfn-after-z=(\'"Z"\\n \', {\'a\': \' true; \'})\nwords-bt=[(\'`echo a`\', False, None), (\'b\', False, None)]\ntmpl-o=False\nst-def=True\nclone-trap=\'cd\'\ndepth-plain=1\ndepth-q=1\nalias-eq=None\nread-dot=False\nread-abs=False\nread-slash=True\nquote-end=(\'"\\\\\', {})\ndollar-end=[(\'a$\', False, None)]\ndollar-scan=(\'a$\', {})\nsubst-fn=(\'$( \\nf() { true; }\', {})\nglued-subst=\'$(echo)x\'\nglued-tick=\'a$b`echo`x\'\nglued-word=[(\'`echo a`b\', False, None)]\nparen-escape=5\ntick-escape=4\nunset-brace=\'${NOTSET}x\'\ntemplate-plus=False\nconditional-eval=[\'\', \'scripts\']\nfn-open=(\'f() { true\', {})\nfn-gap=(\'f() echo\\n{ true; }\', {})\nquoted-glob=[\'scripts*\']\nconditional-set=[True, False]\nglob-pushd=[(\'scripts\', (\'\',))]\nconditional-positionals=[(), (\'x\',)]'
+
+def _pages_branch_results() -> str:
+    out = []
+    def add(name, fn):
+        try:
+            out.append(name + "=" + repr(fn()))
+        except Exception as exc:
+            text = str(exc)
+            marker = "workflow YAML is invalid: "
+            if marker in text:
+                text = text.split(marker, 1)[0] + marker + "invalid"
+            out.append(name + "!" + type(exc).__name__ + ":" + text)
+    S = _ShellState
+    def st(**kw):
+        base = dict(cwd="", stack=(), env=(), paths=[], errexit=True, oldpwd="",
+                    positionals=(), expand_aliases=False, aliases=(),
+                    exit_trap=None, stopped=False)
+        base.update(kw)
+        return S(base["cwd"], base["stack"], base["env"], list(base["paths"]),
+                 base["errexit"], base["oldpwd"], base["positionals"],
+                 base["expand_aliases"], base["aliases"], base["exit_trap"],
+                 base["stopped"])
+    add("peace", lambda: PEACEIRIS_GH_PAGES)
+    add("run-none", lambda: _step_run_text({"run": None}))
+    add("run-str", lambda: _step_run_text({"run": "abc"}))
+    add("run-list", lambda: _step_run_text({"run": ["a", "b"]}))
+    add("run-miss", lambda: _step_run_text({}))
+    add("run-int", lambda: _step_run_text({"run": 1}))
+    add("run-blank", lambda: _step_run_text({"run": "  "}))
+    for token, cwd in [
+        ("docs/book/*", ""), ("docs/book/", ""), ("file", ""),
+        ("../x", "docs/a"), ("/*", ""), ("./a", ""), ("a\\b", "c"),
+        ("  a  ", ""), ("docs/book/dashboard/*", "docs"),
+    ]:
+        add("res:"+token+":"+cwd, lambda token=token, cwd=cwd: _resolve_run_path(token, cwd))
+    for text, start in [
+        ('("\\")")', 0), ('("\\")', 0), ('("\\', 0), ("(", 0), ("(abc)", 0),
+        ("(')')", 0), ('("a\\nb")', 0), ("(())", 0), ("(a)", 1),
+    ]:
+        add("par:"+text+":"+str(start), lambda text=text, start=start: _closing_paren(text, start))
+    for text in ["`a`", "`\\``", "`", "`a\\", "`a\\b`", "`\\n`"]:
+        add("tick:"+text, lambda text=text: _closing_backtick(text, 0))
+    for text in [
+        "a b", "$(echo *)", "`echo *`", "$(a", "a$(b)c", "$()", " \t",
+        "a*", "'a*'", '"a*"', "Z", "$(*)", "a$(b*)c", "`*`", "cmd $(echo a)",
+        "'if' cp", "if cp", "", "a\\ b",
+    ]:
+        add("words:"+text, lambda text=text: _shell_words(text))
+    samples = [
+        ("&>", 0, ""), ("&>", 0, ">"), ("&>>", 0, ""), ("&", 0, ""),
+        ("|", 0, ""), ("|&", 0, ""), ("|&", 1, "a"), ("a& b", 1, "a"),
+        (">& x", 1, ">"), ("echo>&2", 5, "echo>"), ("echo&>f", 5, "echo"),
+        ("echo&>>f", 5, "echo"), ("a>&&b", 2, "a>"), ("Z>&1", 1, "Z>"),
+        ("2>&-", 2, "2>"), ("<&0", 1, "<"), ("echo> &", 5, "echo> "),
+        ("echo>\t&", 6, "echo>\t"), ("&\n", 0, ""), ("&>file", 0, ""),
+        ("a&>&b", 2, "a>"), ("foo>&", 4, "foo>"), ("x|&y", 1, "x"),
+        ("&", 5, ""), ("|", 1, "ab"),
+    ]
+    for text, index, current in samples:
+        add(
+            "end:"+text+":"+str(index)+":"+current,
+            lambda text=text, index=index, current=current: _redirect_operator_end(text, index, current),
+        )
+    for text in [
+        "a&&b", "a||b", "a|b", "a&b", "a;b", "a\nb", "ab&&cd", "true&&",
+        "true||", "a|&b", "echo foo>&2", "echo foo&>bar", "cmd>file",
+        "'a&&b'", "a\\\nb", "a&", "&b", "a&&", "a\n\nb", "a; ;b",
+        ">& x && y", "echo> & z", "a>&&b",
+    ]:
+        add("split:"+text, lambda text=text: _split_shell_commands(text))
+    add("du-cd", lambda: _directory_update(["cd"], ".", []))
+    add("du-cd2", lambda: _directory_update(["cd", "docs"], "", []))
+    add("du-push", lambda: _directory_update(["pushd"], ".", []))
+    add("du-pushopt", lambda: _directory_update(["pushd", "-P"], ".", ["s"]))
+    add("du-pushd", lambda: _directory_update(["pushd", "docs"], "", []))
+    add("du-pop", lambda: _directory_update(["popd"], "here", ["prev"]))
+    add("du-pop0", lambda: _directory_update(["popd"], "here", []))
+    add("du-other", lambda: _directory_update(["true"], ".", []))
+    add("du-empty", lambda: _directory_update([], ".", []))
+    for logical in ["", "/tmp", "docs", "no-such-dir-xyz", "..", "docs/archive", "scripts"]:
+        add("repo:"+logical, lambda logical=logical: _repo_dir(logical))
+    env = {"CDPATH": "docs"}
+    for word in ["", "-", ".", "/", "a/b", "archive", "Archive", "docs"]:
+        add("uses:"+word, lambda word=word: _cd_uses_cdpath(word, env))
+    add("uses-miss", lambda: _cd_uses_cdpath("archive", {}))
+    add("uses-Z", lambda: _cd_uses_cdpath("archive", {"Z": "docs"}))
+    for cdpath in ["docs", ":docs", "docs:", "", "/tmp:docs", "nope", "docs/archive"]:
+        add("cdpath:"+cdpath, lambda cdpath=cdpath: _cdpath_directory("archive", "", cdpath))
+    add("cdpath-abs", lambda: _cdpath_directory("/tmp", "", "docs"))
+    state = st(cwd="docs", env=(("CDPATH", "docs"),), oldpwd="scripts")
+    for rest, quoted, globs in [
+        (["cd"], [False], [None]),
+        (["cd", "-"], [False, False], [None, None]),
+        (["cd", "archive"], [False, False], [None, None]),
+        (["pushd", "-P"], [False, False], [None, None]),
+        (["pushd", "archive"], [False, False], [None, None]),
+        (["popd"], [False], [None]),
+        (["cd", "docs/arch*"], [False, False], [None, "docs/arch*"]),
+        (["cd", "nope"], [False, False], [None, None]),
+        ([], [], []),
+    ]:
+        add(
+            "out:"+repr(rest),
+            lambda rest=rest, quoted=quoted, globs=globs: _directory_outcomes(rest, quoted, globs, state),
+        )
+    for words, enabled in [
+        ([], True),
+        (["builtin", "set", "-e"], False),
+        (["command", "set", "+e"], True),
+        (["eval", "set", "-e"], False),
+        (["FOO=1", "set", "-e"], False),
+        (["set", "-e"], False),
+        (["set", "+e"], True),
+        (["set", "--", "-e"], False),
+        (["set", "-ex"], False),
+        (["set", "-x"], True),
+        (["set", "+o", "errexit"], True),
+        (["set", "-o", "errexit"], False),
+        (["set", "-o", "-e"], True),
+        (["set", "-Z"], True),
+        (["set", "-e", "--", "+e"], False),
+        (["builtin", "set", "--", "a"], True),
+        (["set"], True),
+        (["command", "-v", "set", "-e"], False),
+    ]:
+        add(
+            "next:"+repr(words)+":"+str(enabled),
+            lambda words=words, enabled=enabled: _next_errexit(words, [False]*len(words), enabled),
+        )
+    for word in ["bin/cp", "cp", "a\\b\\cp", "a/b/c", "/cp", "C:\\Windows\\bash"]:
+        add("base:"+word, lambda word=word: _command_basename(word))
+    envd = {"A": "b", "B": "$A", "GITHUB_WORKSPACE": "root", "_": "u"}
+    pos = ("one", "two")
+    for word in ["$A", "${A}", "$1", "${10}", "$10", "$_", "${}", "$(echo $A)",
+                 "`echo`", "$A$B", "${A}x", "$Ax", "plain", "$", "${A", "$1x",
+                 "${1}", "${B}", "pre${A}post", "${_}"]:
+        add("exp:"+word, lambda word=word: _expand_parameters(word, envd, pos))
+    for value in ["a:b", ":docs", "docs:", "$A:b", "docs", "", "a::b"]:
+        add("asg:"+value, lambda value=value: _expand_assignment_value(value, envd, pos))
+    for words in [
+        ["set", "--", "a"],
+        ["FOO=1", "set", "--", "a"],
+        ["builtin", "set", "--", "a"],
+        ["command", "set", "--", "$1"],
+        ["eval", "set", "--", "a"],
+        ["notset"],
+        ["set", "-e"],
+        ["set", "--"],
+        ["builtin", "command", "set", "--", "z"],
+    ]:
+        add("pos:"+repr(words), lambda words=words: _positional_words(words))
+    for text, index in [("abc", 3), ("abc", 1), ("abc", 0), ("a_b", 1), ("a_b", 2), ("", 0)]:
+        add("edge:"+text+":"+str(index), lambda text=text, index=index: _word_edge(text, index))
+    for text, index in [("  a", 0), ("\ta", 0), ("a", 0), (" \t ", 0), ("", 0)]:
+        add("skip:"+repr(text), lambda text=text, index=index: _skip_horizontal_space(text, index))
+    for text in ["{a}", "{a{b}c}", "{", "a{b", "{a'}'b}", '{a"}"b}', "{a\\}b}", "x"]:
+        add("brace:"+text, lambda text=text: _matching_brace(text, text.find("{") if "{" in text else 0))
+    for text in [
+        "publish() { cp a b; }",
+        "function publish { cp a b; }",
+        "function  publish  ()  { body }",
+        "not a function",
+        "xpublish() { }",
+        "publish () { cp; }",
+        "Date().toISOString()",
+        "a_b() { z }",
+        "function() { }",
+        " pre() { }",
+    ]:
+        add("match:"+text, lambda text=text: _match_function(text, 0))
+    for logical in ["", "/", "..", "docs/../scripts", "scripts/ci/test_workflow_policy.py", "missing-file-xyz"]:
+        add("read:"+logical, lambda logical=logical: _read_workspace_file(logical) is not None)
+    strips = [
+        (["cp", "a", ">", "f"], [False, False], [None, None]),
+        (["cp", ">&2"], [False, False], [None, None]),
+        (["cp", '"f"'], [False, True], [None, None]),
+        (["2>", "f", "cp"], [False, False, False], [None, None, None]),
+        (["cp", "a", "2>&1"], [False]*3, [None]*3),
+        ([">"], [False], [None]),
+        (["cp"], [], []),
+    ]
+    for words, quoted, globs in strips:
+        add(
+            "strip:"+repr(words),
+            lambda words=words, quoted=quoted, globs=globs: _strip_trailing_redirects(words, quoted, globs),
+        )
+    for words in [["alias"], ["alias", "a=b"], ["alias", "a=b=c"], ["alias", "=b"], ["alias", "1bad=cd"], ["alias", "a="]]:
+        add("alias:"+repr(words), lambda words=words: _alias_binding(words))
+    alias_state = st(expand_aliases=True, aliases=(("e", "cd docs"),))
+    add("ex1", lambda: _expand_one_alias("e extra", alias_state))
+    add("ex2", lambda: _expand_one_alias("e", alias_state))
+    add("ex3", lambda: _expand_one_alias("'e'", alias_state))
+    add("ex4", lambda: _expand_one_alias("other", alias_state))
+    off = st(expand_aliases=False, aliases=(("e", "cd"),))
+    add("ex5", lambda: _expand_one_alias("e", off))
+    for args, errexit, expand in [
+        (["--", "expand_aliases"], True, False),
+        (["-s", "--"], False, False),
+        (["-o", "errexit"], True, False),
+        (["-", "expand_aliases"], True, False),
+        (["-s"], True, False),
+        (["--"], True, False),
+        (["-so", "errexit"], False, False),
+        ([], True, False),
+        (["-u", "expand_aliases"], True, True),
+        (["-s", "-u", "expand_aliases"], True, False),
+        (["-s", "globstar"], True, False),
+    ]:
+        add(
+            "shopt:"+repr(args),
+            lambda args=args, errexit=errexit, expand=expand: _read_shopt(args, errexit, expand),
+        )
+    for shell in [
+        "", "   ", "{0}", "bash", "bash -e", "bash -ex", "bash +e",
+        "bash -o errexit", "bash +o errexit", "bash -- -e", "/bin/bash -e",
+        "bash.exe -e", "C:\\bin\\bash -e", "pwsh -e", "dash -e", "sh -e",
+        "Z -e", "bash -e {0}", "bash {0} -e", "bash -o -e", "bash +o -e",
+        "bash -e -x", "dash", "sh",
+    ]:
+        add("tmpl:"+shell, lambda shell=shell: _template_errexit(shell))
+    for value in ["plain", "${{ 'a' }}", "pre${{ 'mid' }}post", "${{ 'a' }}${{ 'b' }}",
+                  "${{ 'dashboard'", "${{", "no", "${{ 'a\\b' }}", "${{ github.workspace }}",
+                  "x${{ 'y' }}z${{ 'w' }}"]:
+        add("red:"+value, lambda value=value: _reduce_literal_expressions(value))
+    for value in [None, False, True, "false", " FALSE ", "true", " TRUE ", 1, "${{ true }}", ""]:
+        add("kf:"+repr(value), lambda value=value: _known_false(value))
+        add("kt:"+repr(value), lambda value=value: _known_true(value))
+        add("ef:"+repr(value), lambda value=value: _explicit_false(value))
+        add("br:"+repr(value), lambda value=value: _jamesives_branch_ok(value))
+        add("ru:"+repr(value), lambda value=value: _repository_name_unset(value))
+        add("tr:"+repr(value), lambda value=value: _jamesives_target_root(value))
+    for step in [{}, {"uses": None}, {"uses": "Peaceiris/actions-gh-pages@v4"},
+                 {"uses": "Z"}, {"uses": "JamesIves/github-pages-deploy-action@v4"}]:
+        add("pub:"+repr(step), lambda step=step: _is_pages_publisher(step))
+        add("jiv:"+repr(step), lambda step=step: _is_jamesives_deploy(step))
+    for value in [None, "", "dashboard", "dashboard/benchmark_dashboard", "other",
+                  "dashboard/benchmark_dashboard/x", "/dashboard"]:
+        add("forb:"+repr(value), lambda value=value: _docs_destination_forbidden(value))
+        add("arch:"+repr(value), lambda value=value: _publish_dir_hits_archive(value))
+        add("pip:"+repr(value), lambda value=value: _pages_input_path(value))
+    add("same1", lambda: _same_repo_path("./docs/benchmark_data/", "docs/benchmark_data"))
+    add("same2", lambda: _same_repo_path("/docs/benchmark_data", "docs/benchmark_data"))
+    add("same3", lambda: _same_repo_path(1, "docs/benchmark_data"))
+    add("glob1", lambda: _glob_escape("*"))
+    add("glob2", lambda: _glob_escape("a"))
+    add("has1", lambda: _has_glob("a*"))
+    add("has2", lambda: _has_glob("abc"))
+    add("echo1", lambda: _echo_inner("$(echo a)"))
+    add("echo2", lambda: _echo_inner("`echo -n a`"))
+    add("echo3", lambda: _echo_inner("plain"))
+    add("un1", lambda: _unwrap_echo_literal("$(echo a/b)"))
+    add("un2", lambda: _unwrap_echo_literal("$(echo 'a b')"))
+    add("un3", lambda: _unwrap_echo_literal("$(echo '$a')"))
+    add("rec1", lambda: _recordable_assignment("a"))
+    add("rec2", lambda: _recordable_assignment("$a"))
+    add("rec3", lambda: _recordable_assignment("`a`"))
+    add("look1", lambda: _lookup_parameter("A", {"A": "b"}, ()))
+    add("look2", lambda: _lookup_parameter("1", {}, ("x",)))
+    add("look3", lambda: _lookup_parameter("2", {}, ("x",)))
+    add("look4", lambda: _lookup_parameter("0", {}, ("x",)))
+    add("look5", lambda: _lookup_parameter("GITHUB_WORKSPACE", {}, ()))
+    add("look6", lambda: _lookup_parameter("MISSING", {}, ()))
+    def sig(script, cwd=""):
+        got = _shell_states(script, cwd)
+        return [
+            (s.cwd, s.errexit, s.stopped, tuple(s.paths), s.oldpwd, s.positionals,
+             s.expand_aliases, s.aliases, s.exit_trap)
+            for s in got
+        ]
+    scripts = [
+        "set -- a",
+        "builtin set +e",
+        "command set +e",
+        "eval set +e",
+        "FOO=1\nset -e",
+        "cd",
+        "pushd",
+        "pushd -P",
+        "popd",
+        "OLDPWD=docs\ncd -",
+        "shopt -s expand_aliases\nalias e='true'\ne",
+        "trap 'true' EXIT",
+        "trap -- 'true' EXIT",
+        "trap 'true' EXIT INT",
+        "trap - EXIT",
+        ". missing-file-xyz",
+        "f() { true; }\nf a",
+        "set +e\ncd nope",
+        "true && cd nope",
+        "true || cd nope",
+        "cd nope && true",
+        "alias",
+        "alias e='cd docs'\ne",
+        "shopt -s expand_aliases\nalias e='cd docs && true'\ne",
+        "a() { b; }\nb() { c; }\nc() { d; }\nd() { e; }\ne() { f; }\nf() { cd docs; }\na",
+    ]
+    for script in scripts:
+        add("sig:"+script, lambda script=script: sig(script))
+    def boom():
+        raise RuntimeError("crash")
+    add("call", lambda: _call_checker(boom))
+    yamls = {
+        "bad": ":",
+        "list": "- a",
+        "nojobs": "name: x",
+        "emptyjobs": "jobs: {}",
+        "jobscalar": "jobs:\n  j: 1",
+        "nosteps": "jobs:\n  j: {}\n",
+        "scalarstep": "jobs:\n  j:\n    steps:\n      - true\n",
+    }
+    for name, text in yamls.items():
+        add("doc:"+name, lambda text=text: assert_docs_no_archive_benchmark_dashboard_copy(text, path="p.yml"))
+        add("al:"+name, lambda text=text: assert_benchmark_alert_gh_pages_publish(text, path="p.yml"))
+    publisher = (
+        "jobs:\n  j:\n    steps:\n      - name: Other\n        uses: peaceiris/actions-gh-pages@v4\n"
+        "        with:\n          publish_dir: ./docs/benchmark_data\n"
+        "          destination_dir: dashboard/benchmark_data\n          publish_branch: gh-pages\n"
+    )
+    add("al-name", lambda: assert_benchmark_alert_gh_pages_publish(publisher, path="p.yml"))
+    missing_with = (
+        "jobs:\n  j:\n    steps:\n      - name: Deploy dashboard to GitHub Pages\n"
+        "        uses: peaceiris/actions-gh-pages@v4\n"
+    )
+    add("al-with", lambda: assert_benchmark_alert_gh_pages_publish(missing_with, path="p.yml"))
+    unnamed = (
+        "jobs:\n  j:\n    steps:\n      - uses: peaceiris/actions-gh-pages@v4\n        with:\n"
+        "          publish_dir: ./docs\n          destination_dir: dashboard/benchmark_data\n"
+        "          publish_branch: gh-pages\n"
+    )
+    add("al-unnamed", lambda: assert_benchmark_alert_gh_pages_publish(unnamed, path="p.yml"))
+    docs_pub = (
+        "jobs:\n  j:\n    steps:\n      - uses: peaceiris/actions-gh-pages@v4\n        with:\n"
+        "          publish_dir: ./docs/book\n          destination_dir: .\n          keep_files: false\n"
+    )
+    add("docs-keep", lambda: assert_docs_no_archive_benchmark_dashboard_copy(docs_pub, path="p.yml"))
+    docs_copy = (
+        "jobs:\n  j:\n    steps:\n      - name: Copy\n        run: cp a b\n"
+    )
+    add("docs-ok", lambda: assert_docs_no_archive_benchmark_dashboard_copy(docs_copy, path="p.yml"))
+    add("pad", lambda: (_pad_to_length([], 2, 0, "quoted pad"),))
+
+    add("span-gt", lambda: _leading_redirect_span([">", "f"], 0))
+    add("span-Z", lambda: _leading_redirect_span(["Z", "f"], 0))
+    add("span-empty", lambda: _leading_redirect_span(["", "f"], 0))
+    add("span-lt", lambda: _leading_redirect_span(["<", "f"], 0))
+    add("span-ll", lambda: _leading_redirect_span(["<<", "f"], 0))
+    add("span-gtgt", lambda: _leading_redirect_span([">>", "f"], 0))
+    add("span-amp", lambda: _leading_redirect_span(["&>", "f"], 0))
+    def _exact(name, fn):
+        try:
+            fn()
+            out.append(name + "=NO-RAISE")
+        except AssertionError as exc:
+            out.append(name + "=" + str(exc))
+        except Exception as exc:
+            out.append(name + "!" + type(exc).__name__ + ":" + str(exc))
+    def _prefix(name, fn, prefix):
+        try:
+            fn()
+            out.append(name + "=NO-RAISE")
+        except AssertionError as exc:
+            text_msg = str(exc)
+            out.append(name + "=" + ("ok" if text_msg.startswith(prefix) else "BAD:" + text_msg))
+        except Exception as exc:
+            out.append(name + "!" + type(exc).__name__ + ":" + str(exc))
+    peace = "peaceiris/actions-gh-pages@v4"
+    james = "JamesIves/github-pages-deploy-action@v4"
+    def wf(steps):
+        return "jobs:\n  build:\n    steps:\n" + steps
+    good = (
+        "          publish_dir: ./docs/benchmark_data\n"
+        "          destination_dir: dashboard/benchmark_data\n"
+        "          publish_branch: gh-pages\n"
+    )
+    _prefix("m-bad", lambda: assert_docs_no_archive_benchmark_dashboard_copy(":\n", path="p.yml"), "p.yml: workflow YAML is invalid: ")
+    _exact("m-list", lambda: assert_docs_no_archive_benchmark_dashboard_copy("- a\n", path="p.yml"))
+    _exact("m-jobs", lambda: assert_docs_no_archive_benchmark_dashboard_copy("name: x\n", path="p.yml"))
+    _exact("m-def-alert", lambda: assert_benchmark_alert_gh_pages_publish("jobs: {}\n"))
+    _exact("m-def-docs", lambda: assert_docs_no_archive_benchmark_dashboard_copy("jobs: {}\n"))
+    _exact("m-jobscalar", lambda: assert_docs_no_archive_benchmark_dashboard_copy("jobs:\n  build: 1\n", path="p.yml"))
+    _exact("m-nosteps", lambda: assert_docs_no_archive_benchmark_dashboard_copy("jobs:\n  build: {}\n", path="p.yml"))
+    _exact("m-al-job", lambda: assert_benchmark_alert_gh_pages_publish("jobs:\n  build: 1\n", path="p.yml"))
+    _exact("m-al-steps", lambda: assert_benchmark_alert_gh_pages_publish("jobs:\n  build: {}\n", path="p.yml"))
+    _exact("m-missing-pub", lambda: assert_benchmark_alert_gh_pages_publish(wf("      - run: true\n"), path="p.yml"))
+    _exact("m-name", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Other\n        uses: " + peace + "\n        with:\n" + good), path="p.yml"))
+    _exact("m-with", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n"), path="p.yml"))
+    _exact("m-whole", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n"
+           "          publish_dir: ./docs\n          destination_dir: dashboard/benchmark_data\n          publish_branch: gh-pages\n"), path="p.yml"))
+    _exact("m-bare", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n"
+           "          publish_dir: ./docs/benchmark_data\n          destination_dir: dashboard\n          publish_branch: gh-pages\n"), path="p.yml"))
+    _exact("m-pub", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n"
+           "          publish_dir: ./other\n          destination_dir: dashboard/benchmark_data\n          publish_branch: gh-pages\n"), path="p.yml"))
+    _exact("m-dest", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n"
+           "          publish_dir: ./docs/benchmark_data\n          destination_dir: other\n          publish_branch: gh-pages\n"), path="p.yml"))
+    _exact("m-branch", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n"
+           "          publish_dir: ./docs/benchmark_data\n          destination_dir: dashboard/benchmark_data\n          publish_branch: main\n"), path="p.yml"))
+    _exact("m-ext", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n" + good +
+           "          external_repository: other/repo\n"), path="p.yml"))
+    _exact("m-force", lambda: assert_benchmark_alert_gh_pages_publish(
+        wf("      - name: Deploy dashboard to GitHub Pages\n        uses: " + peace + "\n        with:\n" + good +
+           "          force_orphan: true\n"), path="p.yml"))
+    _exact("m-keep", lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+        wf("      - uses: " + peace + "\n        with:\n          publish_dir: ./docs/book\n          keep_files: false\n"), path="p.yml"))
+    _exact("m-copy", lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+        wf("      - name: Copy\n        run: cp -r docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard\n"), path="p.yml"))
+    _exact("m-copy-unnamed", lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+        wf("      - run: cp -r docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard\n"), path="p.yml"))
+    def _fixture():
+        try:
+            _read_policy_fixture("no-such-dir", "nope.yml")
+        except AssertionError as exc:
+            text_msg = str(exc)
+            prefix = "could not read policy fixture "
+            if not text_msg.startswith(prefix) or ": [Errno 2]" not in text_msg:
+                return "BAD:" + text_msg
+            return "ok"
+        return "NO-RAISE"
+    add("m-fix", _fixture)
+    def boom():
+        raise RuntimeError("crash")
+    _exact("m-call", lambda: _call_checker(boom))
+    _exact("m-cap", lambda: _dedupe_states([_ShellState(f"c{i}", (), (), [], True) for i in range(33)]))
+    def jdocs(lines):
+        body = "        with:\n" + "".join(f"          {line}\n" for line in lines)
+        return wf(f"      - name: Deploy\n        uses: {james}\n{body}")
+    _exact("m-j-folder", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["folder: docs/archive/benchmark_dashboard", "target-folder: site", "force: false"]), path="p.yml"))
+    _exact("m-j-root", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["folder: docs/book", "force: false"]), path="p.yml"))
+    _exact("m-j-dash", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["target-folder: dashboard", "force: false"]), path="p.yml"))
+    _exact("m-j-alert", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["target-folder: dashboard/benchmark_data", "force: false"]), path="p.yml"))
+    _exact("m-j-branch", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["target-folder: site", "branch: main", "force: false"]), path="p.yml"))
+    _exact("m-j-single", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["target-folder: site", "single-commit: true", "force: false"]), path="p.yml"))
+    _exact("m-j-force", lambda: assert_docs_no_archive_benchmark_dashboard_copy(jdocs(["target-folder: site", "force: true"]), path="p.yml"))
+    _exact("m-orphan", lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+        wf(f"      - name: Deploy\n        uses: {peace}\n        with:\n          force_orphan: true\n          keep_files: true\n          publish_dir: ./docs/book\n"), path="p.yml"))
+    _exact("m-ddest", lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+        wf(f"      - name: Deploy\n        uses: {peace}\n        with:\n          destination_dir: dashboard\n          keep_files: true\n          publish_dir: ./docs/book\n"), path="p.yml"))
+    _exact("m-dpub", lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+        wf(f"      - name: Deploy\n        uses: {peace}\n        with:\n          publish_dir: docs/archive/benchmark_dashboard\n          keep_files: true\n"), path="p.yml"))
+    def jalert(lines):
+        body = "        with:\n" + "".join(f"          {line}\n" for line in lines)
+        return wf("      - name: Deploy dashboard to GitHub Pages\n" f"        uses: {james}\n{body}")
+    _exact("m-a-folder", lambda: assert_benchmark_alert_gh_pages_publish(jalert(["folder: other", "target-folder: dashboard/benchmark_data", "force: false"]), path="p.yml"))
+    _exact("m-a-target", lambda: assert_benchmark_alert_gh_pages_publish(jalert(["folder: docs/benchmark_data", "target-folder: other", "force: false"]), path="p.yml"))
+    _exact("m-a-single", lambda: assert_benchmark_alert_gh_pages_publish(jalert(["folder: docs/benchmark_data", "target-folder: dashboard/benchmark_data", "single-commit: true", "force: false"]), path="p.yml"))
+    _exact("m-a-branch", lambda: assert_benchmark_alert_gh_pages_publish(jalert(["folder: docs/benchmark_data", "target-folder: dashboard/benchmark_data", "branch: main", "force: false"]), path="p.yml"))
+    _exact("m-a-repo", lambda: assert_benchmark_alert_gh_pages_publish(jalert(["folder: docs/benchmark_data", "target-folder: dashboard/benchmark_data", "repository-name: other", "force: false"]), path="p.yml"))
+    _exact("m-a-force", lambda: assert_benchmark_alert_gh_pages_publish(jalert(["folder: docs/benchmark_data", "target-folder: dashboard/benchmark_data"]), path="p.yml"))
+    add("resolve-star2", lambda: _resolve_run_path("/*", "docs"))
+    add("tick-end", lambda: _closing_backtick("`\\`", 0))
+    add("end-amp", lambda: _redirect_operator_end("cmd&>&x", 3, "cmd"))
+    short = {chr(ord("A") + i): "$" + chr(ord("B") + i) for i in range(5)}
+    short["F"] = "done"
+    longc = {chr(ord("A") + i): "$" + chr(ord("B") + i) for i in range(8)}
+    longc["I"] = "done"
+    add("chain6", lambda: _expand_parameters("$A", short, ()))
+    add("chain9", lambda: _expand_parameters("$A", longc, ()))
+    add("cycle", lambda: _expand_parameters("$A", {"A": "$B", "B": "$A"}, ()))
+    add("fn-esc", lambda: _extract_functions('a() { echo "\\""; }\n'))
+    more_strips = [
+        (["cp", ">", "f"], [False, False, True]),
+        (["cp", ">", "f"], [False, True, False]),
+        (["x", ">", "f"], [True, False, False]),
+        ([">", "f"], [False, False]),
+        (["cp", ">&2", "f"], [False, False, False]),
+        (["cp", ">", "f", ">", "g"], [False, False, False, False, False]),
+    ]
+    for words, quoted in more_strips:
+        add(
+            "strip2:" + repr((words, quoted)),
+            lambda words=words, quoted=quoted: _strip_trailing_redirects(
+                list(words), list(quoted), [None] * len(words)
+            ),
+        )
+    alias2 = _ShellState("", (), (), [], True, expand_aliases=True, aliases=(("e", "cd docs"),))
+    add("alias2", lambda: _expand_one_alias("e a b", alias2))
+    for args in (
+        ["-s", "expand_aliases", "errexit"],
+        ["-so", "errexit", "expand_aliases"],
+        ["-s", "--", "expand_aliases"],
+        ["--", "-s", "expand_aliases"],
+    ):
+        add("shopt2:" + repr(args), lambda args=args: _read_shopt(args, False, False))
+    for shell in ("bash -o errexit +e", "bash -ex +e", "bash +e -o errexit"):
+        add("tmpl2:" + shell, lambda shell=shell: _template_errexit(shell))
+    _exact(
+        "alert-two",
+        lambda: assert_benchmark_alert_gh_pages_publish(
+            wf(
+                "      - name: Deploy dashboard to GitHub Pages\n"
+                f"        uses: {james}\n"
+                "        with:\n"
+                "          folder: docs/benchmark_data\n"
+                "          target-folder: dashboard/benchmark_data\n"
+                "          force: false\n"
+                "      - name: Deploy dashboard to GitHub Pages\n"
+                f"        uses: {peace}\n"
+                "        with:\n"
+                "          publish_dir: ./other\n"
+                "          destination_dir: dashboard/benchmark_data\n"
+                "          publish_branch: gh-pages\n"
+            ),
+            path="p.yml",
+        ),
+    )
+    _exact(
+        "docs-nowith",
+        lambda: assert_docs_no_archive_benchmark_dashboard_copy(
+            wf(f"      - name: Deploy\n        uses: {peace}\n"),
+            path="p.yml",
+        ),
+    )
+    _exact(
+        "alert-unnamed",
+        lambda: assert_benchmark_alert_gh_pages_publish(
+            wf(
+                "      - name: Deploy dashboard to GitHub Pages\n"
+                f"        uses: {james}\n"
+                "        with:\n"
+                "          folder: docs/benchmark_data\n"
+                "          target-folder: dashboard/benchmark_data\n"
+                "          force: false\n"
+                f"      - uses: {james}\n"
+                "        with:\n"
+                "          folder: other\n"
+                "          target-folder: dashboard/benchmark_data\n"
+                "          force: false\n"
+            ),
+            path="p.yml",
+        ),
+    )
+    add("fn-q", lambda: _extract_functions('("\\")'))
+    add("fn-after-quote", lambda: _extract_functions('echo "\\""\na() { true; }'))
+    add("fn-after-z", lambda: _extract_functions('"Z"\na() { true; }'))
+    add("words-bt", lambda: _shell_words("`echo a` b"))
+    add("tmpl-o", lambda: _template_errexit("bash -o"))
+    add("st-def", lambda: _ShellState("", (), (), []).errexit)
+    add(
+        "clone-trap",
+        lambda: _clone_state(
+            _ShellState("", (), (), [], True, exit_trap="cd")
+        ).exit_trap,
+    )
+    add("depth-plain", lambda: _opening_depth(["if", "cd"], ["cd"], 0))
+    add(
+        "depth-q",
+        lambda: _opening_depth(["if", "if", "cd"], ["cd"], 0, [True, False, False]),
+    )
+    add("alias-eq", lambda: _alias_binding(["alias", "abc"]))
+    add(
+        "read-dot",
+        lambda: _read_workspace_file("docs/../scripts/ci/test_workflow_policy.py")
+        is not None,
+    )
+    add(
+        "read-abs",
+        lambda: _read_workspace_file(
+            str((ROOT / "scripts/ci/test_workflow_policy.py").resolve())
+        )
+        is not None,
+    )
+    add(
+        "read-slash",
+        lambda: _read_workspace_file("scripts/ci//test_workflow_policy.py") is not None,
+    )
+    add("quote-end", lambda: _extract_functions('"\\'))
+    add("dollar-end", lambda: _shell_words("a$"))
+    add("dollar-scan", lambda: _extract_functions("a$"))
+    add("subst-fn", lambda: _extract_functions("$( \nf() { true; }"))
+    add("glued-subst", lambda: _expand_parameters("$(echo)x", {}))
+    add("glued-tick", lambda: _expand_parameters("a$b`echo`x", {}))
+    add("glued-word", lambda: _shell_words("`echo a`b"))
+    add("paren-escape", lambda: _closing_paren('("\\"")x)y', 0))
+    add("tick-escape", lambda: _closing_backtick("`a\\x`y`", 0))
+    add("unset-brace", lambda: _expand_parameters("${NOTSET}x", {}))
+    add("template-plus", lambda: _template_errexit("bash -e +o errexit"))
+    add(
+        "conditional-eval",
+        lambda: [state.cwd for state in _shell_states("if eval 'cd scripts'; then true; fi", "")],
+    )
+    add("fn-open", lambda: _extract_functions("f() { true"))
+    add("fn-gap", lambda: _extract_functions("f() echo\n{ true; }"))
+    add(
+        "quoted-glob",
+        lambda: [state.cwd for state in _shell_states('X=scripts*\ncd "$X"', "")],
+    )
+    add(
+        "conditional-set",
+        lambda: [state.errexit for state in _shell_states("if set +e; then true; fi", "")],
+    )
+    add(
+        "glob-pushd",
+        lambda: [
+            (state.cwd, tuple(state.stack))
+            for state in _shell_states("pushd scripts*", "")
+        ],
+    )
+    add(
+        "conditional-positionals",
+        lambda: [state.positionals for state in _shell_states("if set -- x; then true; fi", "")],
+    )
+    return "\n".join(out)
 
 class WorkflowPolicyTest(unittest.TestCase):
     def test_pr_workflows_cancel_only_pull_requests(self) -> None:
@@ -5745,6 +6353,11 @@ jobs:
             _call_checker(crash)
         self.assertIn("RuntimeError", str(caught.exception))
 
+
+
+    def test_pages_checker_branch_results(self) -> None:
+        """Pin helper results and exact checker messages the mutation sweep reads."""
+        self.assertEqual(_pages_branch_results(), _PAGES_BRANCH_ORACLE)
 
 if __name__ == "__main__":
     unittest.main()
