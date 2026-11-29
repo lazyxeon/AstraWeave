@@ -451,7 +451,7 @@ _ECHO_LITERAL = re.compile(r"\$\(\s*echo\s+(?:-n\s+)?(.+?)\s*\)\Z")
 _ECHO_BACKTICK = re.compile(r"`\s*echo\s+(?:-n\s+)?(.+?)\s*`\Z")
 _ECHO_METACHARACTERS = frozenset("$`;&|<>(){}\\")
 _TARGET_DIRECTORY_PREFIXES = ("--target-directory=", "--target=")
-_ASSIGNMENT_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_ASSIGNMENT_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$")
 _JAMESIVES_DEPLOY = "github-pages-deploy-action"
 _JAMESIVES_FOLDER = "docs/benchmark_data"
 _JAMESIVES_TARGET = "dashboard/benchmark_data"
@@ -677,6 +677,34 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                     glob_buf.append(_glob_escape(char))
                     quoted_any = True
                 index += 1
+                continue
+            if char == "$" and index + 1 < limit and command[index + 1] in "'\"":
+                kind = command[index + 1]
+                if kind == "'":
+                    end = _closing_ansi_quote(command, index + 2)
+                    decoded = _ansi_c_decode(command[index + 2 : end])
+                    buf.append(decoded)
+                    glob_buf.extend(_glob_escape(item) for item in decoded)
+                    quoted_any = True
+                    index = end + 1
+                    continue
+                end = index + 2
+                locale_at = index + 1
+                while end < limit:
+                    if end <= locale_at:
+                        raise AssertionError("shell word scan did not advance")
+                    locale_at = end
+                    if command[end] == "\\" and end + 1 < limit:
+                        end += 2
+                        continue
+                    if command[end] == '"':
+                        break
+                    end += 1
+                inner = command[index + 2 : end if end < limit else limit].replace("\\", "")
+                buf.append(inner)
+                glob_buf.extend(_glob_escape(item) for item in inner)
+                quoted_any = True
+                index = end + 1 if end < limit else limit
                 continue
             if char in "'\"":
                 quote = char
@@ -986,6 +1014,13 @@ def _directory_outcomes(
         expanded = _unwrap_echo_literal(
             _expand_assigned_word(words[1], env, state.positionals)
         )
+        expanded = _expand_tilde_word(
+            expanded,
+            home=env.get("HOME", ""),
+            oldpwd=state.oldpwd,
+            oldpwd_set=state.oldpwd_set,
+            cwd=state.cwd,
+        )
         word_quoted = quoted[1] if len(quoted) > 1 else False
         if expanded != words[1]:
             words[1] = expanded
@@ -995,6 +1030,13 @@ def _directory_outcomes(
                 pattern = expanded
     word = words[1] if len(words) > 1 else ""
     command = words[0] if words else ""
+    if command == "cd" and not word and env.get("HOME", ""):
+        return [(_resolve_run_path(env["HOME"], state.cwd), tuple(state.stack))]
+    if command == "pushd" and len(word) > 1 and word[0] == "+" and word[1:].isdigit():
+        rotated = _pushd_rotation(state.cwd, tuple(state.stack), int(word[1:]))
+        if rotated is None:
+            return None
+        return [rotated]
     if command == "cd" and word == "-":
         if not state.oldpwd_set:
             return None
@@ -1082,7 +1124,27 @@ def _command_basename(word: str) -> str:
 
 
 def _recordable_assignment(value: str) -> bool:
-    return "$" not in value and "`" not in value
+    """False when a backtick or an unexpanded ``$name`` remains.
+
+    A single-quoted dollar is stored escaped, so eval and trap can parse it
+    again. An unescaped ``$`` is not stored.
+    """
+    if "`" in value:
+        return False
+    index = 0
+    limit = len(value)
+    previous = -1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("assignment scan did not advance")
+        previous = index
+        if value[index] == "\\" and index + 1 < limit and value[index + 1] in "$`":
+            index += 2
+            continue
+        if value[index] == "$":
+            return False
+        index += 1
+    return True
 
 
 def _lookup_parameter(
@@ -1225,6 +1287,73 @@ def _expand_assigned_word(
     return _expand_parameters(word, env, positionals)
 
 
+def _reparse_expansion(text: str) -> str:
+    """Turn a stored single-quoted dollar into syntax for eval or trap.
+
+    The word scanner keeps that dollar escaped so a later ordinary word does
+    not expand it. eval and trap parse the value again, the way bash does.
+    """
+    return text.replace("\\$", "$").replace("\\`", "`")
+
+
+def _expand_tilde_word(
+    word: str,
+    *,
+    home: str,
+    oldpwd: str,
+    oldpwd_set: bool,
+    cwd: str,
+) -> str:
+    """Expand a leading ``~``, ``~-``, or ``~+``, including a slash prefix."""
+    if word == "~" or word.startswith("~/"):
+        if not home:
+            return word
+        suffix = word[1:]
+        return home + suffix if suffix else home
+    if word == "~-" or word.startswith("~-/"):
+        if not oldpwd_set:
+            return word
+        suffix = word[2:]
+        if not suffix:
+            return "/" + oldpwd if oldpwd else "/"
+        return "/" + _posix_norm(f"{oldpwd}{suffix}")
+    if word == "~+" or word.startswith("~+/"):
+        suffix = word[2:]
+        if not suffix:
+            return "/" + cwd if cwd else "/"
+        return "/" + _posix_norm(f"{cwd}{suffix}")
+    return word
+
+
+def _known_tilde(word: str) -> bool:
+    """True for ``~``, ``~-``, ``~+``, and a slash immediately after one of those."""
+    return (
+        word == "~"
+        or word.startswith("~/")
+        or word == "~-"
+        or word.startswith("~-/")
+        or word == "~+"
+        or word.startswith("~+/")
+    )
+
+
+def _pushd_rotation(
+    cwd: str, stack: tuple[str, ...], count: int
+) -> tuple[str, tuple[str, ...]] | None:
+    """Rotate the directory stack the way ``pushd +N`` does.
+
+    Index 0 is the current directory. None when ``N`` is past the end of the
+    stack, which is how bash fails that rotation.
+    """
+    dirs = [cwd, *reversed(stack)]
+    if count < 0 or count >= len(dirs):
+        return None
+    if count == 0:
+        return cwd, stack
+    rotated = dirs[count:] + dirs[:count]
+    return rotated[0], tuple(reversed(rotated[1:]))
+
+
 def _path_from_copy_word(command: str, word: str) -> str | None:
     """Path argument of a copy command, including cp/mv --target-directory= and --target=."""
     if command in ("cp", "mv"):
@@ -1269,7 +1398,8 @@ def _run_paths(run_text: str, cwd: str) -> list[str]:
     word is skipped even when it is quoted. command followed by an option is
     left in place. A leading NAME=value is skipped. An assignment-only command
     expands a workspace prefix and a stored parameter in the value, then stores
-    it when no $ or backtick remains. A later copy word that is $name, ${name},
+    it when no unexpanded $name and no backtick remain. A single-quoted dollar
+    is stored escaped. A later copy word that is $name, ${name},
     $n, or ${n} uses that value, including a one-character name and more text
     in the same word.
     echo, or echo -n, of one literal path is reduced when $(...) or backticks
@@ -1383,12 +1513,19 @@ def _opening_depth(
 
 def _stored_env(
     env: tuple[tuple[str, str], ...],
-    assignments: list[tuple[str, str]],
+    assignments: list[tuple[str, str, bool]],
     positionals: tuple[str, ...] = (),
 ) -> tuple[tuple[str, str], ...]:
+    """Store assignment values. ``+=`` appends to the stored value.
+
+    An unexpanded ``$name`` or a backtick is not stored. A single-quoted
+    dollar is kept escaped so a later ordinary word does not expand it.
+    """
     updated = dict(env)
-    for name, value in assignments:
+    for name, value, append in assignments:
         expanded = _expand_assignment_value(value, updated, positionals)
+        if append:
+            expanded = updated.get(name, "") + expanded
         if _recordable_assignment(expanded):
             updated[name] = expanded
         else:
@@ -1402,7 +1539,13 @@ def _record_copy(state: _ShellState, rest: list[str]) -> None:
         return
     env = dict(state.env)
     for word in rest[1:]:
-        expanded = _expand_assigned_word(word, env, state.positionals)
+        expanded = _expand_tilde_word(
+            _expand_assigned_word(word, env, state.positionals),
+            home=env.get("HOME", ""),
+            oldpwd=state.oldpwd,
+            oldpwd_set=state.oldpwd_set,
+            cwd=state.cwd,
+        )
         path_word = _path_from_copy_word(command_name, expanded)
         if path_word is None:
             continue
@@ -1508,7 +1651,7 @@ def _apply_assignment(
     states: list[_ShellState],
     words: list[str],
     quoted: list[bool],
-    assignments: list[tuple[str, str]],
+    assignments: list[tuple[str, str, bool]],
     carry: bool,
     uncertain: bool,
 ) -> list[_ShellState]:
@@ -1522,7 +1665,7 @@ def _apply_assignment(
         new_flag = _next_errexit(words, quoted, state.errexit)
         new_old = state.oldpwd
         new_set = state.oldpwd_set
-        if carry and any(name == "OLDPWD" for name, _ in assignments):
+        if carry and any(name == "OLDPWD" for name, _value, _append in assignments):
             raw = dict(new_env).get("OLDPWD", "")
             # An empty value does not name the workspace root. cd - stays here.
             new_old = _resolve_run_path(raw, state.cwd) if raw else state.cwd
@@ -1969,7 +2112,7 @@ def _apply_command(
     )
     if not body:
         return states, compound
-    assignments: list[tuple[str, str]] = []
+    assignments: list[tuple[str, str, bool]] = []
     index = 0
     previous = -1
     while index < len(body):
@@ -1979,7 +2122,7 @@ def _apply_command(
         match = _ASSIGNMENT_WORD.match(body[index])
         if match is None:
             break
-        assignments.append((match.group(1), match.group(2)))
+        assignments.append((match.group(1), match.group(3), match.group(2) == "+="))
         index += 1
     rest = body[index:]
     rest_quoted = body_quoted[index:]
@@ -2012,7 +2155,8 @@ def _apply_command(
         ) -> list[_ShellState]:
             env = dict(state.env)
             parts = [
-                _expand_parameters(word, env, state.positionals) for word in args
+                _reparse_expansion(_expand_parameters(word, env, state.positionals))
+                for word in args
             ]
             return _interpret([state], " ".join(parts), functions, depth + 1)
 
@@ -2052,7 +2196,11 @@ def _apply_command(
             def _trap(
                 state: _ShellState, body_text: str = trap_body
             ) -> list[_ShellState]:
-                return [_clone_state(state, exit_trap=body_text, exit_trap_set=True)]
+                env = dict(state.env)
+                expanded = _reparse_expansion(
+                    _expand_parameters(body_text, env, state.positionals)
+                )
+                return [_clone_state(state, exit_trap=expanded, exit_trap_set=True)]
 
             return _keep_and_run(states, uncertain, follows, _trap), compound
     if rest and rest[0] == "alias":
@@ -2192,6 +2340,7 @@ _BINDING_COMMANDS = frozenset(
         "local",
         "readonly",
         "export",
+        "getopts",
     }
 )
 _UNMODELED_ORDER = (
@@ -2213,6 +2362,10 @@ _UNMODELED_ORDER = (
     "here-string",
     "process-substitution",
     "shell-c",
+    "for-binding",
+    "case",
+    "coproc",
+    "tilde",
 )
 _ALLOWLIST_PATH = ROOT / "scripts" / "ci" / "pages_unmodeled_allowlist.txt"
 
@@ -2256,9 +2409,49 @@ def _ansi_c_decode(body: str) -> str:
             out.append(chr(int(body[index + 2 : end], 16)))
             index = end
             continue
+        if nxt in "uU":
+            width = 4 if nxt == "u" else 8
+            end = index + 2
+            while end < limit and end < index + 2 + width and body[end] in "0123456789abcdefABCDEF":
+                end += 1
+            if end == index + 2:
+                out.append(nxt)
+                index += 2
+                continue
+            out.append(chr(int(body[index + 2 : end], 16)))
+            index = end
+            continue
         out.append(nxt)
         index += 2
     return "".join(out)
+
+
+def _ansi_c_rejected_escape(body: str) -> bool:
+    """True for hex, octal, or unicode escapes inside an ANSI-C quote.
+
+    ``\\u`` and ``\\U`` are the two unicode widths. A backslash that does not
+    introduce one of those three forms is not this rejection.
+    """
+    index = 0
+    limit = len(body)
+    hex_digits = "0123456789abcdefABCDEF"
+    previous = -1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("ansi-c scan did not advance")
+        previous = index
+        if body[index] != "\\" or index + 1 >= limit:
+            index += 1
+            continue
+        nxt = body[index + 1]
+        if nxt in "01234567":
+            return True
+        if nxt == "x" and index + 2 < limit and body[index + 2] in hex_digits:
+            return True
+        if nxt in "uU" and index + 2 < limit and body[index + 2] in hex_digits:
+            return True
+        index += 2
+    return False
 
 
 def _closing_ansi_quote(text: str, start: int) -> int:
@@ -2322,7 +2515,10 @@ def _scan_command_tokens(command: str) -> list[_CmdToken]:
             if char == "$" and index + 1 < limit and command[index + 1] == "'":
                 plain = False
                 end = _closing_ansi_quote(command, index + 2)
-                buf.append(_ansi_c_decode(command[index + 2 : end]))
+                ansi_body = command[index + 2 : end]
+                if _ansi_c_rejected_escape(ansi_body):
+                    escaped = True
+                buf.append(_ansi_c_decode(ansi_body))
                 index = end + 1
                 continue
             if char == "'":
@@ -2457,14 +2653,18 @@ def _scan_command_tokens(command: str) -> list[_CmdToken]:
 def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
     """Constructs this checker does not model, found on parsed command words.
 
-    Quote removal and ANSI-C ``$'...'`` decoding run first. Compound keywords
+    Quote removal, ANSI-C ``$'...'`` decoding, locale quotes, and empty-quote
+    joins run first, including on operand words. Compound keywords
     (``if``, ``then``, ``do``, ``{``, and the rest of ``_COMPOUND_KEYWORDS``)
     are not commands. A command name that is not a plain literal is
     ``command-word``. The other names are ``eval``, ``trap``, ``alias``,
     ``source``, ``glob``, ``backslash``, ``set--``, ``brace``, ``subshell``,
     ``wrapper``, ``command-option``, ``cd-option``, ``binding``, ``ifs``,
-    ``here-string``, ``process-substitution``, and ``shell-c``. Call depth
-    over the cap is recorded on the shell state instead of here.
+    ``here-string``, ``process-substitution``, ``shell-c``, ``for-binding``,
+    ``case``, ``coproc``, and ``tilde``. A hex, octal, or unicode escape
+    inside an ANSI-C quote is ``backslash``. A function body written as
+    parentheses is ``subshell``. Call depth over the cap is recorded on the
+    shell state instead of here.
     """
     found: set[str] = set()
     for command, _carry, _may_fail, _follows in _split_shell_commands(run_text):
@@ -2482,6 +2682,10 @@ def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
                 found.add("here-string")
             if tok.proc:
                 found.add("process-substitution")
+            if tok.subshell:
+                found.add("subshell")
+            if tok.text.startswith("~") and not _known_tilde(tok.text):
+                found.add("tilde")
         texts = [tok.text for tok in tokens]
         index = 0
         limit = len(tokens)
@@ -2491,6 +2695,10 @@ def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
                 raise AssertionError("command token scan did not advance")
             previous = index
             tok = tokens[index]
+            if tok.plain and tok.text == "for":
+                found.add("for-binding")
+            if tok.plain and tok.text == "case":
+                found.add("case")
             if tok.plain and tok.text in _COMPOUND_KEYWORDS:
                 index += 1
                 continue
@@ -2499,8 +2707,9 @@ def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
                 if span:
                     index += span
                     continue
-            if _ASSIGNMENT_WORD.match(tok.text):
-                if tok.text.startswith("IFS="):
+            matched = _ASSIGNMENT_WORD.match(tok.text)
+            if matched:
+                if matched.group(1) == "IFS":
                     found.add("ifs")
                 index += 1
                 continue
@@ -2542,6 +2751,8 @@ def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
             found.add("source")
         elif name in ("exec", "env"):
             found.add("wrapper")
+        elif name == "coproc":
+            found.add("coproc")
         elif name in _BINDING_COMMANDS:
             found.add("binding")
         elif name == "set" and any(item.text == "--" for item in tokens[index + 1 :]):
@@ -3146,7 +3357,7 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     is not a command separator. A function body runs when that function is
     called, and the call binds the function's arguments. cd - uses the
     previous directory, including the workspace root. Distinct previous
-    directories stay in their states.     An OLDPWD assignment sets that directory when the value is not empty.
+    directories stay in their states. An OLDPWD assignment sets that directory when the value is not empty.
     An empty value does not name the workspace root, and cd - stays in the
     current directory. A cd stores the previous directory in OLDPWD, and a
     later cd of that parameter uses it. CDPATH is searched for a cd operand
@@ -3157,19 +3368,28 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     the parameter in the word. A single-quoted assignment value is not
     expanded, and a workspace prefix inside that value is not stripped. A
     $GITHUB_WORKSPACE, ${GITHUB_WORKSPACE}, or GITHUB_WORKSPACE prefix is
-    resolved from the workspace root. A run block that contains an unmodeled
-    construct is rejected. The constructs are found on parsed command words
-    after quote removal, ANSI-C $'...' decoding, and the compound keywords
-    if, then, else, elif, fi, do, done, for, while, until, case, esac, in,
-    !, {, and }. They are: a command name that is not a plain literal
-    (command-word); eval; trap; alias; source (. or source); an unquoted
-    glob character (*, ?, or [); a backslash escape; set --; brace expansion;
-    a subshell; exec or env (wrapper); command or builtin followed by an
+    resolved from the workspace root. cd with no operand uses HOME when HOME
+    is set. ~, ~-, and ~+ expand as a cd operand or a path prefix, including
+    a slash after the tilde. pushd +N rotates the directory stack. A run
+    block that contains an unmodeled construct is rejected. The constructs
+    are found on parsed command words after quote removal, ANSI-C $'...'
+    decoding, locale $"..." quotes, and empty-quote joins. Those quote forms
+    are also decoded on operand words before the path is resolved. Compound
+    keywords if, then, else, elif, fi, do, done, for, while, until, case,
+    esac, in, !, {, and } are not commands. They are: a command name that is
+    not a plain literal (command-word); eval; trap; alias; source (. or
+    source); an unquoted glob character (*, ?, or [); an unquoted backslash,
+    and a hex, octal, or unicode \\u or \\U escape inside an ANSI-C quote;
+    set --; brace expansion; a subshell, including a function body written
+    as parentheses; exec or env (wrapper); command or builtin followed by an
     option other than -v or -V (command-option); cd -P, cd --, or another cd
     option (cd-option); printf, read, mapfile, readarray, declare, typeset,
-    local, readonly, or export (binding); an IFS assignment; a here-string;
-    a process substitution; and bash, sh, or dash with -c or a non-literal
-    argument (shell-c). Call depth over the cap is rejected the same way.
+    local, readonly, export, or getopts (binding); an IFS assignment or an
+    IFS append; a here-string; a process substitution; bash, sh, or dash
+    with -c or a non-literal argument (shell-c); a for-loop variable binding
+    (for-binding); a case statement (case); a coproc prefix (coproc); and a
+    tilde form other than ~, ~-, ~+, or a slash after one of those (tilde).
+    Call depth over the cap is rejected the same way.
     A row in scripts/ci/pages_unmodeled_allowlist.txt exempts one step only
     while the sha256 of that step's run text equals the digest in the row.
     The columns are the workflow path, the job key, the step name, and the
@@ -3206,7 +3426,12 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     command
     followed by an option is left in place. A leading NAME=value is skipped.
     An assignment-only command expands a workspace prefix and a stored
-    parameter in the value, then stores it when no $ or backtick remains.
+    parameter in the value, then stores it when no unexpanded $name and no
+    backtick remain. A single-quoted dollar is stored escaped. += appends
+    to the stored value. A single-quoted dollar stays escaped in a later
+    ordinary word. eval of a parameter, and a trap body taken from a
+    parameter, parse that value again, so a modeled copy on an exempt step
+    is still reported.
     A later copy word that is $name, ${name}, $n, or ${n} uses it, including
     a one-character name and more text in the same word. cp and mv contribute a
     --target-directory= or --target= value. echo, or echo -n, of one literal
@@ -3226,7 +3451,7 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     contains github-pages-deploy-action; a folder or target-folder that
     begins with a backslash; a parameter expansion other than $name,
     ${name}, $n, and ${n}; a cd of $RUNNER_TEMP; a copy run through sudo,
-    time, xargs, or nohup; an assignment prefix in front of command cd.     The
+    time, xargs, or nohup; an assignment prefix in front of command cd. The
     allowlist exemption covers one step only while the sha256 of its run
     text matches scripts/ci/pages_unmodeled_allowlist.txt. It skips the
     unmodeled-construct rejection and the call-depth rejection. A modeled
@@ -6988,9 +7213,15 @@ jobs:
             with self.subTest(directory=directory):
                 self._assert_pages_form(directory)
 
-    def _assert_bash_copy(self, script: str, *, writes: bool) -> None:
+    def _assert_bash_copy(
+        self, script: str, *, writes: bool, allow_unmodeled: bool = False
+    ) -> None:
         """Checker verdict for one run, and whether bash -e writes the book."""
-        self.assertIs(_archive_copied_onto_book(script, ""), writes, script)
+        self.assertIs(
+            _archive_copied_onto_book(script, "", allow_unmodeled=allow_unmodeled),
+            writes,
+            script,
+        )
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             archive = root / "docs" / "archive" / "benchmark_dashboard"
@@ -7124,6 +7355,120 @@ jobs:
             "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
             writes=False,
         )
+
+    def test_modeled_operands_match_bash(self) -> None:
+        """Quoted operands, appends, and the new shell classes write under bash -e."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        copy = f"cp -r {archive} {book}"
+        scripts = (
+            f"cp -r $'{archive}' $'{book}'",
+            f"mv $'{archive}' $'{book}'",
+            "cp -r docs/archive/benchmark_$''dashboard docs/book/dash$''board/benchmark_dashboard",
+            'cp -r docs/archive/benchmark_$""dashboard docs/book/dashboard/benchmark_dashboard',
+            'cp -r $"docs/archive/benchmark_dashboard" $"docs/book/dashboard/benchmark_dashboard"',
+            f"cd $'docs/archive'\ncp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            f"pushd $'docs/archive'\ncp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "cd docs/book\nOLDPWD=$'../archive'\ncd -\ncp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            f"A=$'{archive}'\nB=$'{book}'\ncp -r \"$A\" \"$B\"",
+            "publish() { cp -r \"$1\" \"$2\"; }\n"
+            f"publish $'{archive}' $'{book}'",
+            f"cp -r $'docs/archive/'benchmark_dashboard $'docs/book/dashboard/'benchmark_dashboard",
+            r"cp -r $'docs/archive/benchmark_d\x61shboard' $'docs/book/d\x61shboard/benchmark_dashboard'",
+            r"cp -r $'docs/archive/\u0062enchmark_dashboard' $'docs/book/dashboard/\u0062enchmark_dashboard'",
+            r"cp -r $'docs/archive/\U00000062enchmark_dashboard' $'docs/book/dashboard/benchmark_dashboard'",
+            r"cp -r $'docs/archive/benchmark_d\141shboard' $'docs/book/d\141shboard/benchmark_dashboard'",
+            "IFS+=,\n"
+            f"pair={archive},{book}\n"
+            "cp -r $pair",
+            "A=\n"
+            f"A+={archive}\n"
+            f'cp -r "$A" {book}',
+            "for src in docs/archive/benchmark_dashboard; do\n"
+            'cp -r "$src" docs/book/dashboard/benchmark_dashboard\n'
+            "done",
+            "for dir in docs/archive; do\n"
+            'cd "$dir"\n'
+            "done\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "case keep in\n"
+            f"keep) {copy} ;;\n"
+            "esac",
+            "f() (\n"
+            f"  {copy}\n"
+            ")\n"
+            "f",
+            f"coproc {copy}\nwait",
+            "getopts a: opt -a docs/archive/benchmark_dashboard\n"
+            f'cp -r "$OPTARG" {book}',
+            "f() {\n"
+            '  getopts a: opt -a "$1"\n'
+            '  cp -r "$OPTARG" "$2"\n'
+            "}\n"
+            f"f {archive} {book}",
+            "HOME=docs/archive\n"
+            "cd ~\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "HOME=docs\n"
+            "cp -r ~/archive/benchmark_dashboard ~/book/dashboard/benchmark_dashboard",
+            "cd docs/archive\n"
+            "cd ../book\n"
+            "cd ~-\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "cd docs/archive\n"
+            "cp -r ~+/benchmark_dashboard ~+/../book/dashboard/benchmark_dashboard",
+            "HOME=docs/archive\n"
+            "cd\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "cd docs/archive\n"
+            "pushd ../book\n"
+            "pushd +1\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_bash_copy(script, writes=True)
+
+    def test_source_word_rejects_unreadable_script(self) -> None:
+        """A sourced copy the interpreter cannot read is still rejected."""
+        copy = (
+            "cp -r docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard"
+        )
+        for opener in (".", "source"):
+            script = (
+                "mkdir -p hidden\n"
+                f"echo {copy} > hidden/payload.sh\n"
+                f"{opener} hidden/payload.sh\n"
+            )
+            with self.subTest(opener=opener):
+                self._assert_bash_copy(script, writes=True)
+
+    def test_errexit_default_stops_after_failed_cd(self) -> None:
+        """The default errexit stops the copy after a missing directory."""
+        self._assert_bash_copy(
+            "cd missing-dir\n"
+            "cp -r docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard",
+            writes=False,
+        )
+
+    def test_allowlisted_eval_and_trap_expand_parameters(self) -> None:
+        """An exempt step still records eval and trap copies taken from parameters."""
+        copy = (
+            "cp -r docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard"
+        )
+        eval_script = (
+            "CMD='publish() { cp -r \"$1\" \"$2\"; }; publish "
+            "docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard'\n"
+            'eval "$CMD"\n'
+        )
+        trap_script = f"B='{copy}'\n" 'trap "$B" EXIT\n' "true\n"
+        for script in (eval_script, trap_script, f"eval '{copy}'", f"trap '{copy}' EXIT\ntrue"):
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_bash_copy(script, writes=True, allow_unmodeled=True)
+                self._assert_bash_copy(script, writes=True, allow_unmodeled=False)
 
     def test_scan_loops_terminate(self) -> None:
         holder: dict[str, object] = {}
