@@ -2366,10 +2366,19 @@ class WorkflowPolicyTest(unittest.TestCase):
         `permissions`, and `jobs`. The `${{` on that line is not preceded
         by a space. The other guards do not see that line, and
         `_gpu_frame_budget_guard_failures` on that text equals
-        `["gpu-frame-budget expression"]`. Nine samples are pinned to the
-        `_replace_once` text: five insertions (`pull_request_target`,
-        `pull_request`, `id-token: write`, `permissions: write-all`,
-        `run: echo x`) and four replacements (`runs-on: ubuntu-latest`,
+        `["gpu-frame-budget expression"]`. An eight-space line after
+        `name: GPU frame budget` places each of the 95 printable ASCII
+        characters, newline excluded, immediately before
+        `${{inputs.glb}}`. The keys stay `name`, `on`, `permissions`,
+        and `jobs`. The `on`, permissions, and jobs blocks stay
+        canonical. `_gpu_frame_budget_guard_failures` on each of those
+        texts equals `["gpu-frame-budget expression"]`. A column-0 line
+        whose text is `${{inputs.glb}}` equals
+        `["gpu-frame-budget canonical keys", "gpu-frame-budget expression"]`.
+        Nine samples are pinned to the `_replace_once` text: five
+        insertions (`pull_request_target`, `pull_request`,
+        `id-token: write`, `permissions: write-all`, `run: echo x`) and
+        four replacements (`runs-on: ubuntu-latest`,
         `persist-credentials: true`, `shell: bash`, `AW_GLB: literal`).
         The first `on` key is the block `_top_level_block` returns.
         """
@@ -2506,6 +2515,74 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertEqual(
             _gpu_frame_budget_guard_failures(named),
             ["gpu-frame-budget expression"],
+        )
+        printable_ascii = "".join(chr(code) for code in range(32, 127))
+        self.assertEqual(len(printable_ascii), 95)
+        self.assertEqual(printable_ascii[0], " ")
+        self.assertEqual(printable_ascii[-1], "~")
+        self.assertNotIn("\n", printable_ascii)
+        for previous in printable_ascii:
+            preceded = "        " + previous + "${{inputs.glb}}\n"
+            token_at = preceded.index("${{")
+            self.assertEqual(token_at, 9, repr(previous))
+            self.assertEqual(preceded[token_at - 1], previous, repr(previous))
+            self.assertEqual(preceded[:8], "        ", repr(previous))
+            self.assertNotEqual(preceded, _GPU_FRAME_BUDGET_ENV, repr(previous))
+            widened = _replace_once(
+                golden,
+                "name: GPU frame budget\n",
+                "name: GPU frame budget\n" + preceded,
+            )
+            widened_lines = widened.splitlines(keepends=True)
+            self.assertEqual(
+                [
+                    widened_lines[index].split(":", 1)[0]
+                    for index in _top_level_key_indexes(widened_lines)
+                ],
+                ["name", "on", "permissions", "jobs"],
+                repr(previous),
+            )
+            self.assertEqual(
+                tuple(_top_level_block(widened_lines, "on")),
+                tuple(_top_level_block(golden_lines, "on")),
+                repr(previous),
+            )
+            self.assertEqual(
+                tuple(_top_level_block(widened_lines, "permissions")),
+                tuple(_top_level_block(golden_lines, "permissions")),
+                repr(previous),
+            )
+            self.assertEqual(
+                tuple(_top_level_block(widened_lines, "jobs")),
+                _GPU_FRAME_BUDGET_JOBS,
+                repr(previous),
+            )
+            self.assertEqual(
+                _gpu_frame_budget_guard_failures(widened),
+                ["gpu-frame-budget expression"],
+                repr(previous),
+            )
+        column0 = "${{inputs.glb}}\n" + golden
+        column0_lines = column0.splitlines(keepends=True)
+        self.assertEqual(column0_lines[0].find("${{"), 0)
+        self.assertEqual(
+            tuple(_top_level_block(column0_lines, "on")),
+            tuple(_top_level_block(golden_lines, "on")),
+        )
+        self.assertEqual(
+            tuple(_top_level_block(column0_lines, "permissions")),
+            tuple(_top_level_block(golden_lines, "permissions")),
+        )
+        self.assertEqual(
+            tuple(_top_level_block(column0_lines, "jobs")),
+            _GPU_FRAME_BUDGET_JOBS,
+        )
+        self.assertEqual(
+            _gpu_frame_budget_guard_failures(column0),
+            [
+                "gpu-frame-budget canonical keys",
+                "gpu-frame-budget expression",
+            ],
         )
         expression = [
             text
