@@ -2357,12 +2357,16 @@ class WorkflowPolicyTest(unittest.TestCase):
         prefixed with a top-level `Xevil: write-all` line. Two `${{` lines
         before the canonical text produce one expression message. A line
         whose text is `{{` has no `$` and adds no
-        `gpu-frame-budget expression` message. Nine samples are pinned to
-        the `_replace_once` text that inserts `pull_request_target`,
+        `gpu-frame-budget expression` message. An eight-space line inserted
+        after `type: string` contains `${{inputs.glb}}` with no space. The
+        other guards do not see that line, and
+        `_gpu_frame_budget_guard_failures` returns exactly
+        `gpu-frame-budget expression`. Nine samples are pinned to the
+        `_replace_once` text: five insertions (`pull_request_target`,
         `pull_request`, `id-token: write`, `permissions: write-all`,
-        `runs-on: ubuntu-latest`, `persist-credentials: true`,
-        `shell: bash`, `AW_GLB: literal`, or `run: echo x`. The first
-        `on` key is the block `_top_level_block` returns.
+        `run: echo x`) and four replacements (`runs-on: ubuntu-latest`,
+        `persist-credentials: true`, `shell: bash`, `AW_GLB: literal`).
+        The first `on` key is the block `_top_level_block` returns.
         """
         golden = _canonical_gpu_frame_budget_text()
         _assert_gpu_frame_budget_canonical_properties(golden)
@@ -2399,7 +2403,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                 _GPU_FRAME_BUDGET_CARGO.replace("--scene heavy", "--scene light"),
             )
         ])
-        insertions = (
+        inserted = (
             (
                 "  workflow_dispatch:\n",
                 "  workflow_dispatch:\n  pull_request_target:\n",
@@ -2417,6 +2421,12 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "  capture:\n    permissions: write-all\n",
             ),
             (
+                "      - name: Median draw_into\n",
+                "      - run: echo x\n      - name: Median draw_into\n",
+            ),
+        )
+        replaced = (
+            (
                 _GPU_FRAME_BUDGET_RUNS_ON,
                 "    runs-on: ubuntu-latest\n",
             ),
@@ -2432,12 +2442,10 @@ class WorkflowPolicyTest(unittest.TestCase):
                 _GPU_FRAME_BUDGET_ENV,
                 "          AW_GLB: literal\n",
             ),
-            (
-                "      - name: Median draw_into\n",
-                "      - run: echo x\n      - name: Median draw_into\n",
-            ),
         )
-        for old, new in insertions:
+        self.assertEqual(len(inserted), 5)
+        self.assertEqual(len(replaced), 4)
+        for old, new in inserted + replaced:
             self.assertEqual(
                 [text for _message, text in samples if new in text],
                 [_replace_once(golden, old, new)],
@@ -2447,6 +2455,22 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertEqual(
             _gpu_frame_budget_guard_failures("{{\n" + golden),
             ["gpu-frame-budget canonical keys"],
+        )
+        token = "${{inputs.glb}}"
+        self.assertNotIn(" ", token)
+        compact_line = "        note: " + token + "\n"
+        anchored = _replace_once(
+            golden,
+            "        type: string\n",
+            "        type: string\n" + compact_line,
+        )
+        self.assertEqual(
+            tuple(_top_level_block(anchored.splitlines(keepends=True), "jobs")),
+            _GPU_FRAME_BUDGET_JOBS,
+        )
+        self.assertEqual(
+            _gpu_frame_budget_guard_failures(anchored),
+            ["gpu-frame-budget expression"],
         )
         expression = [
             text
