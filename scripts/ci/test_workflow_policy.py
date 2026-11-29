@@ -2361,7 +2361,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         after `type: string` contains `${{inputs.glb}}` with no space. The
         other guards do not see that line, and
         `_gpu_frame_budget_guard_failures` returns exactly
-        `gpu-frame-budget expression`. Nine samples are pinned to the
+        `gpu-frame-budget expression`. Replacing `name: GPU frame budget`
+        with `name:${{secrets.GITHUB_TOKEN}}` keeps the keys `name`, `on`,
+        `permissions`, and `jobs`. The `${{` on that line is not preceded
+        by a space. The other guards do not see that line, and
+        `_gpu_frame_budget_guard_failures` on that text equals
+        `["gpu-frame-budget expression"]`. Nine samples are pinned to the
         `_replace_once` text: five insertions (`pull_request_target`,
         `pull_request`, `id-token: write`, `permissions: write-all`,
         `run: echo x`) and four replacements (`runs-on: ubuntu-latest`,
@@ -2470,6 +2475,36 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         self.assertEqual(
             _gpu_frame_budget_guard_failures(anchored),
+            ["gpu-frame-budget expression"],
+        )
+        name_line = "name:${{secrets.GITHUB_TOKEN}}\n"
+        name_token = name_line.index("${{")
+        self.assertGreater(name_token, 0)
+        self.assertNotEqual(name_line[name_token - 1], " ")
+        named = _replace_once(golden, "name: GPU frame budget\n", name_line)
+        named_lines = named.splitlines(keepends=True)
+        self.assertEqual(
+            [
+                named_lines[index].split(":", 1)[0]
+                for index in _top_level_key_indexes(named_lines)
+            ],
+            ["name", "on", "permissions", "jobs"],
+        )
+        golden_lines = golden.splitlines(keepends=True)
+        self.assertEqual(
+            tuple(_top_level_block(named_lines, "on")),
+            tuple(_top_level_block(golden_lines, "on")),
+        )
+        self.assertEqual(
+            tuple(_top_level_block(named_lines, "permissions")),
+            tuple(_top_level_block(golden_lines, "permissions")),
+        )
+        self.assertEqual(
+            tuple(_top_level_block(named_lines, "jobs")),
+            _GPU_FRAME_BUDGET_JOBS,
+        )
+        self.assertEqual(
+            _gpu_frame_budget_guard_failures(named),
             ["gpu-frame-budget expression"],
         )
         expression = [
