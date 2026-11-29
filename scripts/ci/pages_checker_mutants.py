@@ -15,8 +15,11 @@ drop not, flip a boolean, replace an int with 0, 1, or n+1, replace a code
 string with Z or empty, swap break/continue, drop one element of a constant
 set, list, or tuple. A splice that does not parse is unviable and is not run.
 Each mutant times out after 20 seconds. Four worker processes.
+A kind names the operator, the replacement target, and the column, so each
+viable mutant is one line.
 
-Exit 0 prints the counts. A survivor is a mutant the suite still passes.
+Exit 0 prints the counts and writes scripts/ci/pages_checker_mutant_results.txt.
+A survivor is a mutant the suite still passes.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = ROOT / "scripts" / "ci" / "test_workflow_policy.py"
+RESULTS = ROOT / "scripts" / "ci" / "pages_checker_mutant_results.txt"
 TIMEOUT_S = 20
 WORKERS = 4
 TESTS = (
@@ -172,15 +176,23 @@ def generate(source: str) -> tuple[list[tuple[int, str, str]], int, tuple[tuple[
     unviable = 0
     seen: set[str] = set()
 
-    def add(line: int, kind: str, mutant: str | None, *, failed_parse: bool = False) -> None:
+    def add(
+        line: int,
+        col: int,
+        kind: str,
+        mutant: str | None,
+        *,
+        failed_parse: bool = False,
+    ) -> None:
         nonlocal unviable
+        label = f"{kind}@{col}"
         if failed_parse:
             unviable += 1
             return
         if mutant is None or mutant in seen:
             return
         seen.add(mutant)
-        mutants.append((line, kind, mutant))
+        mutants.append((line, label, mutant))
 
     for node in ast.walk(tree):
         if not _in_range(getattr(node, "lineno", None), ranges):
@@ -194,37 +206,43 @@ def generate(source: str) -> tuple[list[tuple[int, str, str]], int, tuple[tuple[
                 try:
                     ast.parse(deleted)
                 except SyntaxError:
-                    add(node.lineno, "delete-statement", None, failed_parse=True)
+                    add(node.lineno, node.col_offset, "delete-statement", None, failed_parse=True)
                 else:
-                    add(node.lineno, "delete-statement", deleted if deleted != source else None)
+                    add(
+                        node.lineno,
+                        node.col_offset,
+                        "delete-statement",
+                        deleted if deleted != source else None,
+                    )
         if isinstance(node, ast.Return) and node.value is not None:
             if not (isinstance(node.value, ast.Constant) and node.value.value is None):
                 changed = copy.deepcopy(node)
                 changed.value = ast.Constant(value=None)
-                add(node.lineno, "return-none", _replace_node(source, starts, node, changed))
+                add(node.lineno, node.col_offset, "return-none", _replace_node(source, starts, node, changed))
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
             swapped = _CMP.get(type(node.ops[0]))
             if swapped is not None:
                 changed = copy.deepcopy(node)
                 changed.ops = [swapped()]
-                add(node.lineno, "compare-swap", _replace_node(source, starts, node, changed))
+                add(node.lineno, node.col_offset, "compare-swap", _replace_node(source, starts, node, changed))
         if isinstance(node, ast.BoolOp):
             changed = copy.deepcopy(node)
             changed.op = ast.Or() if isinstance(node.op, ast.And) else ast.And()
-            add(node.lineno, "bool-swap", _replace_node(source, starts, node, changed))
+            add(node.lineno, node.col_offset, "bool-swap", _replace_node(source, starts, node, changed))
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            add(node.lineno, "drop-not", _replace_node(source, starts, node, node.operand))
+            add(node.lineno, node.col_offset, "drop-not", _replace_node(source, starts, node, node.operand))
         if isinstance(node, ast.Constant):
             value = node.value
             if isinstance(value, bool):
                 changed = ast.Constant(value=not value)
-                add(node.lineno, "bool-flip", _replace_node(source, starts, node, changed))
+                add(node.lineno, node.col_offset, "bool-flip", _replace_node(source, starts, node, changed))
             elif isinstance(value, int) and not isinstance(value, bool):
                 for target in (0, 1, value + 1):
                     if target == value:
                         continue
                     add(
                         node.lineno,
+                        node.col_offset,
                         f"int-{target}",
                         _replace_node(source, starts, node, ast.Constant(value=target)),
                     )
@@ -232,20 +250,30 @@ def generate(source: str) -> tuple[list[tuple[int, str, str]], int, tuple[tuple[
                 for target in ("Z", ""):
                     if target == value:
                         continue
+                    label = "string-empty" if target == "" else f"string-{target}"
                     add(
                         node.lineno,
-                        "string",
+                        node.col_offset,
+                        label,
                         _replace_node(source, starts, node, ast.Constant(value=target)),
                     )
         if isinstance(node, (ast.Break, ast.Continue)):
             changed: ast.AST = ast.Continue() if isinstance(node, ast.Break) else ast.Break()
-            add(node.lineno, "break-continue", _replace_node(source, starts, node, changed))
+            add(node.lineno, node.col_offset, "break-continue", _replace_node(source, starts, node, changed))
         if isinstance(node, (ast.Set, ast.List, ast.Tuple)) and len(node.elts) >= 2:
             if all(isinstance(elt, ast.Constant) for elt in node.elts):
                 for index in range(len(node.elts)):
                     changed = copy.deepcopy(node)
                     del changed.elts[index]
-                    add(node.lineno, f"drop-elt-{index}", _replace_node(source, starts, node, changed))
+                    add(
+                        node.lineno,
+                        node.col_offset,
+                        f"drop-elt-{index}",
+                        _replace_node(source, starts, node, changed),
+                    )
+    identities = [(line, kind) for line, kind, _mutant in mutants]
+    if len(identities) != len(set(identities)):
+        raise RuntimeError("mutant line and kind are not unique")
     return mutants, unviable, ranges
 
 
@@ -289,12 +317,23 @@ def main() -> int:
             done += 1
             if done % 200 == 0:
                 print(f"progress {done}/{len(mutants)} {counts}", flush=True)
-    print(
+    summary = (
         f"killed={counts['killed']} survived={counts['survived']} "
-        f"unviable={unviable} timeout={counts['timeout']} crash={counts['crash']}",
-        flush=True,
+        f"unviable={unviable} timeout={counts['timeout']} crash={counts['crash']}"
     )
-    for line, kind in sorted(survivors):
+    print(summary, flush=True)
+    ordered = sorted(survivors)
+    lines = [
+        f"viable={len(mutants)}",
+        f"unviable={unviable}",
+        f"killed={counts['killed']}",
+        f"survived={counts['survived']}",
+        f"timeout={counts['timeout']}",
+        f"crash={counts['crash']}",
+    ]
+    lines.extend(f"survivor {line} {kind}" for line, kind in ordered)
+    RESULTS.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for line, kind in ordered:
         print(f"survivor {line} {kind}")
     return 0
 

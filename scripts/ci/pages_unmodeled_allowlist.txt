@@ -1,0 +1,11 @@
+# Steps permitted to contain a construct the pages checker does not model.
+# Columns: workflow path, job key, step name. Separated by tabs.
+docs.yml	build-and-deploy	Install mdBook plugins
+docs.yml	build-and-deploy	Build mdBook documentation
+docs.yml	build-and-deploy	Build API documentation
+docs.yml	build-and-deploy	Check for broken links
+docs.yml	build-and-deploy	Verify mdBook output
+docs.yml	build-and-deploy	Summary
+benchmark-dashboard.yml	benchmark-and-deploy	Prepare Dashboard Assets
+benchmark-dashboard.yml	benchmark-and-deploy	Verify deployed assets
+benchmark-dashboard.yml	benchmark-and-deploy	Summary
