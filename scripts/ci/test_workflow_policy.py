@@ -7,6 +7,7 @@ wrapper. It does not dispatch a workflow.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -417,6 +418,26 @@ BOOK_BENCHMARK_DASHBOARD = "docs/book/dashboard/benchmark_dashboard"
 _PAGES_USE_MARKERS = ("gh-pages", "github-pages")
 _COPY_COMMANDS = ("cp", "mv", "rsync")
 _BRANCH_WORDS = ("if", "elif", "then", "else", "fi")
+_COMPOUND_KEYWORDS = frozenset(
+    {
+        "if",
+        "elif",
+        "then",
+        "else",
+        "fi",
+        "do",
+        "done",
+        "for",
+        "while",
+        "until",
+        "case",
+        "esac",
+        "in",
+        "!",
+        "{",
+        "}",
+    }
+)
 _WORKSPACE_PREFIXES = (
     "${GITHUB_WORKSPACE}/",
     "$GITHUB_WORKSPACE/",
@@ -834,14 +855,15 @@ def _leading_redirect_span(words: list[str], index: int) -> int:
 def _command_body(words: list[str], quoted: list[bool] | None = None) -> list[str]:
     """Drop leading branch words, `{` group tokens, redirections, and `command`.
 
-    `if`, `elif`, `then`, `else`, and `fi` are skipped when the word is
-    unquoted, so a copy or directory change in that branch is read, including
-    when it shares the command with `then` or `else`. A quoted reserved word
-    stays in place. A leading redirection is skipped before `cd`, `pushd`,
-    `popd`, and a copy. `command` or `builtin` is skipped even when the word is
-    quoted. `command` followed by an option stays in place. Brace
-    expansion is one word and stays in place. A parenthesized subshell is not
-    removed. The scan raises if the index does not advance.
+    `if`, `elif`, `then`, `else`, `fi`, `do`, `done`, `for`, `while`,
+    `until`, `case`, `esac`, `in`, `!`, `{`, and `}` are skipped when the
+    word is unquoted, so a copy or directory change after `then` or `do` is
+    read. A quoted reserved word stays in place. A leading redirection is
+    skipped before `cd`, `pushd`, `popd`, and a copy. `command` or `builtin`
+    is skipped even when the word is quoted. `command` followed by an option
+    stays in place. Brace expansion is one word and stays in place. A
+    parenthesized subshell is not removed. The scan raises if the index does
+    not advance.
     """
     if quoted is None:
         quoted = [False] * len(words)
@@ -852,7 +874,7 @@ def _command_body(words: list[str], quoted: list[bool] | None = None) -> list[st
         if index <= previous:
             raise AssertionError("command scan did not advance")
         previous = index
-        if not quoted[index] and (words[index] in _BRANCH_WORDS or words[index] == "{"):
+        if not quoted[index] and words[index] in _COMPOUND_KEYWORDS:
             index += 1
             continue
         if not quoted[index]:
@@ -1111,6 +1133,8 @@ def _expand_parameters(
         previous = index
         char = word[index]
         if char == "\\" and index + 1 < limit and word[index + 1] in "$`":
+            # Keep the escape. A single-quoted dollar is not a workspace prefix.
+            out.append("\\")
             out.append(word[index + 1])
             index += 2
             continue
@@ -1417,7 +1441,8 @@ def _positional_words(words: list[str]) -> list[str] | None:
     """Words after ``set --``. None when this command does not assign them.
 
     A leading assignment is skipped. ``command``, ``builtin``, and ``eval``
-    are removed by the caller before this scan.
+    are skipped the same way ``_next_errexit`` skips them, including when an
+    assignment stands in front of ``builtin``.
     """
     index = 0
     limit = len(words)
@@ -1427,6 +1452,13 @@ def _positional_words(words: list[str]) -> list[str] | None:
             raise AssertionError("errexit scan did not advance")
         previous = index
         if _ASSIGNMENT_WORD.match(words[index]):
+            index += 1
+            continue
+        if (
+            words[index] in ("builtin", "command", "eval")
+            and index + 1 < limit
+            and not words[index + 1].startswith("-")
+        ):
             index += 1
             continue
         break
@@ -1492,7 +1524,8 @@ def _apply_assignment(
         new_set = state.oldpwd_set
         if carry and any(name == "OLDPWD" for name, _ in assignments):
             raw = dict(new_env).get("OLDPWD", "")
-            new_old = _resolve_run_path(raw, state.cwd) if raw else ""
+            # An empty value does not name the workspace root. cd - stays here.
+            new_old = _resolve_run_path(raw, state.cwd) if raw else state.cwd
             new_set = True
         changed = (
             new_env != state.env
@@ -1985,12 +2018,24 @@ def _apply_command(
 
         return _keep_and_run(states, uncertain, follows, _eval), compound
     if rest and rest[0] in (".", "source") and len(rest) >= 2:
-        def _source(state: _ShellState, word: str = rest[1]) -> list[_ShellState]:
-            expanded = _expand_assigned_word(word, dict(state.env), state.positionals)
+        def _source(
+            state: _ShellState,
+            word: str = rest[1],
+            args: list[str] = rest[2:],
+        ) -> list[_ShellState]:
+            env = dict(state.env)
+            expanded = _expand_assigned_word(word, env, state.positionals)
             script = _read_workspace_file(_resolve_run_path(expanded, state.cwd))
             if script is None:
                 return [state]
-            return _interpret([state], script, functions, depth + 1)
+            bound_args = tuple(
+                _expand_parameters(item, env, state.positionals) for item in args
+            )
+            bound = _clone_state(state, positionals=bound_args)
+            result = _interpret([bound], script, functions, depth + 1)
+            return [
+                _clone_state(item, positionals=state.positionals) for item in result
+            ]
 
         return _keep_and_run(states, uncertain, follows, _source), compound
     if rest and rest[0] == "trap":
@@ -2085,7 +2130,72 @@ def _apply_command(
     )
 
 
+class _CmdToken:
+    """One parsed command word after quote removal and ANSI-C decoding."""
+
+    __slots__ = (
+        "text",
+        "plain",
+        "glob",
+        "brace",
+        "backslash",
+        "here",
+        "proc",
+        "subshell",
+    )
+
+    def __init__(
+        self,
+        text: str,
+        plain: bool,
+        *,
+        glob: bool = False,
+        brace: bool = False,
+        backslash: bool = False,
+        here: bool = False,
+        proc: bool = False,
+        subshell: bool = False,
+    ) -> None:
+        self.text = text
+        self.plain = plain
+        self.glob = glob
+        self.brace = brace
+        self.backslash = backslash
+        self.here = here
+        self.proc = proc
+        self.subshell = subshell
+
+
+_ANSI_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+_BINDING_COMMANDS = frozenset(
+    {
+        "printf",
+        "read",
+        "mapfile",
+        "readarray",
+        "declare",
+        "typeset",
+        "local",
+        "readonly",
+        "export",
+    }
+)
 _UNMODELED_ORDER = (
+    "command-word",
     "eval",
     "trap",
     "alias",
@@ -2093,46 +2203,388 @@ _UNMODELED_ORDER = (
     "glob",
     "backslash",
     "set--",
+    "brace",
+    "subshell",
+    "wrapper",
+    "command-option",
+    "cd-option",
+    "binding",
+    "ifs",
+    "here-string",
+    "process-substitution",
+    "shell-c",
 )
-_UNMODELED_WORDS = ("eval", "trap", "alias", "source")
 _ALLOWLIST_PATH = ROOT / "scripts" / "ci" / "pages_unmodeled_allowlist.txt"
 
 
-def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
-    """Constructs this checker does not model. The run is rejected when any are present.
+def _ansi_c_decode(body: str) -> str:
+    """Decode the inside of an ANSI-C ``$'...'`` quote."""
+    out: list[str] = []
+    index = 0
+    limit = len(body)
+    previous = -1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("ansi-c scan did not advance")
+        previous = index
+        char = body[index]
+        if char != "\\" or index + 1 >= limit:
+            out.append(char)
+            index += 1
+            continue
+        nxt = body[index + 1]
+        mapped = _ANSI_C_ESCAPES.get(nxt)
+        if mapped is not None:
+            out.append(mapped)
+            index += 2
+            continue
+        if nxt in "01234567":
+            end = index + 2
+            while end < limit and end < index + 4 and body[end] in "01234567":
+                end += 1
+            out.append(chr(int(body[index + 1 : end], 8) & 0xFF))
+            index = end
+            continue
+        if nxt == "x":
+            end = index + 2
+            while end < limit and end < index + 4 and body[end] in "0123456789abcdefABCDEF":
+                end += 1
+            if end == index + 2:
+                out.append("x")
+                index += 2
+                continue
+            out.append(chr(int(body[index + 2 : end], 16)))
+            index = end
+            continue
+        out.append(nxt)
+        index += 2
+    return "".join(out)
 
-    The names are eval, trap, alias, source, glob, backslash, and set--.
-    Call depth over the cap is recorded on the shell state instead of here.
+
+def _closing_ansi_quote(text: str, start: int) -> int:
+    """Index of the closing quote of an ANSI-C string. Last index when unclosed."""
+    index = start
+    limit = len(text)
+    previous = start - 1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("ansi-c scan did not advance")
+        previous = index
+        if text[index] == "\\" and index + 1 < limit:
+            index += 2
+            continue
+        if text[index] == "'":
+            return index
+        index += 1
+    return max(limit - 1, 0)
+
+
+def _scan_command_tokens(command: str) -> list[_CmdToken]:
+    """Words of one command after quote removal and ANSI-C decoding.
+
+    ``plain`` is true only when the word was a bare literal: no quotes, no
+    ANSI-C quote, no parameter, no substitution, no glob, no brace, and no
+    backslash. A quoted reserved word is not plain, so it is not a keyword.
+    """
+    tokens: list[_CmdToken] = []
+    index = 0
+    limit = len(command)
+    previous = -1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("command token scan did not advance")
+        previous = index
+        while index < limit and command[index].isspace():
+            index += 1
+        if index >= limit:
+            break
+        buf: list[str] = []
+        plain = True
+        glob = False
+        brace = False
+        escaped = False
+        here = False
+        proc = False
+        subshell = False
+        saw_char = False
+        word_at = index
+        while index < limit:
+            if index < word_at:
+                raise AssertionError("command token scan did not advance")
+            word_at = index + 1
+            char = command[index]
+            if char.isspace():
+                break
+            saw_char = True
+            if char == "\\" and index + 1 < limit and command[index + 1] == "\n":
+                index += 2
+                continue
+            if char == "$" and index + 1 < limit and command[index + 1] == "'":
+                plain = False
+                end = _closing_ansi_quote(command, index + 2)
+                buf.append(_ansi_c_decode(command[index + 2 : end]))
+                index = end + 1
+                continue
+            if char == "'":
+                plain = False
+                end = command.find("'", index + 1)
+                if end < 0:
+                    buf.append(command[index + 1 :])
+                    index = limit
+                    continue
+                buf.append(command[index + 1 : end])
+                index = end + 1
+                continue
+            if char == '"':
+                plain = False
+                end = index + 1
+                while end < limit:
+                    if command[end] == "\\" and end + 1 < limit:
+                        end += 2
+                        continue
+                    if command[end] == '"':
+                        break
+                    end += 1
+                inner = command[index + 1 : end if end < limit else limit]
+                buf.append(inner.replace("\\", ""))
+                index = end + 1 if end < limit else limit
+                continue
+            if char == "$" and index + 1 < limit and command[index + 1] == "(":
+                plain = False
+                end = _closing_paren(command, index + 1)
+                buf.append(command[index : end + 1])
+                index = end + 1
+                continue
+            if char == "`":
+                plain = False
+                end = _closing_backtick(command, index)
+                buf.append(command[index : end + 1])
+                index = end + 1
+                continue
+            if char == "$" and index + 1 < limit and command[index + 1] == "{":
+                plain = False
+                end = command.find("}", index + 2)
+                if end < 0:
+                    buf.append(command[index:])
+                    index = limit
+                    continue
+                buf.append(command[index : end + 1])
+                index = end + 1
+                continue
+            if char == "$" and index + 1 < limit and (
+                command[index + 1].isalnum() or command[index + 1] == "_"
+            ):
+                plain = False
+                end = index + 2
+                while end < limit and (command[end].isalnum() or command[end] == "_"):
+                    end += 1
+                buf.append(command[index:end])
+                index = end
+                continue
+            if char == "\\":
+                plain = False
+                escaped = True
+                if index + 1 < limit:
+                    buf.append(command[index + 1])
+                    index += 2
+                else:
+                    buf.append("\\")
+                    index += 1
+                continue
+            if char == "<" and command.startswith("<<<", index):
+                plain = False
+                here = True
+                buf.append("<<<")
+                index += 3
+                continue
+            if char in "<>" and index + 1 < limit and command[index + 1] == "(":
+                plain = False
+                proc = True
+                end = _closing_paren(command, index + 1)
+                buf.append(command[index : end + 1])
+                index = end + 1
+                continue
+            if char == "(" and not buf:
+                plain = False
+                subshell = True
+                buf.append("(")
+                index += 1
+                continue
+            if char in "*?" or (char == "[" and (buf or index + 1 >= limit or not command[index + 1].isspace())):
+                # A lone "[" is the test builtin, not a glob.
+                if not (char == "[" and not buf and (index + 1 >= limit or command[index + 1].isspace())):
+                    plain = False
+                    glob = True
+            if char == "{" and (buf or index + 1 < limit and command[index + 1] != "}"):
+                # A lone "{" is the group keyword. Any other "{" starts a brace word.
+                if "".join(buf) + command[index:] != "{" and not (
+                    not buf and index + 1 < limit and command[index + 1].isspace()
+                ):
+                    brace = True
+                    plain = False
+                elif buf:
+                    brace = True
+                    plain = False
+            if char == "{" and buf:
+                brace = True
+                plain = False
+            buf.append(char)
+            index += 1
+        if not saw_char:
+            continue
+        text = "".join(buf)
+        if text == "{" or text == "}":
+            brace = False
+            plain = True
+        if text == "(" :
+            subshell = True
+            plain = False
+        tokens.append(
+            _CmdToken(
+                text,
+                plain,
+                glob=glob,
+                brace=brace,
+                backslash=escaped,
+                here=here,
+                proc=proc,
+                subshell=subshell,
+            )
+        )
+    return tokens
+
+
+def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
+    """Constructs this checker does not model, found on parsed command words.
+
+    Quote removal and ANSI-C ``$'...'`` decoding run first. Compound keywords
+    (``if``, ``then``, ``do``, ``{``, and the rest of ``_COMPOUND_KEYWORDS``)
+    are not commands. A command name that is not a plain literal is
+    ``command-word``. The other names are ``eval``, ``trap``, ``alias``,
+    ``source``, ``glob``, ``backslash``, ``set--``, ``brace``, ``subshell``,
+    ``wrapper``, ``command-option``, ``cd-option``, ``binding``, ``ifs``,
+    ``here-string``, ``process-substitution``, and ``shell-c``. Call depth
+    over the cap is recorded on the shell state instead of here.
     """
     found: set[str] = set()
-    if "\\" in run_text:
-        found.add("backslash")
-    if any(char in run_text for char in "*?["):
-        found.add("glob")
-    if re.search(r"(?:^|[\n;&|()])\s*\.\s+\S", run_text):
-        found.add("source")
-    if re.search(r"(?:^|[\s;&|()])set\s+--(?:\s|$)", run_text):
-        found.add("set--")
-    for name in _UNMODELED_WORDS:
-        if re.search(rf"(?:^|[\s;&|()`]){name}(?:\s|$)", run_text):
-            found.add(name)
+    for command, _carry, _may_fail, _follows in _split_shell_commands(run_text):
+        if command.lstrip().startswith("#"):
+            continue
+        tokens = _scan_command_tokens(command)
+        for tok in tokens:
+            if tok.glob:
+                found.add("glob")
+            if tok.backslash:
+                found.add("backslash")
+            if tok.brace:
+                found.add("brace")
+            if tok.here:
+                found.add("here-string")
+            if tok.proc:
+                found.add("process-substitution")
+        texts = [tok.text for tok in tokens]
+        index = 0
+        limit = len(tokens)
+        previous = -1
+        while index < limit:
+            if index <= previous:
+                raise AssertionError("command token scan did not advance")
+            previous = index
+            tok = tokens[index]
+            if tok.plain and tok.text in _COMPOUND_KEYWORDS:
+                index += 1
+                continue
+            if tok.plain:
+                span = _leading_redirect_span(texts, index)
+                if span:
+                    index += span
+                    continue
+            if _ASSIGNMENT_WORD.match(tok.text):
+                if tok.text.startswith("IFS="):
+                    found.add("ifs")
+                index += 1
+                continue
+            break
+        previous = index - 1
+        while index < limit:
+            if index <= previous:
+                raise AssertionError("command token scan did not advance")
+            previous = index
+            tok = tokens[index]
+            nxt = tokens[index + 1].text if index + 1 < limit else ""
+            if tok.plain and tok.text in ("command", "builtin") and nxt and not nxt.startswith("-"):
+                index += 1
+                continue
+            if (
+                tok.plain
+                and tok.text in ("command", "builtin")
+                and nxt.startswith("-")
+                and nxt not in ("-v", "-V")
+            ):
+                found.add("command-option")
+            break
+        if index >= limit:
+            continue
+        cmd = tokens[index]
+        if cmd.subshell:
+            found.add("subshell")
+        if not cmd.plain:
+            found.add("command-word")
+            continue
+        name = cmd.text
+        if name == "eval":
+            found.add("eval")
+        elif name == "trap":
+            found.add("trap")
+        elif name == "alias":
+            found.add("alias")
+        elif name in (".", "source"):
+            found.add("source")
+        elif name in ("exec", "env"):
+            found.add("wrapper")
+        elif name in _BINDING_COMMANDS:
+            found.add("binding")
+        elif name == "set" and any(item.text == "--" for item in tokens[index + 1 :]):
+            found.add("set--")
+        elif name == "cd" and any(
+            item.text == "--" or (item.text.startswith("-") and item.text != "-")
+            for item in tokens[index + 1 :]
+        ):
+            found.add("cd-option")
+        elif name in ("bash", "sh", "dash") and any(
+            item.text == "-c" or not item.plain for item in tokens[index + 1 :]
+        ):
+            found.add("shell-c")
     return tuple(name for name in _UNMODELED_ORDER if name in found)
 
 
-def _unmodeled_allowlist() -> frozenset[tuple[str, str, str]]:
-    rows: list[tuple[str, str, str]] = []
+def _run_digest(run_text: str) -> str:
+    """sha256 of one step's run text. The allowlist pins this digest."""
+    return hashlib.sha256(run_text.encode("utf-8")).hexdigest()
+
+
+def _unmodeled_allowlist() -> dict[tuple[str, str, str], str]:
+    """Map (workflow, job, step) to the pinned sha256 of that step's run text."""
+    rows: dict[tuple[str, str, str], str] = {}
     text = _ALLOWLIST_PATH.read_text(encoding="utf-8")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        path, job, step = stripped.split("\t")
-        rows.append((path, job, step))
-    return frozenset(rows)
+        path, job, step, digest = stripped.split("\t")
+        rows[(path, job, step)] = digest
+    return rows
 
 
-def _unmodeled_allowed(path: str, job: str, step: str) -> bool:
-    return (path, job, step) in _unmodeled_allowlist()
+def _unmodeled_allowed(path: str, job: str, step: str, run_text: str) -> bool:
+    """True when this step's row pins the digest of ``run_text``.
+
+    Any other run text, including a stale row, is not exempt.
+    """
+    digest = _unmodeled_allowlist().get((path, job, step))
+    if digest is None:
+        return False
+    return digest == _run_digest(run_text)
 
 
 def _archive_copied_onto_book(
@@ -2145,8 +2597,9 @@ def _archive_copied_onto_book(
     """True when a kept state copies the archive onto the book, or the run is rejected.
 
     A run that contains an unmodeled construct is rejected. Call depth over the
-    cap is rejected the same way. An allowlisted step skips that rejection and
-    is checked for a copy only.
+    cap is rejected the same way. ``allow_unmodeled`` skips that rejection and
+    still reports a modeled copy. The checker sets the flag only when the
+    step's run text matches its allowlist digest.
     """
     if not allow_unmodeled and _unmodeled_constructs(run_text):
         return True
@@ -2693,28 +3146,39 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     is not a command separator. A function body runs when that function is
     called, and the call binds the function's arguments. cd - uses the
     previous directory, including the workspace root. Distinct previous
-    directories stay in their states. An OLDPWD assignment sets that directory.
-    A cd stores the previous directory in OLDPWD, and a later cd of that
-    parameter uses it. CDPATH is searched for a cd operand with no slash,
-    including a CDPATH prefix assignment on that cd. A workspace prefix in
-    that value is resolved from the workspace root. A stored variable in a
-    directory word is expanded, including when the word is quoted, when the
-    value holds a parameter, and when more text follows the parameter in the
-    word. A single-quoted assignment value is not expanded. A
+    directories stay in their states.     An OLDPWD assignment sets that directory when the value is not empty.
+    An empty value does not name the workspace root, and cd - stays in the
+    current directory. A cd stores the previous directory in OLDPWD, and a
+    later cd of that parameter uses it. CDPATH is searched for a cd operand
+    with no slash, including a CDPATH prefix assignment on that cd. A
+    workspace prefix in that value is resolved from the workspace root. A
+    stored variable in a directory word is expanded, including when the word
+    is quoted, when the value holds a parameter, and when more text follows
+    the parameter in the word. A single-quoted assignment value is not
+    expanded, and a workspace prefix inside that value is not stripped. A
     $GITHUB_WORKSPACE, ${GITHUB_WORKSPACE}, or GITHUB_WORKSPACE prefix is
     resolved from the workspace root. A run block that contains an unmodeled
-    construct is rejected. The unmodeled constructs are eval, trap, alias,
-    source, a glob character (*, ?, or [), a backslash escape, set --, and
-    call depth over the cap. A step listed in
-    scripts/ci/pages_unmodeled_allowlist.txt is not rejected for those
-    constructs. The allowlist entries are docs.yml build-and-deploy Install
-    mdBook plugins, docs.yml build-and-deploy Build mdBook documentation,
-    docs.yml build-and-deploy Build API documentation, docs.yml
-    build-and-deploy Check for broken links, docs.yml build-and-deploy Verify
-    mdBook output, docs.yml build-and-deploy Summary, benchmark-dashboard.yml
-    benchmark-and-deploy Prepare Dashboard Assets, benchmark-dashboard.yml
-    benchmark-and-deploy Verify deployed assets, and benchmark-dashboard.yml
-    benchmark-and-deploy Summary.
+    construct is rejected. The constructs are found on parsed command words
+    after quote removal, ANSI-C $'...' decoding, and the compound keywords
+    if, then, else, elif, fi, do, done, for, while, until, case, esac, in,
+    !, {, and }. They are: a command name that is not a plain literal
+    (command-word); eval; trap; alias; source (. or source); an unquoted
+    glob character (*, ?, or [); a backslash escape; set --; brace expansion;
+    a subshell; exec or env (wrapper); command or builtin followed by an
+    option other than -v or -V (command-option); cd -P, cd --, or another cd
+    option (cd-option); printf, read, mapfile, readarray, declare, typeset,
+    local, readonly, or export (binding); an IFS assignment; a here-string;
+    a process substitution; and bash, sh, or dash with -c or a non-literal
+    argument (shell-c). Call depth over the cap is rejected the same way.
+    A row in scripts/ci/pages_unmodeled_allowlist.txt exempts one step only
+    while the sha256 of that step's run text equals the digest in the row.
+    The columns are the workflow path, the job key, the step name, and the
+    digest. The exemption skips the unmodeled-construct rejection and the
+    call-depth rejection. An edit voids the exemption. A copy the checker
+    models is still reported. The entries are docs.yml build-and-deploy Build API
+    documentation, docs.yml build-and-deploy Check for broken links,
+    benchmark-dashboard.yml benchmark-and-deploy Prepare Dashboard Assets,
+    and benchmark-dashboard.yml benchmark-and-deploy Verify deployed assets.
     The errexit scan, the paren scan, the backtick scan, the shell word scan,
     and the shell template scan raise if the index does not advance. The shell scan raises if its index does not
     advance. A quoted if, elif, then, else, or fi is not a reserved word. A
@@ -2731,9 +3195,10 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     { group token is skipped the same way. A leading redirection is skipped
     the same way, including a file-descriptor redirection and more than one
     redirection. A
-    leading if, elif, then, else, or fi is skipped when the word is unquoted,
-    so a copy or directory change in that branch is read, including when it
-    shares the command with then or else. A cd, pushd, popd, or
+    leading if, elif, then, else, fi, do, done, for, while, until, case,
+    esac, in, !, or a brace-group token is skipped when the word is
+    unquoted, so a copy or directory change after then or do is read,
+    including when it shares the command with then or else. A cd, pushd, popd, or
     assignment-only command inside an if compound is kept together with the
     state from before that command. A later copy is checked against each of
     those states. An unconditional cd, pushd, popd, or assignment still
@@ -2749,25 +3214,24 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     reads one step at a time.
 
     Untested classes: a copy split across multiple steps; a copy performed by a
-    uses: action; a command word other than cp, mv, or rsync, with reserved
-    words and subshells listed separately; the word command followed by an
-    option; brace expansion; variable command words; a |, &,
-    or ; inside a command substitution; actions/deploy-pages;
-    actions/upload-pages-artifact; a destination_dir, publish_dir, folder, or
-    target-folder expression that is not a quoted literal; a command
-    substitution other than echo or echo -n of one literal path; a cd whose
-    directory is not the second word, including cd -- and cd -P; a pushd
-    directory that is not the second word; a glued -t destination; a
-    working-directory
-    expression other than github.workspace; any input other than folder,
-    target-folder, single-commit, branch, and force on a documentation step
-    whose uses contains github-pages-deploy-action; a folder or target-folder
-    that begins with a backslash; a ( ... ) subshell; for, while, until, case
-    compound commands and a leading !; a copy run through sudo, exec, time,
-    env, xargs, nohup, or another wrapper command; an assignment prefix in
-    front of command cd; a parameter expansion other than $name, ${name}, $n,
-    and ${n}; an export or declare assignment; a cd of $RUNNER_TEMP; a typeset or readonly
-    assignment.
+    uses: action; a command word other than cp, mv, or rsync, aside from the
+    rejected constructs named above; a |, &, or ; inside a command
+    substitution; actions/deploy-pages; actions/upload-pages-artifact; a
+    destination_dir, publish_dir, folder, or target-folder expression that is
+    not a quoted literal; a command substitution other than echo or echo -n
+    of one literal path; a pushd directory that is not the second word; a
+    glued -t destination; a working-directory expression other than
+    github.workspace; any input other than folder, target-folder,
+    single-commit, branch, and force on a documentation step whose uses
+    contains github-pages-deploy-action; a folder or target-folder that
+    begins with a backslash; a parameter expansion other than $name,
+    ${name}, $n, and ${n}; a cd of $RUNNER_TEMP; a copy run through sudo,
+    time, xargs, or nohup; an assignment prefix in front of command cd.     The
+    allowlist exemption covers one step only while the sha256 of its run
+    text matches scripts/ci/pages_unmodeled_allowlist.txt. It skips the
+    unmodeled-construct rejection and the call-depth rejection. A modeled
+    copy on an exempt step is still reported. A stale or edited row is not
+    exempt.
     """
     data = _workflow_document(text, path=path)
     jobs = _require_jobs(data, path=path)
@@ -2791,7 +3255,7 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
                 _step_cwd(step, job_cwd),
                 errexit=_template_errexit(_step_shell(step, job, data)),
                 allow_unmodeled=_unmodeled_allowed(
-                    path, job_name, str(step.get("name", ""))
+                    path, job_name, str(step.get("name", "")), run_text
                 ),
             ):
                 step_name = step.get("name", "<unnamed>")
@@ -2966,7 +3430,7 @@ def _call_checker(fn, *args, **kwargs):
         ) from exc
 
 
-_PAGES_BRANCH_ORACLE = 'peace=\'peaceiris/actions-gh-pages\'\nrun-none=\'\'\nrun-str=\'abc\'\nrun-list=\'a\\nb\'\nrun-miss=\'\'\nrun-int=\'1\'\nrun-blank=\'  \'\nres:docs/book/*:=\'docs/book\'\nres:docs/book/:=\'docs/book\'\nres:file:=\'file\'\nres:../x:docs/a=\'docs/x\'\nres:/*:=\'\'\nres:./a:=\'a\'\nres:a\\b:c=\'c/a/b\'\nres:  a  :=\'a\'\nres:docs/book/dashboard/*:docs=\'docs/docs/book/dashboard\'\npar:("\\")"):0=6\npar:("\\"):0=4\npar:("\\:0=2\npar:(:0=0\npar:(abc):0=4\npar:(\')\'):0=4\npar:("a\\nb"):0=7\npar:(()):0=3\npar:(a):1=2\ntick:`a`=2\ntick:`\\``=3\ntick:`=0\ntick:`a\\=2\ntick:`a\\b`=4\ntick:`\\n`=3\nwords:a b=[(\'a\', False, None), (\'b\', False, None)]\nwords:$(echo *)=[(\'$(echo *)\', False, None)]\nwords:`echo *`=[(\'`echo *`\', False, None)]\nwords:$(a=[(\'$(a\', False, None)]\nwords:a$(b)c=[(\'a$(b)c\', False, None)]\nwords:$()=[(\'$()\', False, None)]\nwords: \t=[]\nwords:a*=[(\'a*\', False, \'a*\')]\nwords:\'a*\'=[(\'a*\', True, None)]\nwords:"a*"=[(\'a*\', True, None)]\nwords:Z=[(\'Z\', False, None)]\nwords:$(*)=[(\'$(*)\', False, None)]\nwords:a$(b*)c=[(\'a$(b*)c\', False, None)]\nwords:`*`=[(\'`*`\', False, None)]\nwords:cmd $(echo a)=[(\'cmd\', False, None), (\'$(echo a)\', False, None)]\nwords:\'if\' cp=[(\'if\', True, None), (\'cp\', False, None)]\nwords:if cp=[(\'if\', False, None), (\'cp\', False, None)]\nwords:=[]\nwords:a\\ b=[(\'a\\\\\', False, None), (\'b\', False, None)]\nend:&>:0:=2\nend:&>:0:>=2\nend:&>>:0:=3\nend:&:0:=0\nend:|:0:=0\nend:|&:0:=0\nend:|&:1:a=1\nend:a& b:1:a=1\nend:>& x:1:>=2\nend:echo>&2:5:echo>=7\nend:echo&>f:5:echo=5\nend:echo&>>f:5:echo=5\nend:a>&&b:2:a>=2\nend:Z>&1:1:Z>=1\nend:2>&-:2:2>=4\nend:<&0:1:<=1\nend:echo> &:5:echo> =5\nend:echo>\t&:6:echo>\t=7\nend:&\n:0:=0\nend:&>file:0:=6\nend:a&>&b:2:a>=2\nend:foo>&:4:foo>=5\nend:x|&y:1:x=1\nend:&:5:=5\nend:|:1:ab=1\nsplit:a&&b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a||b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a|b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:ab&&cd=[(\'ab\', True, True, False), (\'cd\', True, False, True)]\nsplit:true&&=[(\'true\', True, False, False)]\nsplit:true||=[(\'true\', True, True, False)]\nsplit:a|&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:echo foo>&2=[(\'echo foo>&2\', True, False, False)]\nsplit:echo foo&>bar=[(\'echo foo&>bar\', True, False, False)]\nsplit:cmd>file=[(\'cmd>file\', True, False, False)]\nsplit:\'a&&b\'=[("\'a&&b\'", True, False, False)]\nsplit:a\\\nb=[(\'ab\', True, False, False)]\nsplit:a&=[(\'a\', False, False, False)]\nsplit:&b=[(\'b\', True, False, False)]\nsplit:a&&=[(\'a\', True, False, False)]\nsplit:a\n\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a; ;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:>& x && y=[(\'>& x\', True, True, False), (\'y\', True, False, True)]\nsplit:echo> & z=[(\'echo> & z\', True, False, False)]\nsplit:a>&&b=[(\'a>\', True, True, False), (\'b\', True, False, True)]\ndu-cd=\'.\'\ndu-cd2=\'docs\'\ndu-push=\'.\'\ndu-pushopt=\'.\'\ndu-pushd=\'docs\'\ndu-pop=\'prev\'\ndu-pop0=\'here\'\ndu-other=None\ndu-empty!IndexError:list index out of range\nrepo:=False\nrepo:/tmp=False\nrepo:docs=True\nrepo:no-such-dir-xyz=False\nrepo:..=False\nrepo:docs/archive=True\nrepo:scripts=True\nuses:=False\nuses:-=False\nuses:.=False\nuses:/=False\nuses:a/b=False\nuses:archive=True\nuses:Archive=True\nuses:docs=True\nuses-miss=False\nuses-Z=False\ncdpath:docs=\'docs/archive\'\ncdpath::docs=\'docs/archive\'\ncdpath:docs:=\'docs/archive\'\ncdpath:=None\ncdpath:/tmp:docs=\'docs/archive\'\ncdpath:nope=None\ncdpath:docs/archive=None\ncdpath-abs=None\nout:[\'cd\']=[(\'docs\', ())]\nout:[\'cd\', \'-\']=[(\'scripts\', ())]\nout:[\'cd\', \'archive\']=[(\'docs/archive\', ())]\nout:[\'pushd\', \'-P\']=[(\'docs\', ())]\nout:[\'pushd\', \'archive\']=[(\'docs/archive\', (\'docs\',))]\nout:[\'popd\']=[(\'docs\', ())]\nout:[\'cd\', \'docs/arch*\']=[(\'docs/docs/arch*\', ())]\nout:[\'cd\', \'nope\']=None\nout:[]!IndexError:list index out of range\nnext:[]:True=True\nnext:[\'builtin\', \'set\', \'-e\']:False=True\nnext:[\'command\', \'set\', \'+e\']:True=False\nnext:[\'eval\', \'set\', \'-e\']:False=True\nnext:[\'FOO=1\', \'set\', \'-e\']:False=True\nnext:[\'set\', \'-e\']:False=True\nnext:[\'set\', \'+e\']:True=False\nnext:[\'set\', \'--\', \'-e\']:False=False\nnext:[\'set\', \'-ex\']:False=True\nnext:[\'set\', \'-x\']:True=True\nnext:[\'set\', \'+o\', \'errexit\']:True=False\nnext:[\'set\', \'-o\', \'errexit\']:False=True\nnext:[\'set\', \'-o\', \'-e\']:True=True\nnext:[\'set\', \'-Z\']:True=True\nnext:[\'set\', \'-e\', \'--\', \'+e\']:False=True\nnext:[\'builtin\', \'set\', \'--\', \'a\']:True=True\nnext:[\'set\']:True=True\nnext:[\'command\', \'-v\', \'set\', \'-e\']:False=False\nbase:bin/cp=\'cp\'\nbase:cp=\'cp\'\nbase:a\\b\\cp=\'cp\'\nbase:a/b/c=\'c\'\nbase:/cp=\'cp\'\nbase:C:\\Windows\\bash=\'bash\'\nexp:$A=\'b\'\nexp:${A}=\'b\'\nexp:$1=\'one\'\nexp:${10}=\'${10}\'\nexp:$10=\'one0\'\nexp:$_=\'u\'\nexp:${}=\'${}\'\nexp:$(echo $A)=\'$(echo $A)\'\nexp:`echo`=\'`echo`\'\nexp:$A$B=\'bb\'\nexp:${A}x=\'bx\'\nexp:$Ax=\'$Ax\'\nexp:plain=\'plain\'\nexp:$=\'$\'\nexp:${A=\'${A\'\nexp:$1x=\'onex\'\nexp:${1}=\'one\'\nexp:${B}=\'b\'\nexp:pre${A}post=\'prebpost\'\nexp:${_}=\'u\'\nasg:a:b=\'a:b\'\nasg::docs=\':docs\'\nasg:docs:=\'docs:\'\nasg:$A:b=\'b:b\'\nasg:docs=\'docs\'\nasg:=\'\'\nasg:a::b=\'a::b\'\npos:[\'set\', \'--\', \'a\']=[\'a\']\npos:[\'FOO=1\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'builtin\', \'set\', \'--\', \'a\']=None\npos:[\'command\', \'set\', \'--\', \'$1\']=None\npos:[\'eval\', \'set\', \'--\', \'a\']=None\npos:[\'notset\']=None\npos:[\'set\', \'-e\']=None\npos:[\'set\', \'--\']=[]\npos:[\'builtin\', \'command\', \'set\', \'--\', \'z\']=None\nedge:abc:3=True\nedge:abc:1=False\nedge:abc:0=False\nedge:a_b:1=False\nedge:a_b:2=False\nedge::0=True\nskip:\'  a\'=2\nskip:\'\\ta\'=1\nskip:\'a\'=0\nskip:\' \\t \'=3\nskip:\'\'=0\nbrace:{a}=2\nbrace:{a{b}c}=6\nbrace:{=None\nbrace:a{b=None\nbrace:{a\'}\'b}=6\nbrace:{a"}"b}=6\nbrace:{a\\}b}=3\nbrace:x=None\nmatch:publish() { cp a b; }=(\'publish\', \' cp a b; \', 21)\nmatch:function publish { cp a b; }=(\'publish\', \' cp a b; \', 28)\nmatch:function  publish  ()  { body }=(\'publish\', \' body \', 31)\nmatch:not a function=None\nmatch:xpublish() { }=(\'xpublish\', \' \', 14)\nmatch:publish () { cp; }=(\'publish\', \' cp; \', 18)\nmatch:Date().toISOString()=None\nmatch:a_b() { z }=(\'a_b\', \' z \', 11)\nmatch:function() { }=None\nmatch: pre() { }=None\nread:=False\nread:/=False\nread:..=False\nread:docs/../scripts=False\nread:scripts/ci/test_workflow_policy.py=True\nread:missing-file-xyz=False\nstrip:[\'cp\', \'a\', \'>\', \'f\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'cp\', \'>&2\']=([\'cp\'], [False], [None])\nstrip:[\'cp\', \'"f"\']=([\'cp\', \'"f"\'], [False, True], [None, None])\nstrip:[\'2>\', \'f\', \'cp\']=([\'2>\', \'f\', \'cp\'], [False, False, False], [None, None, None])\nstrip:[\'cp\', \'a\', \'2>&1\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'>\']=([], [], [])\nstrip:[\'cp\']=([\'cp\'], [False], [None])\nalias:[\'alias\']=None\nalias:[\'alias\', \'a=b\']=(\'a\', \'b\')\nalias:[\'alias\', \'a=b=c\']=(\'a\', \'b=c\')\nalias:[\'alias\', \'=b\']=None\nalias:[\'alias\', \'1bad=cd\']=None\nalias:[\'alias\', \'a=\']=(\'a\', \'\')\nex1=\'cd docs extra\'\nex2=\'cd docs\'\nex3="\'e\'"\nex4=\'other\'\nex5=\'e\'\nshopt:[\'--\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'--\']=(False, False)\nshopt:[\'-o\', \'errexit\']=(True, False)\nshopt:[\'-\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\']=(True, False)\nshopt:[\'--\']=(True, False)\nshopt:[\'-so\', \'errexit\']=(True, False)\nshopt:[]=(True, False)\nshopt:[\'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'globstar\']=(True, False)\ntmpl:=True\ntmpl:   =True\ntmpl:{0}=True\ntmpl:bash=False\ntmpl:bash -e=True\ntmpl:bash -ex=True\ntmpl:bash +e=False\ntmpl:bash -o errexit=True\ntmpl:bash +o errexit=False\ntmpl:bash -- -e=False\ntmpl:/bin/bash -e=True\ntmpl:bash.exe -e=False\ntmpl:C:\\bin\\bash -e=True\ntmpl:pwsh -e=False\ntmpl:dash -e=True\ntmpl:sh -e=True\ntmpl:Z -e=False\ntmpl:bash -e {0}=True\ntmpl:bash {0} -e=False\ntmpl:bash -o -e=True\ntmpl:bash +o -e=True\ntmpl:bash -e -x=True\ntmpl:dash=False\ntmpl:sh=False\nred:plain=\'plain\'\nred:${{ \'a\' }}=\'a\'\nred:pre${{ \'mid\' }}post=\'premidpost\'\nred:${{ \'a\' }}${{ \'b\' }}=\'ab\'\nred:${{ \'dashboard\'=None\nred:${{=None\nred:no=\'no\'\nred:${{ \'a\\b\' }}=None\nred:${{ github.workspace }}=None\nred:x${{ \'y\' }}z${{ \'w\' }}=\'xyzw\'\nkf:None=True\nkt:None=False\nef:None=False\nbr:None=True\nru:None=True\ntr:None=True\nkf:False=True\nkt:False=False\nef:False=True\nbr:False=False\nru:False=False\ntr:False=False\nkf:True=False\nkt:True=True\nef:True=False\nbr:True=False\nru:True=False\ntr:True=False\nkf:\'false\'=True\nkt:\'false\'=False\nef:\'false\'=True\nbr:\'false\'=False\nru:\'false\'=False\ntr:\'false\'=False\nkf:\' FALSE \'=True\nkt:\' FALSE \'=False\nef:\' FALSE \'=True\nbr:\' FALSE \'=False\nru:\' FALSE \'=False\ntr:\' FALSE \'=False\nkf:\'true\'=False\nkt:\'true\'=True\nef:\'true\'=False\nbr:\'true\'=False\nru:\'true\'=False\ntr:\'true\'=False\nkf:\' TRUE \'=False\nkt:\' TRUE \'=True\nef:\' TRUE \'=False\nbr:\' TRUE \'=False\nru:\' TRUE \'=False\ntr:\' TRUE \'=False\nkf:1=False\nkt:1=False\nef:1=False\nbr:1=False\nru:1=False\ntr:1=False\nkf:\'${{ true }}\'=False\nkt:\'${{ true }}\'=False\nef:\'${{ true }}\'=False\nbr:\'${{ true }}\'=False\nru:\'${{ true }}\'=False\ntr:\'${{ true }}\'=False\nkf:\'\'=False\nkt:\'\'=False\nef:\'\'=False\nbr:\'\'=True\nru:\'\'=True\ntr:\'\'=True\npub:{}=False\njiv:{}=False\npub:{\'uses\': None}=False\njiv:{\'uses\': None}=False\npub:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=True\njiv:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=False\npub:{\'uses\': \'Z\'}=False\njiv:{\'uses\': \'Z\'}=False\npub:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\njiv:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\nforb:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\narch:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\npip:None=None\nforb:\'\'=False\narch:\'\'=False\npip:\'\'=\'\'\nforb:\'dashboard\'=True\narch:\'dashboard\'=False\npip:\'dashboard\'=\'dashboard\'\nforb:\'dashboard/benchmark_dashboard\'=True\narch:\'dashboard/benchmark_dashboard\'=False\npip:\'dashboard/benchmark_dashboard\'=\'dashboard/benchmark_dashboard\'\nforb:\'other\'=False\narch:\'other\'=False\npip:\'other\'=\'other\'\nforb:\'dashboard/benchmark_dashboard/x\'=True\narch:\'dashboard/benchmark_dashboard/x\'=False\npip:\'dashboard/benchmark_dashboard/x\'=\'dashboard/benchmark_dashboard/x\'\nforb:\'/dashboard\'=False\narch:\'/dashboard\'=False\npip:\'/dashboard\'=\'dashboard\'\nsame1=True\nsame2=False\nsame3=False\nglob1=\'[*]\'\nglob2=\'a\'\nhas1=True\nhas2=False\necho1=\'a\'\necho2=\'a\'\necho3=None\nun1=\'a/b\'\nun2="$(echo \'a b\')"\nun3="$(echo \'$a\')"\nrec1=True\nrec2=False\nrec3=False\nlook1=\'b\'\nlook2=\'x\'\nlook3=None\nlook4=None\nlook5=\'\'\nlook6=None\nsig:set -- a=[(\'\', True, False, (), \'\', (\'a\',), False, (), None)]\nsig:builtin set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:command set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:eval set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:FOO=1\nset -e=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:cd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd -P=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:popd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:OLDPWD=docs\ncd -=[(\'docs\', True, False, (), \'\', (), False, (), None)]\nsig:shopt -s expand_aliases\nalias e=\'true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'true\'),), None)]\nsig:trap \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap -- \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap \'true\' EXIT INT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap - EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:. missing-file-xyz=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:f() { true; }\nf a=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:set +e\ncd nope=[(\'\', False, False, (), \'\', (), False, (), None), (\'nope\', False, False, (), \'\', (), False, (), None)]\nsig:true && cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:true || cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:cd nope && true=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:alias=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:alias e=\'cd docs\'\ne=[(\'\', True, False, (), \'\', (), False, ((\'e\', \'cd docs\'),), None)]\nsig:shopt -s expand_aliases\nalias e=\'cd docs && true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None), (\'docs\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None)]\nsig:a() { b; }\nb() { c; }\nc() { d; }\nd() { e; }\ne() { f; }\nf() { cd docs; }\na=[(\'docs\', True, False, (), \'\', (), False, (), None)]\ncall!AssertionError:boom raised RuntimeError: crash\ndoc:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\nal:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\ndoc:list!AssertionError:p.yml: workflow root is not a mapping\nal:list!AssertionError:p.yml: workflow root is not a mapping\ndoc:nojobs!AssertionError:p.yml: missing jobs\nal:nojobs!AssertionError:p.yml: missing jobs\ndoc:emptyjobs!AssertionError:p.yml: missing jobs\nal:emptyjobs!AssertionError:p.yml: missing jobs\ndoc:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\nal:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\ndoc:nosteps!AssertionError:p.yml: job \'j\' missing steps\nal:nosteps!AssertionError:p.yml: job \'j\' missing steps\ndoc:scalarstep=None\nal:scalarstep!AssertionError:p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nal-name!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nal-with!AssertionError:p.yml: Deploy dashboard to GitHub Pages missing with:\nal-unnamed!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\ndocs-keep!AssertionError:p.yml: <unnamed> keep_files must stay true\ndocs-ok=None\npad=(None,)\nspan-gt=2\nspan-Z=0\nspan-empty=0\nspan-lt=2\nspan-ll=2\nspan-gtgt=2\nspan-amp=2\nm-bad=ok\nm-list=p.yml: workflow root is not a mapping\nm-jobs=p.yml: missing jobs\nm-def-alert=benchmark_alert.yml: missing jobs\nm-def-docs=docs.yml: missing jobs\nm-jobscalar=p.yml: job \'build\' is not a mapping\nm-nosteps=p.yml: job \'build\' missing steps\nm-al-job=p.yml: job \'build\' is not a mapping\nm-al-steps=p.yml: job \'build\' missing steps\nm-missing-pub=p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nm-name=p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nm-with=p.yml: Deploy dashboard to GitHub Pages missing with:\nm-whole=p.yml: publish_dir must not be ./docs (would publish the whole tree)\nm-bare=p.yml: destination_dir must not be bare dashboard (overwrites doc subtree)\nm-pub=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\nm-dest=p.yml: expected destination_dir \'dashboard/benchmark_data\', got \'other\'\nm-branch=p.yml: publish_branch must be \'gh-pages\', got \'main\'\nm-ext=p.yml: external_repository must stay unset\nm-force=p.yml: force-push input must stay unset or false\nm-keep=p.yml: <unnamed> keep_files must stay true\nm-copy=p.yml: step \'Copy\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-copy-unnamed=p.yml: step \'<unnamed>\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-fix=\'ok\'\nm-call=boom raised RuntimeError: crash\nm-cap=shell state cap exceeded: 33\nm-j-folder=p.yml: Deploy folder must stay off docs/archive/benchmark_dashboard\nm-j-root=p.yml: Deploy target-folder must not be the worktree root\nm-j-dash=p.yml: Deploy target-folder must not replace the published dashboard\nm-j-alert=p.yml: Deploy target-folder must not replace dashboard/benchmark_data\nm-j-branch=p.yml: Deploy branch must stay unset or \'gh-pages\', got \'main\'\nm-j-single=p.yml: Deploy single-commit must stay unset or false\nm-j-force=p.yml: Deploy force must be false\nm-orphan=p.yml: Deploy force_orphan must stay unset or false\nm-ddest=p.yml: Deploy destination_dir must not replace the published dashboard\nm-dpub=p.yml: Deploy publish_dir must stay off docs/archive/benchmark_dashboard\nm-a-folder=p.yml: Deploy dashboard to GitHub Pages folder must be docs/benchmark_data, got \'other\'\nm-a-target=p.yml: Deploy dashboard to GitHub Pages target-folder must be dashboard/benchmark_data, got \'other\'\nm-a-single=p.yml: Deploy dashboard to GitHub Pages single-commit must stay unset or false\nm-a-branch=p.yml: Deploy dashboard to GitHub Pages branch must stay unset or \'gh-pages\', got \'main\'\nm-a-repo=p.yml: Deploy dashboard to GitHub Pages repository-name must stay unset\nm-a-force=p.yml: Deploy dashboard to GitHub Pages force must be false\nresolve-star2=\'docs\'\ntick-end=2\nend-amp=5\nchain6=\'done\'\nchain9=\'done\'\ncycle=\'$B\'\nfn-esc=(\' \\n\', {\'a\': \' echo "\\\\""; \'})\nstrip2:([\'cp\', \'>\', \'f\'], [False, False, True])=([\'cp\', \'>\', \'f\'], [False, False, True], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\'], [False, True, False])=([\'cp\', \'>\', \'f\'], [False, True, False], [None, None, None])\nstrip2:([\'x\', \'>\', \'f\'], [True, False, False])=([\'x\'], [True], [None])\nstrip2:([\'>\', \'f\'], [False, False])=([], [], [])\nstrip2:([\'cp\', \'>&2\', \'f\'], [False, False, False])=([\'cp\', \'>&2\', \'f\'], [False, False, False], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\', \'>\', \'g\'], [False, False, False, False, False])=([\'cp\'], [False], [None])\nalias2=\'cd docs a b\'\nshopt2:[\'-s\', \'expand_aliases\', \'errexit\']=(False, True)\nshopt2:[\'-so\', \'errexit\', \'expand_aliases\']=(True, True)\nshopt2:[\'-s\', \'--\', \'expand_aliases\']=(False, True)\nshopt2:[\'--\', \'-s\', \'expand_aliases\']=(False, False)\ntmpl2:bash -o errexit +e=False\ntmpl2:bash -ex +e=False\ntmpl2:bash +e -o errexit=True\nalert-two=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\ndocs-nowith=p.yml: Deploy missing with:\nalert-unnamed=p.yml: <unnamed> folder must be docs/benchmark_data, got \'other\'\nfn-q=(\'("\\\\")\', {})\nfn-after-quote=(\'echo "\\\\""\\n \', {\'a\': \' true; \'})\nfn-after-z=(\'"Z"\\n \', {\'a\': \' true; \'})\nwords-bt=[(\'`echo a`\', False, None), (\'b\', False, None)]\ntmpl-o=False\nst-def=True\nclone-trap=\'cd\'\ndepth-plain=1\ndepth-q=1\nalias-eq=None\nread-dot=False\nread-abs=False\nread-slash=True\nquote-end=(\'"\\\\\', {})\ndollar-end=[(\'a$\', False, None)]\ndollar-scan=(\'a$\', {})\nsubst-fn=(\'$( \\nf() { true; }\', {})\nglued-subst=\'$(echo)x\'\nglued-tick=\'a$b`echo`x\'\nglued-word=[(\'`echo a`b\', False, None)]\nparen-escape=5\ntick-escape=4\nunset-brace=\'${NOTSET}x\'\ntemplate-plus=False\nconditional-eval=[\'\', \'scripts\']\nfn-open=(\'f() { true\', {})\nbrace-quote=5\nquote-hides=("\' echo\\nf() { true; }", {})\nfn-gap=(\'f() echo\\n{ true; }\', {})\nquoted-glob=[\'scripts*\']\nconditional-set=[True, False]\nalias-chain=[\'scripts\']\nglob-pushd=[(\'scripts\', (\'\',))]\nconditional-positionals=[(), (\'x\',)]\ntwo-assign=[\'a\']\ndouble-redirect=([\'echo\'], [False], [None])\nexit-trap=[\'scripts\']\npositional-skip=[\'a\', \'b\']\nworkspace-colon=\'/scripts:/docs:\'\nsubst-after=(\'$(echo)\\n \', {\'f\': \' true; \'})\nempty-oldpwd=[\'\']\nalias-groups=[\'scripts\', \'docs\']\nalias-plain=[\'\', \'scripts\']\nalias-pieces=[\'scripts/docs\']'
+_PAGES_BRANCH_ORACLE = 'peace=\'peaceiris/actions-gh-pages\'\nrun-none=\'\'\nrun-str=\'abc\'\nrun-list=\'a\\nb\'\nrun-miss=\'\'\nrun-int=\'1\'\nrun-blank=\'  \'\nres:docs/book/*:=\'docs/book\'\nres:docs/book/:=\'docs/book\'\nres:file:=\'file\'\nres:../x:docs/a=\'docs/x\'\nres:/*:=\'\'\nres:./a:=\'a\'\nres:a\\b:c=\'c/a/b\'\nres:  a  :=\'a\'\nres:docs/book/dashboard/*:docs=\'docs/docs/book/dashboard\'\npar:("\\")"):0=6\npar:("\\"):0=4\npar:("\\:0=2\npar:(:0=0\npar:(abc):0=4\npar:(\')\'):0=4\npar:("a\\nb"):0=7\npar:(()):0=3\npar:(a):1=2\ntick:`a`=2\ntick:`\\``=3\ntick:`=0\ntick:`a\\=2\ntick:`a\\b`=4\ntick:`\\n`=3\nwords:a b=[(\'a\', False, None), (\'b\', False, None)]\nwords:$(echo *)=[(\'$(echo *)\', False, None)]\nwords:`echo *`=[(\'`echo *`\', False, None)]\nwords:$(a=[(\'$(a\', False, None)]\nwords:a$(b)c=[(\'a$(b)c\', False, None)]\nwords:$()=[(\'$()\', False, None)]\nwords: \t=[]\nwords:a*=[(\'a*\', False, \'a*\')]\nwords:\'a*\'=[(\'a*\', True, None)]\nwords:"a*"=[(\'a*\', True, None)]\nwords:Z=[(\'Z\', False, None)]\nwords:$(*)=[(\'$(*)\', False, None)]\nwords:a$(b*)c=[(\'a$(b*)c\', False, None)]\nwords:`*`=[(\'`*`\', False, None)]\nwords:cmd $(echo a)=[(\'cmd\', False, None), (\'$(echo a)\', False, None)]\nwords:\'if\' cp=[(\'if\', True, None), (\'cp\', False, None)]\nwords:if cp=[(\'if\', False, None), (\'cp\', False, None)]\nwords:=[]\nwords:a\\ b=[(\'a\\\\\', False, None), (\'b\', False, None)]\nend:&>:0:=2\nend:&>:0:>=2\nend:&>>:0:=3\nend:&:0:=0\nend:|:0:=0\nend:|&:0:=0\nend:|&:1:a=1\nend:a& b:1:a=1\nend:>& x:1:>=2\nend:echo>&2:5:echo>=7\nend:echo&>f:5:echo=5\nend:echo&>>f:5:echo=5\nend:a>&&b:2:a>=2\nend:Z>&1:1:Z>=1\nend:2>&-:2:2>=4\nend:<&0:1:<=1\nend:echo> &:5:echo> =5\nend:echo>\t&:6:echo>\t=7\nend:&\n:0:=0\nend:&>file:0:=6\nend:a&>&b:2:a>=2\nend:foo>&:4:foo>=5\nend:x|&y:1:x=1\nend:&:5:=5\nend:|:1:ab=1\nsplit:a&&b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a||b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a|b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:ab&&cd=[(\'ab\', True, True, False), (\'cd\', True, False, True)]\nsplit:true&&=[(\'true\', True, False, False)]\nsplit:true||=[(\'true\', True, True, False)]\nsplit:a|&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:echo foo>&2=[(\'echo foo>&2\', True, False, False)]\nsplit:echo foo&>bar=[(\'echo foo&>bar\', True, False, False)]\nsplit:cmd>file=[(\'cmd>file\', True, False, False)]\nsplit:\'a&&b\'=[("\'a&&b\'", True, False, False)]\nsplit:a\\\nb=[(\'ab\', True, False, False)]\nsplit:a&=[(\'a\', False, False, False)]\nsplit:&b=[(\'b\', True, False, False)]\nsplit:a&&=[(\'a\', True, False, False)]\nsplit:a\n\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a; ;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:>& x && y=[(\'>& x\', True, True, False), (\'y\', True, False, True)]\nsplit:echo> & z=[(\'echo> & z\', True, False, False)]\nsplit:a>&&b=[(\'a>\', True, True, False), (\'b\', True, False, True)]\ndu-cd=\'.\'\ndu-cd2=\'docs\'\ndu-push=\'.\'\ndu-pushopt=\'.\'\ndu-pushd=\'docs\'\ndu-pop=\'prev\'\ndu-pop0=\'here\'\ndu-other=None\ndu-empty!IndexError:list index out of range\nrepo:=False\nrepo:/tmp=False\nrepo:docs=True\nrepo:no-such-dir-xyz=False\nrepo:..=False\nrepo:docs/archive=True\nrepo:scripts=True\nuses:=False\nuses:-=False\nuses:.=False\nuses:/=False\nuses:a/b=False\nuses:archive=True\nuses:Archive=True\nuses:docs=True\nuses-miss=False\nuses-Z=False\ncdpath:docs=\'docs/archive\'\ncdpath::docs=\'docs/archive\'\ncdpath:docs:=\'docs/archive\'\ncdpath:=None\ncdpath:/tmp:docs=\'docs/archive\'\ncdpath:nope=None\ncdpath:docs/archive=None\ncdpath-abs=None\nout:[\'cd\']=[(\'docs\', ())]\nout:[\'cd\', \'-\']=[(\'scripts\', ())]\nout:[\'cd\', \'archive\']=[(\'docs/archive\', ())]\nout:[\'pushd\', \'-P\']=[(\'docs\', ())]\nout:[\'pushd\', \'archive\']=[(\'docs/archive\', (\'docs\',))]\nout:[\'popd\']=[(\'docs\', ())]\nout:[\'cd\', \'docs/arch*\']=[(\'docs/docs/arch*\', ())]\nout:[\'cd\', \'nope\']=None\nout:[]!IndexError:list index out of range\nnext:[]:True=True\nnext:[\'builtin\', \'set\', \'-e\']:False=True\nnext:[\'command\', \'set\', \'+e\']:True=False\nnext:[\'eval\', \'set\', \'-e\']:False=True\nnext:[\'FOO=1\', \'set\', \'-e\']:False=True\nnext:[\'set\', \'-e\']:False=True\nnext:[\'set\', \'+e\']:True=False\nnext:[\'set\', \'--\', \'-e\']:False=False\nnext:[\'set\', \'-ex\']:False=True\nnext:[\'set\', \'-x\']:True=True\nnext:[\'set\', \'+o\', \'errexit\']:True=False\nnext:[\'set\', \'-o\', \'errexit\']:False=True\nnext:[\'set\', \'-o\', \'-e\']:True=True\nnext:[\'set\', \'-Z\']:True=True\nnext:[\'set\', \'-e\', \'--\', \'+e\']:False=True\nnext:[\'builtin\', \'set\', \'--\', \'a\']:True=True\nnext:[\'set\']:True=True\nnext:[\'command\', \'-v\', \'set\', \'-e\']:False=False\nbase:bin/cp=\'cp\'\nbase:cp=\'cp\'\nbase:a\\b\\cp=\'cp\'\nbase:a/b/c=\'c\'\nbase:/cp=\'cp\'\nbase:C:\\Windows\\bash=\'bash\'\nexp:$A=\'b\'\nexp:${A}=\'b\'\nexp:$1=\'one\'\nexp:${10}=\'${10}\'\nexp:$10=\'one0\'\nexp:$_=\'u\'\nexp:${}=\'${}\'\nexp:$(echo $A)=\'$(echo $A)\'\nexp:`echo`=\'`echo`\'\nexp:$A$B=\'bb\'\nexp:${A}x=\'bx\'\nexp:$Ax=\'$Ax\'\nexp:plain=\'plain\'\nexp:$=\'$\'\nexp:${A=\'${A\'\nexp:$1x=\'onex\'\nexp:${1}=\'one\'\nexp:${B}=\'b\'\nexp:pre${A}post=\'prebpost\'\nexp:${_}=\'u\'\nasg:a:b=\'a:b\'\nasg::docs=\':docs\'\nasg:docs:=\'docs:\'\nasg:$A:b=\'b:b\'\nasg:docs=\'docs\'\nasg:=\'\'\nasg:a::b=\'a::b\'\npos:[\'set\', \'--\', \'a\']=[\'a\']\npos:[\'FOO=1\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'builtin\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'command\', \'set\', \'--\', \'$1\']=[\'$1\']\npos:[\'eval\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'notset\']=None\npos:[\'set\', \'-e\']=None\npos:[\'set\', \'--\']=[]\npos:[\'builtin\', \'command\', \'set\', \'--\', \'z\']=[\'z\']\nedge:abc:3=True\nedge:abc:1=False\nedge:abc:0=False\nedge:a_b:1=False\nedge:a_b:2=False\nedge::0=True\nskip:\'  a\'=2\nskip:\'\\ta\'=1\nskip:\'a\'=0\nskip:\' \\t \'=3\nskip:\'\'=0\nbrace:{a}=2\nbrace:{a{b}c}=6\nbrace:{=None\nbrace:a{b=None\nbrace:{a\'}\'b}=6\nbrace:{a"}"b}=6\nbrace:{a\\}b}=3\nbrace:x=None\nmatch:publish() { cp a b; }=(\'publish\', \' cp a b; \', 21)\nmatch:function publish { cp a b; }=(\'publish\', \' cp a b; \', 28)\nmatch:function  publish  ()  { body }=(\'publish\', \' body \', 31)\nmatch:not a function=None\nmatch:xpublish() { }=(\'xpublish\', \' \', 14)\nmatch:publish () { cp; }=(\'publish\', \' cp; \', 18)\nmatch:Date().toISOString()=None\nmatch:a_b() { z }=(\'a_b\', \' z \', 11)\nmatch:function() { }=None\nmatch: pre() { }=None\nread:=False\nread:/=False\nread:..=False\nread:docs/../scripts=False\nread:scripts/ci/test_workflow_policy.py=True\nread:missing-file-xyz=False\nstrip:[\'cp\', \'a\', \'>\', \'f\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'cp\', \'>&2\']=([\'cp\'], [False], [None])\nstrip:[\'cp\', \'"f"\']=([\'cp\', \'"f"\'], [False, True], [None, None])\nstrip:[\'2>\', \'f\', \'cp\']=([\'2>\', \'f\', \'cp\'], [False, False, False], [None, None, None])\nstrip:[\'cp\', \'a\', \'2>&1\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'>\']=([], [], [])\nstrip:[\'cp\']=([\'cp\'], [False], [None])\nalias:[\'alias\']=None\nalias:[\'alias\', \'a=b\']=(\'a\', \'b\')\nalias:[\'alias\', \'a=b=c\']=(\'a\', \'b=c\')\nalias:[\'alias\', \'=b\']=None\nalias:[\'alias\', \'1bad=cd\']=None\nalias:[\'alias\', \'a=\']=(\'a\', \'\')\nex1=\'cd docs extra\'\nex2=\'cd docs\'\nex3="\'e\'"\nex4=\'other\'\nex5=\'e\'\nshopt:[\'--\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'--\']=(False, False)\nshopt:[\'-o\', \'errexit\']=(True, False)\nshopt:[\'-\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\']=(True, False)\nshopt:[\'--\']=(True, False)\nshopt:[\'-so\', \'errexit\']=(True, False)\nshopt:[]=(True, False)\nshopt:[\'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'globstar\']=(True, False)\ntmpl:=True\ntmpl:   =True\ntmpl:{0}=True\ntmpl:bash=False\ntmpl:bash -e=True\ntmpl:bash -ex=True\ntmpl:bash +e=False\ntmpl:bash -o errexit=True\ntmpl:bash +o errexit=False\ntmpl:bash -- -e=False\ntmpl:/bin/bash -e=True\ntmpl:bash.exe -e=False\ntmpl:C:\\bin\\bash -e=True\ntmpl:pwsh -e=False\ntmpl:dash -e=True\ntmpl:sh -e=True\ntmpl:Z -e=False\ntmpl:bash -e {0}=True\ntmpl:bash {0} -e=False\ntmpl:bash -o -e=True\ntmpl:bash +o -e=True\ntmpl:bash -e -x=True\ntmpl:dash=False\ntmpl:sh=False\nred:plain=\'plain\'\nred:${{ \'a\' }}=\'a\'\nred:pre${{ \'mid\' }}post=\'premidpost\'\nred:${{ \'a\' }}${{ \'b\' }}=\'ab\'\nred:${{ \'dashboard\'=None\nred:${{=None\nred:no=\'no\'\nred:${{ \'a\\b\' }}=None\nred:${{ github.workspace }}=None\nred:x${{ \'y\' }}z${{ \'w\' }}=\'xyzw\'\nkf:None=True\nkt:None=False\nef:None=False\nbr:None=True\nru:None=True\ntr:None=True\nkf:False=True\nkt:False=False\nef:False=True\nbr:False=False\nru:False=False\ntr:False=False\nkf:True=False\nkt:True=True\nef:True=False\nbr:True=False\nru:True=False\ntr:True=False\nkf:\'false\'=True\nkt:\'false\'=False\nef:\'false\'=True\nbr:\'false\'=False\nru:\'false\'=False\ntr:\'false\'=False\nkf:\' FALSE \'=True\nkt:\' FALSE \'=False\nef:\' FALSE \'=True\nbr:\' FALSE \'=False\nru:\' FALSE \'=False\ntr:\' FALSE \'=False\nkf:\'true\'=False\nkt:\'true\'=True\nef:\'true\'=False\nbr:\'true\'=False\nru:\'true\'=False\ntr:\'true\'=False\nkf:\' TRUE \'=False\nkt:\' TRUE \'=True\nef:\' TRUE \'=False\nbr:\' TRUE \'=False\nru:\' TRUE \'=False\ntr:\' TRUE \'=False\nkf:1=False\nkt:1=False\nef:1=False\nbr:1=False\nru:1=False\ntr:1=False\nkf:\'${{ true }}\'=False\nkt:\'${{ true }}\'=False\nef:\'${{ true }}\'=False\nbr:\'${{ true }}\'=False\nru:\'${{ true }}\'=False\ntr:\'${{ true }}\'=False\nkf:\'\'=False\nkt:\'\'=False\nef:\'\'=False\nbr:\'\'=True\nru:\'\'=True\ntr:\'\'=True\npub:{}=False\njiv:{}=False\npub:{\'uses\': None}=False\njiv:{\'uses\': None}=False\npub:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=True\njiv:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=False\npub:{\'uses\': \'Z\'}=False\njiv:{\'uses\': \'Z\'}=False\npub:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\njiv:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\nforb:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\narch:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\npip:None=None\nforb:\'\'=False\narch:\'\'=False\npip:\'\'=\'\'\nforb:\'dashboard\'=True\narch:\'dashboard\'=False\npip:\'dashboard\'=\'dashboard\'\nforb:\'dashboard/benchmark_dashboard\'=True\narch:\'dashboard/benchmark_dashboard\'=False\npip:\'dashboard/benchmark_dashboard\'=\'dashboard/benchmark_dashboard\'\nforb:\'other\'=False\narch:\'other\'=False\npip:\'other\'=\'other\'\nforb:\'dashboard/benchmark_dashboard/x\'=True\narch:\'dashboard/benchmark_dashboard/x\'=False\npip:\'dashboard/benchmark_dashboard/x\'=\'dashboard/benchmark_dashboard/x\'\nforb:\'/dashboard\'=False\narch:\'/dashboard\'=False\npip:\'/dashboard\'=\'dashboard\'\nsame1=True\nsame2=False\nsame3=False\nglob1=\'[*]\'\nglob2=\'a\'\nhas1=True\nhas2=False\necho1=\'a\'\necho2=\'a\'\necho3=None\nun1=\'a/b\'\nun2="$(echo \'a b\')"\nun3="$(echo \'$a\')"\nrec1=True\nrec2=False\nrec3=False\nlook1=\'b\'\nlook2=\'x\'\nlook3=None\nlook4=None\nlook5=\'\'\nlook6=None\nsig:set -- a=[(\'\', True, False, (), \'\', (\'a\',), False, (), None)]\nsig:builtin set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:command set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:eval set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:FOO=1\nset -e=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:cd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd -P=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:popd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:OLDPWD=docs\ncd -=[(\'docs\', True, False, (), \'\', (), False, (), None)]\nsig:shopt -s expand_aliases\nalias e=\'true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'true\'),), None)]\nsig:trap \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap -- \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap \'true\' EXIT INT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap - EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:. missing-file-xyz=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:f() { true; }\nf a=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:set +e\ncd nope=[(\'\', False, False, (), \'\', (), False, (), None), (\'nope\', False, False, (), \'\', (), False, (), None)]\nsig:true && cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:true || cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:cd nope && true=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:alias=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:alias e=\'cd docs\'\ne=[(\'\', True, False, (), \'\', (), False, ((\'e\', \'cd docs\'),), None)]\nsig:shopt -s expand_aliases\nalias e=\'cd docs && true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None), (\'docs\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None)]\nsig:a() { b; }\nb() { c; }\nc() { d; }\nd() { e; }\ne() { f; }\nf() { cd docs; }\na=[(\'docs\', True, False, (), \'\', (), False, (), None)]\ncall!AssertionError:boom raised RuntimeError: crash\ndoc:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\nal:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\ndoc:list!AssertionError:p.yml: workflow root is not a mapping\nal:list!AssertionError:p.yml: workflow root is not a mapping\ndoc:nojobs!AssertionError:p.yml: missing jobs\nal:nojobs!AssertionError:p.yml: missing jobs\ndoc:emptyjobs!AssertionError:p.yml: missing jobs\nal:emptyjobs!AssertionError:p.yml: missing jobs\ndoc:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\nal:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\ndoc:nosteps!AssertionError:p.yml: job \'j\' missing steps\nal:nosteps!AssertionError:p.yml: job \'j\' missing steps\ndoc:scalarstep=None\nal:scalarstep!AssertionError:p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nal-name!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nal-with!AssertionError:p.yml: Deploy dashboard to GitHub Pages missing with:\nal-unnamed!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\ndocs-keep!AssertionError:p.yml: <unnamed> keep_files must stay true\ndocs-ok=None\npad=(None,)\nspan-gt=2\nspan-Z=0\nspan-empty=0\nspan-lt=2\nspan-ll=2\nspan-gtgt=2\nspan-amp=2\nm-bad=ok\nm-list=p.yml: workflow root is not a mapping\nm-jobs=p.yml: missing jobs\nm-def-alert=benchmark_alert.yml: missing jobs\nm-def-docs=docs.yml: missing jobs\nm-jobscalar=p.yml: job \'build\' is not a mapping\nm-nosteps=p.yml: job \'build\' missing steps\nm-al-job=p.yml: job \'build\' is not a mapping\nm-al-steps=p.yml: job \'build\' missing steps\nm-missing-pub=p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nm-name=p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nm-with=p.yml: Deploy dashboard to GitHub Pages missing with:\nm-whole=p.yml: publish_dir must not be ./docs (would publish the whole tree)\nm-bare=p.yml: destination_dir must not be bare dashboard (overwrites doc subtree)\nm-pub=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\nm-dest=p.yml: expected destination_dir \'dashboard/benchmark_data\', got \'other\'\nm-branch=p.yml: publish_branch must be \'gh-pages\', got \'main\'\nm-ext=p.yml: external_repository must stay unset\nm-force=p.yml: force-push input must stay unset or false\nm-keep=p.yml: <unnamed> keep_files must stay true\nm-copy=p.yml: step \'Copy\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-copy-unnamed=p.yml: step \'<unnamed>\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-fix=\'ok\'\nm-call=boom raised RuntimeError: crash\nm-cap=shell state cap exceeded: 33\nm-j-folder=p.yml: Deploy folder must stay off docs/archive/benchmark_dashboard\nm-j-root=p.yml: Deploy target-folder must not be the worktree root\nm-j-dash=p.yml: Deploy target-folder must not replace the published dashboard\nm-j-alert=p.yml: Deploy target-folder must not replace dashboard/benchmark_data\nm-j-branch=p.yml: Deploy branch must stay unset or \'gh-pages\', got \'main\'\nm-j-single=p.yml: Deploy single-commit must stay unset or false\nm-j-force=p.yml: Deploy force must be false\nm-orphan=p.yml: Deploy force_orphan must stay unset or false\nm-ddest=p.yml: Deploy destination_dir must not replace the published dashboard\nm-dpub=p.yml: Deploy publish_dir must stay off docs/archive/benchmark_dashboard\nm-a-folder=p.yml: Deploy dashboard to GitHub Pages folder must be docs/benchmark_data, got \'other\'\nm-a-target=p.yml: Deploy dashboard to GitHub Pages target-folder must be dashboard/benchmark_data, got \'other\'\nm-a-single=p.yml: Deploy dashboard to GitHub Pages single-commit must stay unset or false\nm-a-branch=p.yml: Deploy dashboard to GitHub Pages branch must stay unset or \'gh-pages\', got \'main\'\nm-a-repo=p.yml: Deploy dashboard to GitHub Pages repository-name must stay unset\nm-a-force=p.yml: Deploy dashboard to GitHub Pages force must be false\nresolve-star2=\'docs\'\ntick-end=2\nend-amp=5\nchain6=\'done\'\nchain9=\'done\'\ncycle=\'$B\'\nfn-esc=(\' \\n\', {\'a\': \' echo "\\\\""; \'})\nstrip2:([\'cp\', \'>\', \'f\'], [False, False, True])=([\'cp\', \'>\', \'f\'], [False, False, True], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\'], [False, True, False])=([\'cp\', \'>\', \'f\'], [False, True, False], [None, None, None])\nstrip2:([\'x\', \'>\', \'f\'], [True, False, False])=([\'x\'], [True], [None])\nstrip2:([\'>\', \'f\'], [False, False])=([], [], [])\nstrip2:([\'cp\', \'>&2\', \'f\'], [False, False, False])=([\'cp\', \'>&2\', \'f\'], [False, False, False], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\', \'>\', \'g\'], [False, False, False, False, False])=([\'cp\'], [False], [None])\nalias2=\'cd docs a b\'\nshopt2:[\'-s\', \'expand_aliases\', \'errexit\']=(False, True)\nshopt2:[\'-so\', \'errexit\', \'expand_aliases\']=(True, True)\nshopt2:[\'-s\', \'--\', \'expand_aliases\']=(False, True)\nshopt2:[\'--\', \'-s\', \'expand_aliases\']=(False, False)\ntmpl2:bash -o errexit +e=False\ntmpl2:bash -ex +e=False\ntmpl2:bash +e -o errexit=True\nalert-two=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\ndocs-nowith=p.yml: Deploy missing with:\nalert-unnamed=p.yml: <unnamed> folder must be docs/benchmark_data, got \'other\'\nfn-q=(\'("\\\\")\', {})\nfn-after-quote=(\'echo "\\\\""\\n \', {\'a\': \' true; \'})\nfn-after-z=(\'"Z"\\n \', {\'a\': \' true; \'})\nwords-bt=[(\'`echo a`\', False, None), (\'b\', False, None)]\ntmpl-o=False\nst-def=True\nclone-trap=\'cd\'\ndepth-plain=1\ndepth-q=1\nalias-eq=None\nread-dot=False\nread-abs=False\nread-slash=True\nquote-end=(\'"\\\\\', {})\ndollar-end=[(\'a$\', False, None)]\ndollar-scan=(\'a$\', {})\nsubst-fn=(\'$( \\nf() { true; }\', {})\nglued-subst=\'$(echo)x\'\nglued-tick=\'a$b`echo`x\'\nglued-word=[(\'`echo a`b\', False, None)]\nparen-escape=5\ntick-escape=4\nunset-brace=\'${NOTSET}x\'\ntemplate-plus=False\nconditional-eval=[\'\', \'scripts\']\nfn-open=(\'f() { true\', {})\nbrace-quote=5\nquote-hides=("\' echo\\nf() { true; }", {})\nfn-gap=(\'f() echo\\n{ true; }\', {})\nquoted-glob=[\'scripts*\']\nconditional-set=[True, False]\nalias-chain=[\'scripts\']\nglob-pushd=[(\'scripts\', (\'\',))]\nconditional-positionals=[(), (\'x\',)]\ntwo-assign=[\'a\']\ndouble-redirect=([\'echo\'], [False], [None])\nexit-trap=[\'scripts\']\npositional-skip=[\'a\', \'b\']\nworkspace-colon=\'/scripts:/docs:\'\nsubst-after=(\'$(echo)\\n \', {\'f\': \' true; \'})\nempty-oldpwd=[\'\']\nalias-groups=[\'scripts\', \'docs\']\nalias-plain=[\'\', \'scripts\']\nalias-pieces=[\'scripts/docs\']'
 
 def _pages_branch_results() -> str:
     out = []
@@ -5066,7 +5530,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "",
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             _archive_copied_onto_book(
                 "cd 'docs/arch*'\n"
                 "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
@@ -5959,6 +6423,7 @@ jobs:
                             "benchmark-dashboard.yml",
                             job_name,
                             str(step.get("name", "")),
+                            run_text,
                         ),
                     ),
                     step.get("name"),
@@ -5979,6 +6444,53 @@ jobs:
                 )
                 seen_prepare = True
         self.assertTrue(seen_prepare)
+        allowlist = _unmodeled_allowlist()
+        self.assertEqual(
+            set(allowlist),
+            {
+                ("docs.yml", "build-and-deploy", "Build API documentation"),
+                ("docs.yml", "build-and-deploy", "Check for broken links"),
+                (
+                    "benchmark-dashboard.yml",
+                    "benchmark-and-deploy",
+                    "Prepare Dashboard Assets",
+                ),
+                (
+                    "benchmark-dashboard.yml",
+                    "benchmark-and-deploy",
+                    "Verify deployed assets",
+                ),
+            },
+        )
+        for (path, job, step), digest in sorted(allowlist.items()):
+            workflow = yaml.safe_load((WORKFLOWS / path).read_text(encoding="utf-8"))
+            matched = None
+            for candidate in workflow["jobs"][job]["steps"]:
+                if str(candidate.get("name", "")) == step:
+                    matched = _step_run_text(candidate)
+                    break
+            self.assertIsInstance(matched, str, step)
+            self.assertEqual(digest, _run_digest(matched), step)
+            self.assertTrue(_unmodeled_allowed(path, job, step, matched), step)
+            self.assertFalse(
+                _unmodeled_allowed(path, job, step, matched + "\ntrue\n"),
+                step,
+            )
+        stale_step = (
+            "name: n\non: [push]\njobs:\n"
+            "  benchmark-and-deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Prepare Dashboard Assets\n"
+            "        run: cp -r docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard\n"
+        )
+        with self.assertRaises(AssertionError):
+            _call_checker(
+                assert_docs_no_archive_benchmark_dashboard_copy,
+                stale_step,
+                path="benchmark-dashboard.yml",
+            )
         for replacement in ('keep_files: "true"', 'keep_files: " TRUE "'):
             kept = docs.replace("keep_files: true", replacement, 1)
             _call_checker(assert_docs_no_archive_benchmark_dashboard_copy, kept)
@@ -6476,6 +6988,143 @@ jobs:
             with self.subTest(directory=directory):
                 self._assert_pages_form(directory)
 
+    def _assert_bash_copy(self, script: str, *, writes: bool) -> None:
+        """Checker verdict for one run, and whether bash -e writes the book."""
+        self.assertIs(_archive_copied_onto_book(script, ""), writes, script)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            archive = root / "docs" / "archive" / "benchmark_dashboard"
+            archive.mkdir(parents=True)
+            (archive / "index.html").write_text("archive-marker\n", encoding="utf-8")
+            (root / "docs" / "book" / "dashboard").mkdir(parents=True)
+            for rel in (
+                "scripts/ci/testdata/docs_source_copy/payload.sh",
+                "scripts/ci/testdata/docs_unmodeled_source_args/payload.sh",
+                "scripts/ci/testdata/docs_unmodeled_source_glob/payload.sh",
+            ):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes((ROOT / rel).read_bytes())
+            env = os.environ.copy()
+            env["GITHUB_WORKSPACE"] = str(root)
+            env.pop("CDPATH", None)
+            env.pop("OLDPWD", None)
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-c", script],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            target = (
+                root / "docs" / "book" / "dashboard" / "benchmark_dashboard" / "index.html"
+            )
+            if writes:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), "archive-marker\n")
+            else:
+                self.assertFalse(target.exists(), proc.stdout)
+
+    def test_parsed_command_words_match_bash(self) -> None:
+        """Each rejected command-word class writes under bash -e and is rejected."""
+        copy = (
+            "cp -r docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard"
+        )
+        payload = "scripts/ci/testdata/docs_source_copy/payload.sh"
+        args = "scripts/ci/testdata/docs_unmodeled_source_args/payload.sh"
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        alias_lines = [
+            "shopt -s expand_aliases",
+            "\"alias\" a10='" + copy + "'",
+        ]
+        alias_lines.extend(
+            f'"alias" a{index}=a{index + 1}' for index in range(9, -1, -1)
+        )
+        alias_lines.append("a0")
+        alias_chain = "\n".join(alias_lines)
+        scripts = (
+            f"$'cp' -r docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard",
+            f"c$'p' -r docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard",
+            "ev$''al '" + copy + "'",
+            "E=cp\n$E -r docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard",
+            "S=source\n$S " + payload,
+            "$'source' " + payload,
+            "$'.' " + payload,
+            "\"source\" " + payload,
+            "\".\" " + payload,
+            "if true; then . " + payload + "; fi",
+            "{ . " + payload + "; }",
+            "command . " + payload,
+            "builtin . " + payload,
+            "for x in 1; do\n" + copy + "\ndone",
+            "cp -r docs/archive/benchmark_dash{b..b}oard docs/book/dashboard/benchmark_dashboard",
+            "exec " + copy,
+            "env " + copy,
+            "( " + copy + " )",
+            "cd -P docs/archive\ncp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "cd -- docs/archive\ncp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "command -p " + copy,
+            "builtin set ''-- docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard\n"
+            'cp -r "$1" "$2"',
+            "printf -v cmd '%s' '" + copy + "'\n$cmd",
+            "read -r src dst <<EOF\n"
+            "docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard\n"
+            "EOF\n"
+            'cp -r "$src" "$dst"',
+            "dest=docs/book/dashboard/benchmark_dashboard\n"
+            "declare -n ref=dest\n"
+            "cp -r docs/archive/benchmark_dashboard \"$ref\"",
+            "mapfile -t src <<'EOF'\n"
+            "docs/archive/benchmark_dashboard\n"
+            "EOF\n"
+            'cd "$src"\n'
+            'cp -r . "$GITHUB_WORKSPACE/docs/book/dashboard/benchmark_dashboard"',
+            "IFS=,\n"
+            "pair=docs/archive/benchmark_dashboard,docs/book/dashboard/\n"
+            "cp -r $pair",
+            "bash <(printf '%s\n' '" + copy + "')",
+            "bash -c \"$(cat <<< '" + copy + "')\"",
+            "cd docs/book\nOLDPWD=\ncd -\ncp -r ../archive/benchmark_dashboard dashboard/benchmark_dashboard",
+            "\"eval\" '" + copy + "'",
+            "e''val '" + copy + "'",
+            "$'eval' '" + copy + "'",
+            "E=eval\n$E '" + copy + "'",
+            "S=set\n$S -- docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard\n"
+            'cp -r "$1" "$2"',
+            "$'set' -- docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard\n"
+            'cp -r "$1" "$2"',
+            "B='" + copy + "'\n$'trap' \"$B\" EXIT\ntrue",
+            "B='" + copy + "'\nt''rap \"$B\" EXIT\ntrue",
+            'CMD="publish() { cp -r \\"\\$1\\" \\"\\$2\\"; }; publish '
+            'docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard"\n'
+            '"eval" "$CMD"',
+            'CMD="publish() { cp -r \\"\\$1\\" \\"\\$2\\"; }; publish '
+            'docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard"\n'
+            'e\'\'val "$CMD"',
+            '"." ' + args + " " + archive + " " + book,
+            '"source" ' + args + " " + archive + " " + book,
+            "if true; then . " + args + " " + archive + " " + book + "; fi",
+            "{ . " + args + " " + archive + " " + book + "; }",
+            "command . " + args + " " + archive + " " + book,
+            "builtin . " + args + " " + archive + " " + book,
+            "command -- set ''-- " + archive + " " + book + '\ncp -r "$1" "$2"',
+            alias_chain,
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_bash_copy(script, writes=True)
+        self._assert_bash_copy(
+            "cd '$GITHUB_WORKSPACE/docs/archive'\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            writes=False,
+        )
+
     def test_scan_loops_terminate(self) -> None:
         holder: dict[str, object] = {}
 
@@ -6595,6 +7244,92 @@ jobs:
         self.assertEqual(
             {item.cwd for item in again}, {"", "docs/book/docs/archive"}
         )
+        quoted_workspace = _shell_words("'$GITHUB_WORKSPACE/docs/archive'")
+        self.assertEqual(
+            quoted_workspace,
+            [("\\$GITHUB_WORKSPACE/docs/archive", True, None)],
+        )
+        self.assertEqual(
+            _expand_parameters(quoted_workspace[0][0], {}, ()),
+            "\\$GITHUB_WORKSPACE/docs/archive",
+        )
+        self.assertIs(
+            _archive_copied_onto_book(
+                "cd '$GITHUB_WORKSPACE/docs/archive'\n"
+                "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+                "",
+            ),
+            False,
+        )
+        self.assertEqual(_shell_words("'$x'"), [("\\$x", True, None)])
+        self.assertEqual(_shell_words("a'$x'*"), [("a\\$x*", True, "a\\$x*")])
+        self.assertIs(
+            _archive_copied_onto_book(
+                "eval cp -r docs/archive/benchmark_dashboard "
+                "docs/book/dashboard/benchmark_dashboard",
+                "",
+                allow_unmodeled=True,
+            ),
+            True,
+        )
+        source_copy = (
+            "source scripts/ci/testdata/docs_source_copy/payload.sh extra"
+        )
+        self.assertIs(
+            _archive_copied_onto_book(source_copy, "", allow_unmodeled=True),
+            True,
+        )
+        dot_copy = ". scripts/ci/testdata/docs_source_copy/payload.sh extra"
+        self.assertIs(
+            _archive_copied_onto_book(dot_copy, "", allow_unmodeled=True),
+            True,
+        )
+        self.assertIs(
+            _archive_copied_onto_book(
+                "trap -- 'cp -r docs/archive/benchmark_dashboard "
+                "docs/book/dashboard/benchmark_dashboard' EXIT\ntrue",
+                "",
+                allow_unmodeled=True,
+            ),
+            True,
+        )
+        self.assertIs(
+            _archive_copied_onto_book("trap -- EXIT", "", allow_unmodeled=True),
+            False,
+        )
+        self.assertIs(
+            _archive_copied_onto_book("source", "", allow_unmodeled=True),
+            False,
+        )
+        self.assertIs(
+            _archive_copied_onto_book(".", "", allow_unmodeled=True),
+            False,
+        )
+        self.assertIn("here-string", _unmodeled_constructs("cat <<< text"))
+        plain_copy = (
+            "cp -r docs/archive/benchmark_dashboard "
+            "docs/book/dashboard/benchmark_dashboard"
+        )
+        self.assertIs(
+            _archive_copied_onto_book(plain_copy, "", allow_unmodeled=True),
+            True,
+        )
+        depth_lines = ["f0() { true; }"]
+        depth_lines.extend(
+            f"f{index}() {{ f{index - 1}; }}" for index in range(1, 9)
+        )
+        depth_lines.append("f8")
+        depth_script = "\n".join(depth_lines)
+        self.assertIs(
+            _archive_copied_onto_book(depth_script, "", allow_unmodeled=True),
+            False,
+        )
+        self.assertIs(
+            _archive_copied_onto_book(depth_script, "", allow_unmodeled=False),
+            True,
+        )
+        stayed = _shell_states("cd docs/book\nOLDPWD=\ncd -\ntrue", "")
+        self.assertIn("docs/book", {item.cwd for item in stayed})
 
     def test_shell_state_cap_boundary(self) -> None:
         under = "\n".join(f"if false; then cd d{index}; fi" for index in range(5))
