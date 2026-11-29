@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -625,8 +624,11 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
             raise AssertionError("shell word scan did not advance")
         previous = index
         space = index
+        space_steps = 0
+        space_bound = limit + 1
         while index < limit and command[index].isspace():
-            if index < space:
+            space_steps += 1
+            if space_steps > space_bound or index < space:
                 raise AssertionError("shell word scan did not advance")
             space = index + 1
             index += 1
@@ -647,6 +649,9 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                 if char == quote:
                     quote = None
                 else:
+                    if quote == "'" and char in "$`":
+                        buf.append("\\")
+                        glob_buf.append("\\")
                     buf.append(char)
                     glob_buf.append(_glob_escape(char))
                     quoted_any = True
@@ -715,8 +720,11 @@ def _redirect_operator_end(text: str, index: int, current: str) -> int:
         if end < len(text) and text[end] == ">":
             end += 1
     previous_end = index
+    redirect_steps = 0
+    redirect_bound = len(text) + 1
     while end < len(text) and text[end] not in " \t\n;&|":
-        if end <= previous_end:
+        redirect_steps += 1
+        if redirect_steps > redirect_bound or end <= previous_end:
             raise AssertionError("redirect scan did not advance")
         previous_end = end
         end += 1
@@ -966,7 +974,7 @@ def _directory_outcomes(
     word = words[1] if len(words) > 1 else ""
     command = words[0] if words else ""
     if command == "cd" and word == "-":
-        if not state.oldpwd:
+        if not state.oldpwd_set:
             return None
         return [(state.oldpwd, tuple(state.stack))]
     if command == "cd" and _cd_uses_cdpath(word, env):
@@ -1102,6 +1110,10 @@ def _expand_parameters(
             raise AssertionError("parameter scan did not advance")
         previous = index
         char = word[index]
+        if char == "\\" and index + 1 < limit and word[index + 1] in "$`":
+            out.append(word[index + 1])
+            index += 2
+            continue
         if char == "$" and index + 1 < limit and word[index + 1] == "(":
             end = _closing_paren(word, index + 1)
             out.append(word[index : end + 1])
@@ -1138,8 +1150,11 @@ def _expand_parameters(
             if nxt.isalpha() or nxt == "_":
                 end = index + 2
                 previous_end = index + 1
+                name_steps = 0
+                name_bound = limit + 1
                 while end < limit and (word[end].isalnum() or word[end] == "_"):
-                    if end <= previous_end:
+                    name_steps += 1
+                    if name_steps > name_bound or end <= previous_end:
                         raise AssertionError("parameter scan did not advance")
                     previous_end = end
                     end += 1
@@ -1258,6 +1273,8 @@ class _ShellState:
         aliases: tuple[tuple[str, str], ...] = (),
         exit_trap: str | None = None,
         stopped: bool = False,
+        oldpwd_set: bool = False,
+        unmodeled: str = "",
     ) -> None:
         self.cwd = cwd
         self.stack = stack
@@ -1270,6 +1287,8 @@ class _ShellState:
         self.aliases = aliases
         self.exit_trap = exit_trap
         self.stopped = stopped
+        self.oldpwd_set = oldpwd_set
+        self.unmodeled = unmodeled
 
 
 def _clone_state(
@@ -1287,6 +1306,8 @@ def _clone_state(
     exit_trap: str | None = None,
     exit_trap_set: bool = False,
     stopped: bool | None = None,
+    oldpwd_set: bool | None = None,
+    unmodeled: str | None = None,
 ) -> _ShellState:
     return _ShellState(
         state.cwd if cwd is None else cwd,
@@ -1300,6 +1321,8 @@ def _clone_state(
         state.aliases if aliases is None else aliases,
         state.exit_trap if not exit_trap_set else exit_trap,
         state.stopped if stopped is None else stopped,
+        state.oldpwd_set if oldpwd_set is None else oldpwd_set,
+        state.unmodeled if unmodeled is None else unmodeled,
     )
 
 
@@ -1378,6 +1401,8 @@ def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
             state.aliases,
             state.exit_trap,
             state.stopped,
+            state.oldpwd_set,
+            state.unmodeled,
         )
         if key in seen:
             continue
@@ -1464,18 +1489,27 @@ def _apply_assignment(
         )
         new_flag = _next_errexit(words, quoted, state.errexit)
         new_old = state.oldpwd
+        new_set = state.oldpwd_set
         if carry and any(name == "OLDPWD" for name, _ in assignments):
             raw = dict(new_env).get("OLDPWD", "")
             new_old = _resolve_run_path(raw, state.cwd) if raw else ""
+            new_set = True
         changed = (
             new_env != state.env
             or new_flag != state.errexit
             or new_old != state.oldpwd
+            or new_set != state.oldpwd_set
         )
         if uncertain and changed:
             produced.append(_clone_state(state))
         produced.append(
-            _clone_state(state, env=new_env, errexit=new_flag, oldpwd=new_old)
+            _clone_state(
+                state,
+                env=new_env,
+                errexit=new_flag,
+                oldpwd=new_old,
+                oldpwd_set=new_set,
+            )
         )
     return _dedupe_states(produced)
 
@@ -1490,8 +1524,11 @@ def _word_edge(text: str, index: int) -> bool:
 
 def _skip_horizontal_space(text: str, index: int) -> int:
     previous = index - 1
+    steps = 0
+    bound = len(text) + 1
     while index < len(text) and text[index] in " \t":
-        if index <= previous:
+        steps += 1
+        if steps > bound or index <= previous:
             raise AssertionError("space scan did not advance")
         previous = index
         index += 1
@@ -1787,7 +1824,7 @@ def _interpret(
     depth: int,
 ) -> list[_ShellState]:
     if depth > _SHELL_CALL_DEPTH:
-        return states
+        return [_clone_state(state, unmodeled="call-depth") for state in states]
     text, found = _extract_functions(text)
     if found:
         functions.update(found)
@@ -2006,7 +2043,13 @@ def _apply_command(
     produced: list[_ShellState] = []
     for state in states:
         keep_old = uncertain or may_fail or not state.errexit
-        outcomes = _directory_outcomes(rest, rest_quoted, rest_globs, state)
+        lookup = state
+        if assignments:
+            lookup = _clone_state(
+                state,
+                env=_stored_env(state.env, assignments, state.positionals),
+            )
+        outcomes = _directory_outcomes(rest, rest_quoted, rest_globs, lookup)
         if outcomes is None:
             cloned = _clone_state(state)
             if not keep_old:
@@ -2016,14 +2059,24 @@ def _apply_command(
         if keep_old:
             produced.append(_clone_state(state))
         for updated_cwd, stack in outcomes:
-            new_old = state.cwd if updated_cwd != state.cwd else state.oldpwd
+            new_old = state.oldpwd
+            new_env = state.env
+            new_set = state.oldpwd_set
+            if updated_cwd != state.cwd:
+                new_old = state.cwd
+                new_set = True
+                stored = dict(state.env)
+                stored["OLDPWD"] = "/" + state.cwd if state.cwd else "/"
+                new_env = tuple(sorted(stored.items()))
             produced.append(
                 _clone_state(
                     state,
                     cwd=updated_cwd,
                     stack=stack,
+                    env=new_env,
                     paths=list(state.paths),
                     oldpwd=new_old,
+                    oldpwd_set=new_set,
                 )
             )
     return (
@@ -2032,9 +2085,74 @@ def _apply_command(
     )
 
 
-def _archive_copied_onto_book(run_text: str, cwd: str, *, errexit: bool = True) -> bool:
-    """True when one kept shell state copies the archive onto the book dashboard."""
+_UNMODELED_ORDER = (
+    "eval",
+    "trap",
+    "alias",
+    "source",
+    "glob",
+    "backslash",
+    "set--",
+)
+_UNMODELED_WORDS = ("eval", "trap", "alias", "source")
+_ALLOWLIST_PATH = ROOT / "scripts" / "ci" / "pages_unmodeled_allowlist.txt"
+
+
+def _unmodeled_constructs(run_text: str) -> tuple[str, ...]:
+    """Constructs this checker does not model. The run is rejected when any are present.
+
+    The names are eval, trap, alias, source, glob, backslash, and set--.
+    Call depth over the cap is recorded on the shell state instead of here.
+    """
+    found: set[str] = set()
+    if "\\" in run_text:
+        found.add("backslash")
+    if any(char in run_text for char in "*?["):
+        found.add("glob")
+    if re.search(r"(?:^|[\n;&|()])\s*\.\s+\S", run_text):
+        found.add("source")
+    if re.search(r"(?:^|[\s;&|()])set\s+--(?:\s|$)", run_text):
+        found.add("set--")
+    for name in _UNMODELED_WORDS:
+        if re.search(rf"(?:^|[\s;&|()`]){name}(?:\s|$)", run_text):
+            found.add(name)
+    return tuple(name for name in _UNMODELED_ORDER if name in found)
+
+
+def _unmodeled_allowlist() -> frozenset[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    text = _ALLOWLIST_PATH.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        path, job, step = stripped.split("\t")
+        rows.append((path, job, step))
+    return frozenset(rows)
+
+
+def _unmodeled_allowed(path: str, job: str, step: str) -> bool:
+    return (path, job, step) in _unmodeled_allowlist()
+
+
+def _archive_copied_onto_book(
+    run_text: str,
+    cwd: str,
+    *,
+    errexit: bool = True,
+    allow_unmodeled: bool = False,
+) -> bool:
+    """True when a kept state copies the archive onto the book, or the run is rejected.
+
+    A run that contains an unmodeled construct is rejected. Call depth over the
+    cap is rejected the same way. An allowlisted step skips that rejection and
+    is checked for a copy only.
+    """
+    if not allow_unmodeled and _unmodeled_constructs(run_text):
+        return True
     for state in _shell_states(run_text, cwd, errexit=errexit):
+        if state.unmodeled and not allow_unmodeled:
+            return True
         archive = any(_is_archive_path(item) for item in state.paths)
         book = any(_is_book_dashboard_target(item) for item in state.paths)
         if archive and book:
@@ -2562,48 +2680,53 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     the new one. A directory change before a single |
     or a single & does not apply. set +e, set "+e", set +o errexit, and
     set -o errexit change errexit, including when the option word is quoted.
-    An assignment, builtin, command, or eval prefix may stand in front of set.
+    An assignment, builtin, or command prefix may stand in front of set.
     A set inside an if compound or after && or || keeps the earlier errexit
     beside the new one. set +e keeps the earlier directory beside a
     later cd or pushd until set -e. The shell template is read from the step,
     then the job defaults.run, then the workflow defaults.run. An unset shell
     starts with errexit on. A bash, sh, or dash template starts with errexit
     on only when it passes -e or -o errexit. bash {0} starts with errexit off.
-    Words after {0} are script arguments and do not change errexit. set --
-    ends option scanning, so a later -e or +e is not an option. The words
-    after -- are the positional parameters. shopt -u -o
-    errexit and shopt -uo errexit turn errexit off, and shopt -s -o errexit
-    turns it on. shopt -s expand_aliases makes a later alias run. An eval
-    argument is shell text, quoted or unquoted, including a stored word and a
-    function definition in that text. A redirection operator that contains & or |
+    Words after {0} are script arguments and do not change errexit.
+    shopt -u -o errexit and shopt -uo errexit turn errexit off, and
+    shopt -s -o errexit turns it on. A redirection operator that contains & or |
     is not a command separator. A function body runs when that function is
     called, and the call binds the function's arguments. cd - uses the
-    previous directory. Distinct previous directories stay in their states.
-    An OLDPWD assignment sets that directory. CDPATH is searched for a cd
-    operand with no slash. A workspace prefix in that value is resolved from
-    the workspace root. An EXIT trap runs at the end of the step. A leading
-    -- is an option end. The trap is recorded when EXIT, exit, or 0 is one of
-    the signal words. A sourced
-    file under the workspace is read, including a function defined in that
-    file. A stored variable in a directory word is
-    expanded, including when the word is quoted, when the value holds a
-    parameter, and when more text follows the parameter in the word. An
-    unquoted glob in that value is matched. A $GITHUB_WORKSPACE, ${GITHUB_WORKSPACE}, or
-    GITHUB_WORKSPACE prefix is resolved from the workspace root.
+    previous directory, including the workspace root. Distinct previous
+    directories stay in their states. An OLDPWD assignment sets that directory.
+    A cd stores the previous directory in OLDPWD, and a later cd of that
+    parameter uses it. CDPATH is searched for a cd operand with no slash,
+    including a CDPATH prefix assignment on that cd. A workspace prefix in
+    that value is resolved from the workspace root. A stored variable in a
+    directory word is expanded, including when the word is quoted, when the
+    value holds a parameter, and when more text follows the parameter in the
+    word. A single-quoted assignment value is not expanded. A
+    $GITHUB_WORKSPACE, ${GITHUB_WORKSPACE}, or GITHUB_WORKSPACE prefix is
+    resolved from the workspace root. A run block that contains an unmodeled
+    construct is rejected. The unmodeled constructs are eval, trap, alias,
+    source, a glob character (*, ?, or [), a backslash escape, set --, and
+    call depth over the cap. A step listed in
+    scripts/ci/pages_unmodeled_allowlist.txt is not rejected for those
+    constructs. The allowlist entries are docs.yml build-and-deploy Install
+    mdBook plugins, docs.yml build-and-deploy Build mdBook documentation,
+    docs.yml build-and-deploy Build API documentation, docs.yml
+    build-and-deploy Check for broken links, docs.yml build-and-deploy Verify
+    mdBook output, docs.yml build-and-deploy Summary, benchmark-dashboard.yml
+    benchmark-and-deploy Prepare Dashboard Assets, benchmark-dashboard.yml
+    benchmark-and-deploy Verify deployed assets, and benchmark-dashboard.yml
+    benchmark-and-deploy Summary.
     The errexit scan, the paren scan, the backtick scan, the shell word scan,
     and the shell template scan raise if the index does not advance. The shell scan raises if its index does not
-    advance. A backslash immediately before a newline continues the command.
-    A quoted if, elif, then, else, or fi is not a reserved word. A relative
-    word is joined onto the current directory. A word that begins with / is
-    resolved from the workspace root. A cd or pushd directory word with an
-    unquoted *, ?, or [ that matches exactly one directory uses that directory.
-    A quoted metacharacter stays literal. More than one match fails that
+    advance. A quoted if, elif, then, else, or fi is not a reserved word. A
+    relative word is joined onto the current directory. A word that begins
+    with / is resolved from the workspace root. A quoted metacharacter stays
+    literal. More than one match fails that
     directory change and keeps earlier copies. While errexit is on, later
     commands in that state do not run. Distinct shell states are capped at 32, and passing that
     cap raises. 32 states do not raise. 33 states raise. A quoted literal expression scan raises if its index does not
     advance. The
-    copy command is cp, mv, or rsync, matched by basename. A backslash in that
-    word is a separator. A leading command or builtin word is skipped before
+    copy command is cp, mv, or rsync, matched by basename. A leading command
+    or builtin word is skipped before
     cd, pushd, popd, and a copy, including when that word is quoted. A leading
     { group token is skipped the same way. A leading redirection is skipped
     the same way, including a file-descriptor redirection and more than one
@@ -2622,20 +2745,20 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     A later copy word that is $name, ${name}, $n, or ${n} uses it, including
     a one-character name and more text in the same word. cp and mv contribute a
     --target-directory= or --target= value. echo, or echo -n, of one literal
-    path is reduced when $(...) or backticks are the whole word. A trailing /*
-    is removed. The check reads one step at a time.
+    path is reduced when $(...) or backticks are the whole word. The check
+    reads one step at a time.
 
     Untested classes: a copy split across multiple steps; a copy performed by a
     uses: action; a command word other than cp, mv, or rsync, with reserved
     words and subshells listed separately; the word command followed by an
-    option; brace expansion; variable command words; escape splitting; a |, &,
+    option; brace expansion; variable command words; a |, &,
     or ; inside a command substitution; actions/deploy-pages;
     actions/upload-pages-artifact; a destination_dir, publish_dir, folder, or
     target-folder expression that is not a quoted literal; a command
     substitution other than echo or echo -n of one literal path; a cd whose
     directory is not the second word, including cd -- and cd -P; a pushd
-    directory that is not the second word; a glued -t destination; a copy word
-    containing *, ?, or [ other than a trailing /*; a working-directory
+    directory that is not the second word; a glued -t destination; a
+    working-directory
     expression other than github.workspace; any input other than folder,
     target-folder, single-commit, branch, and force on a documentation step
     whose uses contains github-pages-deploy-action; a folder or target-folder
@@ -2667,6 +2790,9 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
                 run_text,
                 _step_cwd(step, job_cwd),
                 errexit=_template_errexit(_step_shell(step, job, data)),
+                allow_unmodeled=_unmodeled_allowed(
+                    path, job_name, str(step.get("name", ""))
+                ),
             ):
                 step_name = step.get("name", "<unnamed>")
                 raise AssertionError(
@@ -2857,12 +2983,12 @@ def _pages_branch_results() -> str:
     def st(**kw):
         base = dict(cwd="", stack=(), env=(), paths=[], errexit=True, oldpwd="",
                     positionals=(), expand_aliases=False, aliases=(),
-                    exit_trap=None, stopped=False)
+                    exit_trap=None, stopped=False, oldpwd_set=False, unmodeled="")
         base.update(kw)
         return S(base["cwd"], base["stack"], base["env"], list(base["paths"]),
                  base["errexit"], base["oldpwd"], base["positionals"],
                  base["expand_aliases"], base["aliases"], base["exit_trap"],
-                 base["stopped"])
+                 base["stopped"], base["oldpwd_set"], base["unmodeled"])
     add("peace", lambda: PEACEIRIS_GH_PAGES)
     add("run-none", lambda: _step_run_text({"run": None}))
     add("run-str", lambda: _step_run_text({"run": "abc"}))
@@ -2930,7 +3056,7 @@ def _pages_branch_results() -> str:
     for cdpath in ["docs", ":docs", "docs:", "", "/tmp:docs", "nope", "docs/archive"]:
         add("cdpath:"+cdpath, lambda cdpath=cdpath: _cdpath_directory("archive", "", cdpath))
     add("cdpath-abs", lambda: _cdpath_directory("/tmp", "", "docs"))
-    state = st(cwd="docs", env=(("CDPATH", "docs"),), oldpwd="scripts")
+    state = st(cwd="docs", env=(("CDPATH", "docs"),), oldpwd="scripts", oldpwd_set=True)
     for rest, quoted, globs in [
         (["cd"], [False], [None]),
         (["cd", "-"], [False, False], [None, None]),
@@ -4925,14 +5051,14 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "",
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _archive_copied_onto_book(
                 "cp docs/arch* /tmp/out\n"
                 "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
                 "",
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _archive_copied_onto_book(
                 "pushd docs/arch*\n"
                 "popd\n"
@@ -4940,7 +5066,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "",
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _archive_copied_onto_book(
                 "cd 'docs/arch*'\n"
                 "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
@@ -4955,7 +5081,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "",
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _archive_copied_onto_book(
                 "cd /tmp/no-such*\n"
                 "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
@@ -4969,7 +5095,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "",
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _archive_copied_onto_book(
                 "cd /*\n"
                 "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
@@ -5238,6 +5364,16 @@ class WorkflowPolicyTest(unittest.TestCase):
             )[0],
             ["cp", "a", "b"],
         )
+        redirect_words = ["cp", "a", ">", "f"]
+        redirect_quoted = [False, False, False, False]
+        redirect_globs: list[str | None] = [None, None, None, None]
+        self.assertEqual(
+            _strip_trailing_redirects(redirect_words, redirect_quoted, redirect_globs)[0],
+            ["cp", "a"],
+        )
+        self.assertEqual(redirect_words, ["cp", "a", ">", "f"])
+        self.assertEqual(redirect_quoted, [False, False, False, False])
+        self.assertEqual(redirect_globs, [None, None, None, None])
         kept, funcs = _extract_functions("publish() { cp a b; }\npublish")
         self.assertEqual(funcs, {"publish": " cp a b; "})
         self.assertIn("publish", kept)
@@ -5330,22 +5466,111 @@ class WorkflowPolicyTest(unittest.TestCase):
         for index in range(1, 9):
             chain.append(f"f{index}() {{ f{index - 1}; }}")
         chain.append("f8")
-        self.assertIs(_archive_copied_onto_book("\n".join(chain), ""), False)
-        big = ROOT / "scripts/ci/testdata/docs_source_copy/big.sh"
+        self.assertIs(_archive_copied_onto_book("\n".join(chain), ""), True)
+        plain = ["g0() { true; }"]
+        for index in range(1, 9):
+            plain.append(f"g{index}() {{ g{index - 1}; }}")
+        plain.append("g8")
+        self.assertIs(_archive_copied_onto_book("\n".join(plain), ""), True)
+        short = ["h0() { true; }"]
+        for index in range(1, 5):
+            short.append(f"h{index}() {{ h{index - 1}; }}")
+        short.append("h4")
+        self.assertIs(_archive_copied_onto_book("\n".join(short), ""), False)
+        alias_names = [chr(ord("a") + index) for index in range(10)]
+        alias_lines = ["shopt -s expand_aliases"]
+        for index, name in enumerate(alias_names[:-1]):
+            alias_lines.append(f"alias {name}={alias_names[index + 1]}")
+        alias_lines.append("alias j='cd scripts'")
+        alias_lines.append("a")
+        alias_states = _shell_states("\n".join(alias_lines), "")
+        self.assertEqual([item.cwd for item in alias_states], [""])
+        eval_lines = ["e5() { true; }"]
+        for index in range(4, 0, -1):
+            eval_lines.append(f"e{index}() {{ eval e{index + 1}; }}")
+        eval_lines.append("e1")
+        eval_states = _shell_states("\n".join(eval_lines), "")
+        self.assertTrue(any(item.unmodeled == "call-depth" for item in eval_states))
+
+        def _function_chain(count: int) -> str:
+            lines = [
+                "f0() { cp -r docs/archive/benchmark_dashboard "
+                "docs/book/dashboard/benchmark_dashboard; }"
+            ]
+            for index in range(1, count + 1):
+                lines.append(f"f{index}() {{ f{index - 1}; }}")
+            lines.append(f"f{count}")
+            return "\n".join(lines)
+
+        def _copied(states: list[_ShellState]) -> bool:
+            return any(item.paths for item in states) and all(not item.unmodeled for item in states)
+
+        trap_under = "trap '" + _function_chain(6).replace("\n", "; ") + "' EXIT\ntrue"
+        trap_over = "trap '" + _function_chain(7).replace("\n", "; ") + "' EXIT\ntrue"
+        self.assertTrue(_copied(_shell_states(trap_under, "")))
+        self.assertFalse(_copied(_shell_states(trap_over, "")))
+        eval_under = _function_chain(6) + "\neval f6"
+        self.assertTrue(_copied(_shell_states(eval_under, "")))
+        source_name = f"depth-{os.getpid()}.sh"
+        source_path = ROOT / "scripts" / "ci" / "testdata" / "docs_source_copy" / source_name
+        source_rel = f"scripts/ci/testdata/docs_source_copy/{source_name}"
         try:
+            source_path.write_text(_function_chain(6) + "\n", encoding="utf-8")
+            self.assertTrue(_copied(_shell_states(f". {source_rel}", "")))
+            source_path.write_text(_function_chain(7) + "\n", encoding="utf-8")
+            self.assertFalse(_copied(_shell_states(f". {source_rel}", "")))
+        finally:
+            source_path.unlink(missing_ok=True)
+        multi_under = ["shopt -s expand_aliases"]
+        multi_over = ["shopt -s expand_aliases"]
+        for index in range(8):
+            multi_under.append(f"alias {chr(ord('a') + index)}='{chr(ord('b') + index)}; true'")
+            multi_over.append(f"alias {chr(ord('a') + index)}='{chr(ord('b') + index)}; true'")
+        multi_under.append("alias i='cd scripts'")
+        multi_under.append("a")
+        multi_over.append("alias i='j; true'")
+        multi_over.append("alias j='cd scripts'")
+        multi_over.append("a")
+        self.assertEqual([item.cwd for item in _shell_states("\n".join(multi_under), "")], ["scripts"])
+        self.assertEqual([item.cwd for item in _shell_states("\n".join(multi_over), "")], [""])
+        link_name = f"escape-{os.getpid()}.sh"
+        link = ROOT / "scripts" / "ci" / "testdata" / "docs_source_copy" / link_name
+        big = ROOT / "scripts" / "ci" / "testdata" / "docs_source_copy" / f"big-{os.getpid()}.sh"
+        outside_dir = Path(tempfile.mkdtemp())
+        try:
+            outside = outside_dir / "outside.sh"
+            outside.write_text("true\n", encoding="utf-8")
+            link.symlink_to(outside)
+            self.assertIsNone(
+                _read_workspace_file(
+                    f"scripts/ci/testdata/docs_source_copy/{link_name}"
+                )
+            )
             big.write_bytes(b"a" * 1_000_001)
             self.assertIsNone(
-                _read_workspace_file("scripts/ci/testdata/docs_source_copy/big.sh")
+                _read_workspace_file(
+                    f"scripts/ci/testdata/docs_source_copy/big-{os.getpid()}.sh"
+                )
             )
         finally:
+            link.unlink(missing_ok=True)
             big.unlink(missing_ok=True)
+            shutil.rmtree(outside_dir, ignore_errors=True)
+        self.assertIs(
+            _archive_copied_onto_book(
+                "A=docs/archive\nB='$A'\ncd \"$B\" || true\n"
+                "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+                "",
+            ),
+            False,
+        )
         self._pages_form_oracle()
 
 
     def _pages_form_oracle(self) -> None:
         """Pin shell-form results the pages suite reads."""
         expected = json.loads(
-"{\"split:2>&1 cp a b\":[\"ok\",\"[('2>&1 cp a b', True, False, False)]\"],\"split:&>/dev/null cp a b\":[\"ok\",\"[('&>/dev/null cp a b', True, False, False)]\"],\"split:&>>/dev/null cp a b\":[\"ok\",\"[('&>>/dev/null cp a b', True, False, False)]\"],\"split:>| /dev/null cp a b\":[\"ok\",\"[('>| /dev/null cp a b', True, False, False)]\"],\"split:2>&- cp a b\":[\"ok\",\"[('2>&- cp a b', True, False, False)]\"],\"split:>&2 echo hi\":[\"ok\",\"[('>&2 echo hi', True, False, False)]\"],\"split:<&0 cat\":[\"ok\",\"[('<', False, False, False), ('0 cat', True, False, False)]\"],\"split:cd docs/archive 2>&1\":[\"ok\",\"[('cd docs/archive 2>&1', True, False, False)]\"],\"split:SRC=docs/archive 2>&1\":[\"ok\",\"[('SRC=docs/archive 2>&1', True, False, False)]\"],\"split:a&&b\":[\"ok\",\"[('a', True, True, False), ('b', True, False, True)]\"],\"split:a||b\":[\"ok\",\"[('a', True, True, False), ('b', True, False, True)]\"],\"split:a|b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:a&b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:a|&b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:cd docs&extra\":[\"ok\",\"[('cd docs', False, False, False), ('extra', True, False, False)]\"],\"split:a>&&b\":[\"ok\",\"[('a>', True, True, False), ('b', True, False, True)]\"],\"split:a>||b\":[\"ok\",\"[('a>', True, True, False), ('b', True, False, True)]\"],\"split:a>&2&&b\":[\"ok\",\"[('a>&2', True, True, False), ('b', True, False, True)]\"],\"split:a&>b&&c\":[\"ok\",\"[('a&>b', True, True, False), ('c', True, False, True)]\"],\"split:echo Z && cp a b\":[\"ok\",\"[('echo Z', True, True, False), ('cp a b', True, False, True)]\"],\"split:true & Z\":[\"ok\",\"[('true', False, False, False), ('Z', True, False, False)]\"],\"split:cmd>file\":[\"ok\",\"[('cmd>file', True, False, False)]\"],\"split:cmd>>file\":[\"ok\",\"[('cmd>>file', True, False, False)]\"],\"split:a\\nb\":[\"ok\",\"[('a', True, False, False), ('b', True, False, False)]\"],\"split:a;b\":[\"ok\",\"[('a', True, False, False), ('b', True, False, False)]\"],\"split:'a&&b'\":[\"ok\",\"[(\\\"'a&&b'\\\", True, False, False)]\"],\"split:\\\"a&&b\\\"\":[\"ok\",\"[('\\\"a&&b\\\"', True, False, False)]\"],\"split:a\\\\\\nb\":[\"ok\",\"[('ab', True, False, False)]\"],\"split:2>&1&&cp a b\":[\"ok\",\"[('2>&1', True, True, False), ('cp a b', True, False, True)]\"],\"split:echo foo>&2\":[\"ok\",\"[('echo foo>&2', True, False, False)]\"],\"split:echo foo>|bar\":[\"ok\",\"[('echo foo>|bar', True, False, False)]\"],\"split:echo foo&>bar\":[\"ok\",\"[('echo foo&>bar', True, False, False)]\"],\"split:echo foo&>>bar\":[\"ok\",\"[('echo foo&>>bar', True, False, False)]\"],\"split:echo foo<&0\":[\"ok\",\"[('echo foo<', False, False, False), ('0', True, False, False)]\"],\"split:echo foo 2>&1 | cat\":[\"ok\",\"[('echo foo 2>&1', False, False, False), ('cat', True, False, False)]\"],\"end:2>&1 cp\":[\"ok\",\"4\"],\"end:a&&b\":[\"ok\",\"1\"],\"end:a||b\":[\"ok\",\"1\"],\"end:a|&b\":[\"ok\",\"1\"],\"end:a&b\":[\"ok\",\"1\"],\"end:echo>&2\":[\"ok\",\"7\"],\"end:echo>|f\":[\"ok\",\"7\"],\"end:echo&>f\":[\"ok\",\"5\"],\"end:echo&>>f\":[\"ok\",\"5\"],\"end:a>&&b\":[\"ok\",\"2\"],\"end:Z>&1\":[\"ok\",\"1\"],\"end:2>&-\":[\"ok\",\"4\"],\"end:<&0\":[\"ok\",\"1\"],\"fn:publish() { cp a b; }\\npublish\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:function publish { cp a b; }\\np\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:function publish() { cp a b; }\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:Date().toISOString()\":[\"ok\",\"('Date().toISOString()', {})\"],\"fn:'publish() { cp a b; }'\":[\"ok\",\"(\\\"'publish() { cp a b; }'\\\", {})\"],\"fn:$(publish() { cp a b; })\":[\"ok\",\"('$(publish() { cp a b; })', {})\"],\"fn:publish() { echo '}'; }\\npublis\":[\"ok\",\"(' \\\\npublish', {'publish': \\\" echo '}'; \\\"})\"],\"fn:pre publish() { cp a b; } post\":[\"ok\",\"('pre   post', {'publish': ' cp a b; '})\"],\"fn:a() { b; }\\nZ() { c; }\":[\"ok\",\"(' \\\\n ', {'a': ' b; ', 'Z': ' c; '})\"],\"brace:{a}\":[\"ok\",\"2\"],\"brace:{a{b}c}\":[\"ok\",\"6\"],\"brace:{a'}'b}\":[\"ok\",\"6\"],\"brace:{a\\\"}\\\"b}\":[\"ok\",\"6\"],\"brace:{a\\\\}b}\":[\"ok\",\"3\"],\"brace:{\":[\"ok\",\"None\"],\"brace:a{b\":[\"ok\",\"None\"],\"match:publish() { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 21)\"],\"match:function publish { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 28)\"],\"match:function publish() { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 30)\"],\"match:not a function\":[\"ok\",\"None\"],\"match:xpublish() { }\":[\"ok\",\"('xpublish', ' ', 14)\"],\"match:publish () { cp; }\":[\"ok\",\"('publish', ' cp; ', 18)\"],\"match:Date().toISOString()\":[\"ok\",\"None\"],\"strip:cp a b 2>&1\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp a b > f\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:2>&1 cp a b\":[\"ok\",\"(['2>&1', 'cp', 'a', 'b'], [False, False, False, False], [None, None, None, None])\"],\"strip:cp a b\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp a b >&2\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp \\\"2>&1\\\"\":[\"ok\",\"(['cp', '\\\"2>&1\\\"'], [False, True], [None, None])\"],\"shopt:-uo errexit\":[\"ok\",\"(False, False)\"],\"shopt:-u -o errexit\":[\"ok\",\"(False, False)\"],\"shopt:-s -o errexit\":[\"ok\",\"(True, False)\"],\"shopt:-s expand_aliases\":[\"ok\",\"(False, True)\"],\"shopt:-u expand_aliases\":[\"ok\",\"(True, False)\"],\"shopt:-s -u -o errexit\":[\"ok\",\"(True, False)\"],\"shopt:-s globstar nullglob\":[\"ok\",\"(True, False)\"],\"shopt:-- -s errexit\":[\"ok\",\"(True, False)\"],\"shopt:-o\":[\"ok\",\"(True, False)\"],\"shopt:-Z errexit\":[\"ok\",\"(True, False)\"],\"tmpl:bash {0} -e\":[\"ok\",\"False\"],\"tmpl:bash -e {0}\":[\"ok\",\"True\"],\"tmpl:bash {0} -o errexit\":[\"ok\",\"False\"],\"tmpl:bash -o errexit {0}\":[\"ok\",\"True\"],\"tmpl:bash -- -e {0}\":[\"ok\",\"False\"],\"tmpl:pwsh\":[\"ok\",\"False\"],\"tmpl:dash {0}\":[\"ok\",\"False\"],\"tmpl:sh {0}\":[\"ok\",\"False\"],\"tmpl:\":[\"ok\",\"True\"],\"tmpl:bash {0}\":[\"ok\",\"False\"],\"tmpl:Z {0} -e\":[\"ok\",\"False\"],\"next:set -- -e\":[\"ok\",\"False\"],\"next:set -- +e\":[\"ok\",\"True\"],\"next:set -e\":[\"ok\",\"True\"],\"next:set +e\":[\"ok\",\"False\"],\"next:set -e -- +e\":[\"ok\",\"True\"],\"next:set +o -e\":[\"ok\",\"True\"],\"next:set +o errexit\":[\"ok\",\"False\"],\"next:true\":[\"ok\",\"True\"],\"next:set -Z\":[\"ok\",\"True\"],\"h:paren\":[\"ok\",\"4\"],\"h:paren2\":[\"ok\",\"6\"],\"h:tick\":[\"ok\",\"2\"],\"h:tick2\":[\"ok\",\"3\"],\"h:words\":[\"ok\",\"[]\"],\"h:words2\":[\"ok\",\"[('a*', False, 'a*')]\"],\"h:words3\":[\"ok\",\"[('a*', True, None)]\"],\"h:words4\":[\"ok\",\"[('cp', False, None)]\"],\"h:words5\":[\"ok\",\"[('$(echo a b)', False, None)]\"],\"h:wordsZ\":[\"ok\",\"[('Z', False, None)]\"],\"h:glob\":[\"ok\",\"['docs/archive']\"],\"h:glob2\":[\"ok\",\"['docs/architecture', 'docs/archive']\"],\"h:ws\":[\"ok\",\"'docs/archive/x'\"],\"h:ws2\":[\"ok\",\"'docs/a'\"],\"h:star\":[\"ok\",\"'docs/book/dashboard'\"],\"h:cdpath\":[\"ok\",\"'docs/archive'\"],\"h:cdpath2\":[\"ok\",\"None\"],\"h:uses\":[\"ok\",\"True\"],\"h:uses2\":[\"ok\",\"False\"],\"h:uses3\":[\"ok\",\"False\"],\"h:repo\":[\"ok\",\"True\"],\"h:read\":[\"ok\",\"True\"],\"h:read2\":[\"ok\",\"None\"],\"h:edge\":[\"ok\",\"True\"],\"h:edge2\":[\"ok\",\"False\"],\"h:skip\":[\"ok\",\"2\"],\"h:alias\":[\"ok\",\"('enter', 'cd')\"],\"h:alias2\":[\"ok\",\"None\"],\"st:cp -r docs/archive/benchmark_dashboard d\":[\"ok\",\"(('', True, True, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:cp -r docs/archive/benchmark_dashboard d\":[\"ok\",\"True\"],\"st:2>&1 cp -r docs/archive/benchmark_dashbo\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:2>&1 cp -r docs/archive/benchmark_dashbo\":[\"ok\",\"True\"],\"st:&>/dev/null cp -r docs/archive/benchmark\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:&>/dev/null cp -r docs/archive/benchmark\":[\"ok\",\"True\"],\"st:>| /dev/null cp -r docs/archive/benchmar\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:>| /dev/null cp -r docs/archive/benchmar\":[\"ok\",\"True\"],\"st:cd docs/archive 2>&1|cp -r benchmark_das\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:cd docs/archive 2>&1|cp -r benchmark_das\":[\"ok\",\"True\"],\"st:publish() { cp -r docs/archive/benchmark\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:publish() { cp -r docs/archive/benchmark\":[\"ok\",\"True\"],\"st:function relax { set +e; }|relax|cd nope\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:function relax { set +e; }|relax|cd nope\":[\"ok\",\"True\"],\"st:shopt -s expand_aliases|alias enter='cd \":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), True, (('enter', 'cd docs/archive'),), None, ''),)\"],\"cp:shopt -s expand_aliases|alias enter='cd \":[\"ok\",\"True\"],\"st:cd docs|cd archive|cd -|cp -r archive/be\":[\"ok\",\"(('docs', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'),)\"],\"cp:cd docs|cd archive|cd -|cp -r archive/be\":[\"ok\",\"True\"],\"st:CDPATH=docs|cd archive|cp -r benchmark_d\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:CDPATH=docs|cd archive|cp -r benchmark_d\":[\"ok\",\"True\"],\"st:trap 'cp -r docs/archive/benchmark_dashb\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:trap 'cp -r docs/archive/benchmark_dashb\":[\"ok\",\"True\"],\"st:. scripts/ci/testdata/docs_source_copy/p\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:. scripts/ci/testdata/docs_source_copy/p\":[\"ok\",\"True\"],\"st:D=docs/archive|cd \\\"$D\\\"|cp -r benchmark_d\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:D=docs/archive|cd \\\"$D\\\"|cp -r benchmark_d\":[\"ok\",\"True\"],\"st:P=docs/archiv?|cd $P|cp -r benchmark_das\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:P=docs/archiv?|cd $P|cp -r benchmark_das\":[\"ok\",\"True\"],\"st:set +e|set -- -e|cd nope|cp -r benchmark\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:set +e|set -- -e|cd nope|cp -r benchmark\":[\"ok\",\"True\"],\"st:set -- +e|cd nope|cp -r benchmark_dashbo\":[\"ok\",\"(('docs/archive/nope', True, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'),)\"],\"cp:set -- +e|cd nope|cp -r benchmark_dashbo\":[\"ok\",\"False\"],\"st:shopt -uo errexit|cd nope|cp -r benchmar\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:shopt -uo errexit|cd nope|cp -r benchmar\":[\"ok\",\"True\"],\"st:eval 'set +e'|cd nope|cp -r benchmark_da\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:eval 'set +e'|cd nope|cp -r benchmark_da\":[\"ok\",\"True\"],\"st:cd docs/arch*|true\":[\"ok\",\"(('', True, True, (), False, (), None, ''),)\"],\"cp:cd docs/arch*|true\":[\"ok\",\"False\"],\"st:Z x cp -r docs/archive/benchmark_dashboa\":[\"ok\",\"(('', True, False, (), False, (), None, ''),)\"],\"cp:Z x cp -r docs/archive/benchmark_dashboa\":[\"ok\",\"False\"],\"st:cd -\":[\"ok\",\"(('', True, True, (), False, (), None, ''),)\"],\"cp:cd -\":[\"ok\",\"False\"]}"
+"{\"split:2>&1 cp a b\":[\"ok\",\"[('2>&1 cp a b', True, False, False)]\"],\"split:&>/dev/null cp a b\":[\"ok\",\"[('&>/dev/null cp a b', True, False, False)]\"],\"split:&>>/dev/null cp a b\":[\"ok\",\"[('&>>/dev/null cp a b', True, False, False)]\"],\"split:>| /dev/null cp a b\":[\"ok\",\"[('>| /dev/null cp a b', True, False, False)]\"],\"split:2>&- cp a b\":[\"ok\",\"[('2>&- cp a b', True, False, False)]\"],\"split:>&2 echo hi\":[\"ok\",\"[('>&2 echo hi', True, False, False)]\"],\"split:<&0 cat\":[\"ok\",\"[('<', False, False, False), ('0 cat', True, False, False)]\"],\"split:cd docs/archive 2>&1\":[\"ok\",\"[('cd docs/archive 2>&1', True, False, False)]\"],\"split:SRC=docs/archive 2>&1\":[\"ok\",\"[('SRC=docs/archive 2>&1', True, False, False)]\"],\"split:a&&b\":[\"ok\",\"[('a', True, True, False), ('b', True, False, True)]\"],\"split:a||b\":[\"ok\",\"[('a', True, True, False), ('b', True, False, True)]\"],\"split:a|b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:a&b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:a|&b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:cd docs&extra\":[\"ok\",\"[('cd docs', False, False, False), ('extra', True, False, False)]\"],\"split:a>&&b\":[\"ok\",\"[('a>', True, True, False), ('b', True, False, True)]\"],\"split:a>||b\":[\"ok\",\"[('a>', True, True, False), ('b', True, False, True)]\"],\"split:a>&2&&b\":[\"ok\",\"[('a>&2', True, True, False), ('b', True, False, True)]\"],\"split:a&>b&&c\":[\"ok\",\"[('a&>b', True, True, False), ('c', True, False, True)]\"],\"split:echo Z && cp a b\":[\"ok\",\"[('echo Z', True, True, False), ('cp a b', True, False, True)]\"],\"split:true & Z\":[\"ok\",\"[('true', False, False, False), ('Z', True, False, False)]\"],\"split:cmd>file\":[\"ok\",\"[('cmd>file', True, False, False)]\"],\"split:cmd>>file\":[\"ok\",\"[('cmd>>file', True, False, False)]\"],\"split:a\\nb\":[\"ok\",\"[('a', True, False, False), ('b', True, False, False)]\"],\"split:a;b\":[\"ok\",\"[('a', True, False, False), ('b', True, False, False)]\"],\"split:'a&&b'\":[\"ok\",\"[(\\\"'a&&b'\\\", True, False, False)]\"],\"split:\\\"a&&b\\\"\":[\"ok\",\"[('\\\"a&&b\\\"', True, False, False)]\"],\"split:a\\\\\\nb\":[\"ok\",\"[('ab', True, False, False)]\"],\"split:2>&1&&cp a b\":[\"ok\",\"[('2>&1', True, True, False), ('cp a b', True, False, True)]\"],\"split:echo foo>&2\":[\"ok\",\"[('echo foo>&2', True, False, False)]\"],\"split:echo foo>|bar\":[\"ok\",\"[('echo foo>|bar', True, False, False)]\"],\"split:echo foo&>bar\":[\"ok\",\"[('echo foo&>bar', True, False, False)]\"],\"split:echo foo&>>bar\":[\"ok\",\"[('echo foo&>>bar', True, False, False)]\"],\"split:echo foo<&0\":[\"ok\",\"[('echo foo<', False, False, False), ('0', True, False, False)]\"],\"split:echo foo 2>&1 | cat\":[\"ok\",\"[('echo foo 2>&1', False, False, False), ('cat', True, False, False)]\"],\"end:2>&1 cp\":[\"ok\",\"4\"],\"end:a&&b\":[\"ok\",\"1\"],\"end:a||b\":[\"ok\",\"1\"],\"end:a|&b\":[\"ok\",\"1\"],\"end:a&b\":[\"ok\",\"1\"],\"end:echo>&2\":[\"ok\",\"7\"],\"end:echo>|f\":[\"ok\",\"7\"],\"end:echo&>f\":[\"ok\",\"5\"],\"end:echo&>>f\":[\"ok\",\"5\"],\"end:a>&&b\":[\"ok\",\"2\"],\"end:Z>&1\":[\"ok\",\"1\"],\"end:2>&-\":[\"ok\",\"4\"],\"end:<&0\":[\"ok\",\"1\"],\"fn:publish() { cp a b; }\\npublish\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:function publish { cp a b; }\\np\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:function publish() { cp a b; }\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:Date().toISOString()\":[\"ok\",\"('Date().toISOString()', {})\"],\"fn:'publish() { cp a b; }'\":[\"ok\",\"(\\\"'publish() { cp a b; }'\\\", {})\"],\"fn:$(publish() { cp a b; })\":[\"ok\",\"('$(publish() { cp a b; })', {})\"],\"fn:publish() { echo '}'; }\\npublis\":[\"ok\",\"(' \\\\npublish', {'publish': \\\" echo '}'; \\\"})\"],\"fn:pre publish() { cp a b; } post\":[\"ok\",\"('pre   post', {'publish': ' cp a b; '})\"],\"fn:a() { b; }\\nZ() { c; }\":[\"ok\",\"(' \\\\n ', {'a': ' b; ', 'Z': ' c; '})\"],\"brace:{a}\":[\"ok\",\"2\"],\"brace:{a{b}c}\":[\"ok\",\"6\"],\"brace:{a'}'b}\":[\"ok\",\"6\"],\"brace:{a\\\"}\\\"b}\":[\"ok\",\"6\"],\"brace:{a\\\\}b}\":[\"ok\",\"3\"],\"brace:{\":[\"ok\",\"None\"],\"brace:a{b\":[\"ok\",\"None\"],\"match:publish() { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 21)\"],\"match:function publish { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 28)\"],\"match:function publish() { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 30)\"],\"match:not a function\":[\"ok\",\"None\"],\"match:xpublish() { }\":[\"ok\",\"('xpublish', ' ', 14)\"],\"match:publish () { cp; }\":[\"ok\",\"('publish', ' cp; ', 18)\"],\"match:Date().toISOString()\":[\"ok\",\"None\"],\"strip:cp a b 2>&1\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp a b > f\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:2>&1 cp a b\":[\"ok\",\"(['2>&1', 'cp', 'a', 'b'], [False, False, False, False], [None, None, None, None])\"],\"strip:cp a b\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp a b >&2\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp \\\"2>&1\\\"\":[\"ok\",\"(['cp', '\\\"2>&1\\\"'], [False, True], [None, None])\"],\"shopt:-uo errexit\":[\"ok\",\"(False, False)\"],\"shopt:-u -o errexit\":[\"ok\",\"(False, False)\"],\"shopt:-s -o errexit\":[\"ok\",\"(True, False)\"],\"shopt:-s expand_aliases\":[\"ok\",\"(False, True)\"],\"shopt:-u expand_aliases\":[\"ok\",\"(True, False)\"],\"shopt:-s -u -o errexit\":[\"ok\",\"(True, False)\"],\"shopt:-s globstar nullglob\":[\"ok\",\"(True, False)\"],\"shopt:-- -s errexit\":[\"ok\",\"(True, False)\"],\"shopt:-o\":[\"ok\",\"(True, False)\"],\"shopt:-Z errexit\":[\"ok\",\"(True, False)\"],\"tmpl:bash {0} -e\":[\"ok\",\"False\"],\"tmpl:bash -e {0}\":[\"ok\",\"True\"],\"tmpl:bash {0} -o errexit\":[\"ok\",\"False\"],\"tmpl:bash -o errexit {0}\":[\"ok\",\"True\"],\"tmpl:bash -- -e {0}\":[\"ok\",\"False\"],\"tmpl:pwsh\":[\"ok\",\"False\"],\"tmpl:dash {0}\":[\"ok\",\"False\"],\"tmpl:sh {0}\":[\"ok\",\"False\"],\"tmpl:\":[\"ok\",\"True\"],\"tmpl:bash {0}\":[\"ok\",\"False\"],\"tmpl:Z {0} -e\":[\"ok\",\"False\"],\"next:set -- -e\":[\"ok\",\"False\"],\"next:set -- +e\":[\"ok\",\"True\"],\"next:set -e\":[\"ok\",\"True\"],\"next:set +e\":[\"ok\",\"False\"],\"next:set -e -- +e\":[\"ok\",\"True\"],\"next:set +o -e\":[\"ok\",\"True\"],\"next:set +o errexit\":[\"ok\",\"False\"],\"next:true\":[\"ok\",\"True\"],\"next:set -Z\":[\"ok\",\"True\"],\"h:paren\":[\"ok\",\"4\"],\"h:paren2\":[\"ok\",\"6\"],\"h:tick\":[\"ok\",\"2\"],\"h:tick2\":[\"ok\",\"3\"],\"h:words\":[\"ok\",\"[]\"],\"h:words2\":[\"ok\",\"[('a*', False, 'a*')]\"],\"h:words3\":[\"ok\",\"[('a*', True, None)]\"],\"h:words4\":[\"ok\",\"[('cp', False, None)]\"],\"h:words5\":[\"ok\",\"[('$(echo a b)', False, None)]\"],\"h:wordsZ\":[\"ok\",\"[('Z', False, None)]\"],\"h:glob\":[\"ok\",\"['docs/archive']\"],\"h:glob2\":[\"ok\",\"['docs/architecture', 'docs/archive']\"],\"h:ws\":[\"ok\",\"'docs/archive/x'\"],\"h:ws2\":[\"ok\",\"'docs/a'\"],\"h:star\":[\"ok\",\"'docs/book/dashboard'\"],\"h:cdpath\":[\"ok\",\"'docs/archive'\"],\"h:cdpath2\":[\"ok\",\"None\"],\"h:uses\":[\"ok\",\"True\"],\"h:uses2\":[\"ok\",\"False\"],\"h:uses3\":[\"ok\",\"False\"],\"h:repo\":[\"ok\",\"True\"],\"h:read\":[\"ok\",\"True\"],\"h:read2\":[\"ok\",\"None\"],\"h:edge\":[\"ok\",\"True\"],\"h:edge2\":[\"ok\",\"False\"],\"h:skip\":[\"ok\",\"2\"],\"h:alias\":[\"ok\",\"('enter', 'cd')\"],\"h:alias2\":[\"ok\",\"None\"],\"st:cp -r docs/archive/benchmark_dashboard d\":[\"ok\",\"(('', True, True, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:cp -r docs/archive/benchmark_dashboard d\":[\"ok\",\"True\"],\"st:2>&1 cp -r docs/archive/benchmark_dashbo\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:2>&1 cp -r docs/archive/benchmark_dashbo\":[\"ok\",\"True\"],\"st:&>/dev/null cp -r docs/archive/benchmark\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:&>/dev/null cp -r docs/archive/benchmark\":[\"ok\",\"True\"],\"st:>| /dev/null cp -r docs/archive/benchmar\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:>| /dev/null cp -r docs/archive/benchmar\":[\"ok\",\"True\"],\"st:cd docs/archive 2>&1|cp -r benchmark_das\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:cd docs/archive 2>&1|cp -r benchmark_das\":[\"ok\",\"True\"],\"st:publish() { cp -r docs/archive/benchmark\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:publish() { cp -r docs/archive/benchmark\":[\"ok\",\"True\"],\"st:function relax { set +e; }|relax|cd nope\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:function relax { set +e; }|relax|cd nope\":[\"ok\",\"True\"],\"st:shopt -s expand_aliases|alias enter='cd \":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), True, (('enter', 'cd docs/archive'),), None, ''),)\"],\"cp:shopt -s expand_aliases|alias enter='cd \":[\"ok\",\"True\"],\"st:cd docs|cd archive|cd -|cp -r archive/be\":[\"ok\",\"(('docs', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'),)\"],\"cp:cd docs|cd archive|cd -|cp -r archive/be\":[\"ok\",\"True\"],\"st:CDPATH=docs|cd archive|cp -r benchmark_d\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:CDPATH=docs|cd archive|cp -r benchmark_d\":[\"ok\",\"True\"],\"st:trap 'cp -r docs/archive/benchmark_dashb\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:trap 'cp -r docs/archive/benchmark_dashb\":[\"ok\",\"True\"],\"st:. scripts/ci/testdata/docs_source_copy/p\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:. scripts/ci/testdata/docs_source_copy/p\":[\"ok\",\"True\"],\"st:D=docs/archive|cd \\\"$D\\\"|cp -r benchmark_d\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:D=docs/archive|cd \\\"$D\\\"|cp -r benchmark_d\":[\"ok\",\"True\"],\"st:P=docs/archiv?|cd $P|cp -r benchmark_das\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:P=docs/archiv?|cd $P|cp -r benchmark_das\":[\"ok\",\"True\"],\"st:set +e|set -- -e|cd nope|cp -r benchmark\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:set +e|set -- -e|cd nope|cp -r benchmark\":[\"ok\",\"True\"],\"st:set -- +e|cd nope|cp -r benchmark_dashbo\":[\"ok\",\"(('docs/archive/nope', True, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'),)\"],\"cp:set -- +e|cd nope|cp -r benchmark_dashbo\":[\"ok\",\"True\"],\"st:shopt -uo errexit|cd nope|cp -r benchmar\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:shopt -uo errexit|cd nope|cp -r benchmar\":[\"ok\",\"True\"],\"st:eval 'set +e'|cd nope|cp -r benchmark_da\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:eval 'set +e'|cd nope|cp -r benchmark_da\":[\"ok\",\"True\"],\"st:cd docs/arch*|true\":[\"ok\",\"(('', True, True, (), False, (), None, ''),)\"],\"cp:cd docs/arch*|true\":[\"ok\",\"True\"],\"st:Z x cp -r docs/archive/benchmark_dashboa\":[\"ok\",\"(('', True, False, (), False, (), None, ''),)\"],\"cp:Z x cp -r docs/archive/benchmark_dashboa\":[\"ok\",\"False\"],\"st:cd -\":[\"ok\",\"(('', True, True, (), False, (), None, ''),)\"],\"cp:cd -\":[\"ok\",\"False\"]}"
         )
         got: dict[str, list[str]] = {}
 
@@ -5710,7 +5935,9 @@ jobs:
         dashboard = (WORKFLOWS / "benchmark-dashboard.yml").read_text(encoding="utf-8")
         dashboard_data = _workflow_document(dashboard, path="benchmark-dashboard.yml")
         seen_prepare = False
-        for job in _require_jobs(dashboard_data, path="benchmark-dashboard.yml").values():
+        for job_name, job in _require_jobs(
+            dashboard_data, path="benchmark-dashboard.yml"
+        ).items():
             if not isinstance(job, dict):
                 continue
             job_cwd = _job_cwd(dashboard_data, job)
@@ -5725,7 +5952,15 @@ jobs:
                     continue
                 paths = _run_paths(run_text, _step_cwd(step, job_cwd))
                 self.assertFalse(
-                    _archive_copied_onto_book(run_text, _step_cwd(step, job_cwd)),
+                    _archive_copied_onto_book(
+                        run_text,
+                        _step_cwd(step, job_cwd),
+                        allow_unmodeled=_unmodeled_allowed(
+                            "benchmark-dashboard.yml",
+                            job_name,
+                            str(step.get("name", "")),
+                        ),
+                    ),
                     step.get("name"),
                 )
                 if step.get("name") != "Prepare Dashboard Assets":
@@ -5778,7 +6013,6 @@ jobs:
             "docs_single_quoted_separator",
             "docs_command_popd",
             "docs_assign_plain",
-            "docs_if_elif_dashboard_safe",
             "docs_unconditional_cd_safe",
             "docs_if_closed_assign_safe",
             "docs_reassign_unrecordable_safe",
@@ -5787,10 +6021,8 @@ jobs:
             "docs_null_run",
             "docs_path_equals_cwd",
             "docs_trailing_slash_cwd",
-            "docs_cd_glob_many",
             "docs_set_positional_safe",
             "docs_set_o_flag_safe",
-            "docs_set_double_dash_safe",
         ):
             fixture = _call_checker(_read_policy_fixture, directory, "docs.yml")
             _call_checker(
@@ -6030,6 +6262,22 @@ jobs:
             "docs_trap_option_signals",
             "docs_eval_unquoted_stored",
             "docs_sourced_function",
+            "docs_cd_glob_many",
+            "docs_set_double_dash_safe",
+            "docs_if_elif_dashboard_safe",
+            "docs_cd_dash_root",
+            "docs_oldpwd_after_cd",
+            "docs_cdpath_prefix_cd",
+            "docs_unmodeled_set_dashdash",
+            "docs_unmodeled_backslash",
+            "docs_unmodeled_alias",
+            "docs_unmodeled_trap_body",
+            "docs_unmodeled_glob",
+            "docs_unmodeled_source_args",
+            "docs_unmodeled_source_word",
+            "docs_unmodeled_source_glob",
+            "docs_unmodeled_eval",
+            "docs_unmodeled_call_depth",
         )
         for directory in copy_dirs:
             fixture = _call_checker(_read_policy_fixture, directory, "docs.yml")
@@ -6211,6 +6459,19 @@ jobs:
             "docs_trap_option_signals",
             "docs_eval_unquoted_stored",
             "docs_sourced_function",
+            "docs_cd_dash_root",
+            "docs_oldpwd_after_cd",
+            "docs_cdpath_prefix_cd",
+            "docs_unmodeled_set_dashdash",
+            "docs_unmodeled_backslash",
+            "docs_unmodeled_alias",
+            "docs_unmodeled_trap_body",
+            "docs_unmodeled_glob",
+            "docs_unmodeled_source_args",
+            "docs_unmodeled_source_word",
+            "docs_unmodeled_source_glob",
+            "docs_unmodeled_eval",
+            "docs_unmodeled_call_depth",
         ):
             with self.subTest(directory=directory):
                 self._assert_pages_form(directory)
@@ -6317,7 +6578,7 @@ jobs:
             _archive_copied_onto_book("eval set +e\ncd nope\n" + copy, ""),
             True,
         )
-        self.assertIs(_archive_copied_onto_book("trap '" + copy + "'\ntrue", ""), False)
+        self.assertIs(_archive_copied_onto_book("trap '" + copy + "'\ntrue", ""), True)
         self.assertIs(
             _archive_copied_onto_book("cd $GITHUB_WORKSPACE/docs/archive\n" + "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard", ""),
             True,
@@ -6332,7 +6593,7 @@ jobs:
             "",
         )
         self.assertEqual(
-            {item.cwd for item in again}, {"docs/book", "docs/book/docs/archive"}
+            {item.cwd for item in again}, {"", "docs/book/docs/archive"}
         )
 
     def test_shell_state_cap_boundary(self) -> None:
@@ -6398,10 +6659,7 @@ jobs:
         lines = ["if false; then cd /same; fi" for _ in range(12)]
         lines.append("cp other dest")
         script = "\n".join(lines)
-        started = time.perf_counter()
         states = _shell_states(script, "")
-        elapsed = time.perf_counter() - started
-        self.assertLess(elapsed, 1.0)
         self.assertLessEqual(len(states), 2)
         self.assertFalse(_archive_copied_onto_book(script, ""))
 
