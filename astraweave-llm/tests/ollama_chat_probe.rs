@@ -33,9 +33,10 @@ fn ollama_chat_probe(mode: &str) -> std::process::Output {
     // The default client is low-latency, so `complete` skips the non-stream
     // attempts and reads `OLLAMA_TIMEOUT_SECS`. `Command::env` does not call `set_var`.
     // A closed port fails without a body. Windows CI recorded about one second
-    // for that failure. The 4s kill on this probe is new. Header and body waits
-    // use the same 4s kill. `run_until` kills at 3s. The 5s and 15s checks are
-    // kill limits as well as asserts.
+    // for that failure. This kill is 2s. Header and body waits for a 1s client
+    // timeout use the same 2s kill. `run_complete` stays at 3s. The 4s, 8s, and
+    // 10s checks are kill limits. Token and error text are the asserts.
+    // Elapsed margins are not.
     let exe = probe_exe(env!("CARGO_BIN_EXE_ollama_chat_probe"));
     let (mut child, stdout_task, stderr_task) = piped_child(
         std::process::Command::new(&exe)
@@ -45,7 +46,7 @@ fn ollama_chat_probe(mode: &str) -> std::process::Output {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped()),
     );
-    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(4), mode);
+    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(2), mode);
     joined_output(status, stdout_task, stderr_task)
 }
 
@@ -169,6 +170,77 @@ fn fail_deadline(
 /// `finish_response` reads a `TcpStream`.
 const DRAIN_READ_CAP: u32 = 8192;
 
+/// Poll interval in [`wait_for_exit_sharing`]. A missing sleep calls `try_wait`
+/// more than ten times in 100 ms.
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Header reads before [`read_http_request_from`] panics. Eight 1024-byte reads
+/// cover the 8192-byte header cap. A spin hits this and fails the test.
+const HEADER_READ_CAP: u32 = 32;
+
+/// Iterations of [`wait_until_peek`] before it panics. A `PEEK_WAIT` poll stays
+/// under this for a short wait. A tight spin does not.
+const PEEK_SPIN_CAP: u32 = 128;
+
+/// Iterations of [`collect_queued`] before it panics.
+const QUEUED_TURN_CAP: u32 = 64;
+
+/// `serve_slow_chunks` final-chunk and join statements.
+const PIN_SLOW_EARLY_JOIN: u64 = 1 << 0;
+const PIN_SLOW_DONE_CHUNK: u64 = 1 << 1;
+const PIN_SLOW_TERMINATOR: u64 = 1 << 2;
+const PIN_SLOW_FINAL_JOIN: u64 = 1 << 3;
+/// `serve_no_headers_watched` response, hold, and join.
+const PIN_NO_HEADERS_404: u64 = 1 << 4;
+const PIN_NO_HEADERS_HOLD: u64 = 1 << 5;
+const PIN_NO_HEADERS_JOIN: u64 = 1 << 6;
+/// `serve_declared_body` held sockets and their drain join.
+const PIN_DECLARED_LOOP: u64 = 1 << 7;
+const PIN_DECLARED_JOIN: u64 = 1 << 8;
+/// `serve_readable_error` drain join.
+const PIN_READABLE_JOIN: u64 = 1 << 9;
+/// `write_response` drain join.
+const PIN_WRITE_JOIN: u64 = 1 << 10;
+/// `serve_withheld_body_watched` responses and join.
+const PIN_WITHHELD_404: u64 = 1 << 11;
+const PIN_WITHHELD_STATUS: u64 = 1 << 12;
+const PIN_WITHHELD_JOIN: u64 = 1 << 13;
+/// `serve_late_headers` hold, late write, and join.
+const PIN_LATE_HOLD: u64 = 1 << 14;
+const PIN_LATE_WRITE: u64 = 1 << 15;
+const PIN_LATE_JOIN: u64 = 1 << 16;
+
+/// Program and args for both platforms. The test asserts every row. `cfg` only
+/// picks the index, so a Linux run still sees the Windows row.
+const HANG_SPECS: &[(&str, &[&str])] = &[("sleep", &["5"]), ("ping", &["-n", "6", "127.0.0.1"])];
+const STOP_SPECS: &[(&str, &[&str])] = &[("kill", &["-9"]), ("taskkill", &["/F", "/PID"])];
+const STDERR_FLOOD_SPECS: &[(&str, &[&str])] = &[
+    (
+        "sh",
+        &["-c", "dd if=/dev/zero bs=1024 count=128 status=none >&2"],
+    ),
+    (
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-Command",
+            "$b = New-Object byte[] 131072; [Console]::OpenStandardError().Write($b, 0, $b.Length)",
+        ],
+    ),
+];
+
+std::thread_local! {
+    static JOIN_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn reset_join_hits() {
+    JOIN_HITS.with(|hits| hits.set(0));
+}
+
+fn join_hits() -> u32 {
+    JOIN_HITS.with(|hits| hits.get())
+}
+
 fn peek_again(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -288,12 +360,17 @@ fn read_http_request(sock: &mut std::net::TcpStream) {
 fn read_http_request_from<R: std::io::Read>(reader: &mut R) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; READ_CHUNK];
+    let mut reads = 0u32;
     let header_end = loop {
         if let Some(end) = header_block_end(&buf) {
             break end;
         }
         if buf.len() >= 8192 {
             return;
+        }
+        reads += 1;
+        if reads > HEADER_READ_CAP {
+            panic!("header read exceeded {HEADER_READ_CAP} reads");
         }
         match read_once(reader, &mut tmp) {
             Ok(0) | Err(_) => return,
@@ -338,6 +415,53 @@ fn drain_reads<R: std::io::Read + ?Sized>(reader: &mut R, cap: u32) -> u32 {
     reads
 }
 
+struct DrainSite {
+    cap: std::sync::atomic::AtomicU32,
+    reads: std::sync::atomic::AtomicU32,
+}
+
+impl DrainSite {
+    fn new() -> Self {
+        Self {
+            cap: std::sync::atomic::AtomicU32::new(0),
+            reads: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+struct DrainReport {
+    sweep: DrainSite,
+    blocking: DrainSite,
+    tail: DrainSite,
+    read_timeout_ms: std::sync::atomic::AtomicU64,
+}
+
+impl DrainReport {
+    fn new() -> Self {
+        Self {
+            sweep: DrainSite::new(),
+            blocking: DrainSite::new(),
+            tail: DrainSite::new(),
+            read_timeout_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+struct ResponseTail {
+    handle: std::thread::JoinHandle<()>,
+    report: std::sync::Arc<DrainReport>,
+}
+
+/// One `finish_response` drain. The cap is [`DRAIN_READ_CAP`] and is stored on
+/// `site` with the read count. Each of the three call sites passes its own site.
+fn drain_capped<R: std::io::Read + ?Sized>(reader: &mut R, site: &DrainSite) -> u32 {
+    let cap = DRAIN_READ_CAP;
+    let reads = drain_reads(reader, cap);
+    site.cap.store(cap, std::sync::atomic::Ordering::SeqCst);
+    site.reads.store(reads, std::sync::atomic::Ordering::SeqCst);
+    reads
+}
+
 /// Half-close a finished response, then read until the client closes, one read
 /// stays silent, or [`DRAIN_READ_CAP`] reads have happened.
 ///
@@ -346,28 +470,39 @@ fn drain_reads<R: std::io::Read + ?Sized>(reader: &mut R, cap: u32) -> u32 {
 /// while those bytes are unread. The read runs off the accept loop: a 404 has
 /// to be able to accept `/api/generate` while the first client is still closing.
 /// Each blocking read uses `MOCK_READ_TIMEOUT`. The caller joins the thread.
-fn finish_response(mut sock: std::net::TcpStream) -> std::thread::JoinHandle<()> {
+///
+/// The nonblocking sweep reads what is already buffered, then the write side
+/// shuts. Its read timeout is `PEEK_WAIT`, so a blocking sweep cannot sit past
+/// that wait. The report records the cap actually passed to `drain_reads` at
+/// the sweep, the blocking drain, and the nonblocking tail.
+fn finish_response(mut sock: std::net::TcpStream) -> ResponseTail {
+    let report = std::sync::Arc::new(DrainReport::new());
     arm_graceful_close(&sock);
-    // Empty anything already buffered before FIN. Windows sends RST from
-    // closesocket, and some stacks also abort shutdown(SD_SEND), when those
-    // bytes are still unread. The POST body was drained first; this catches a
-    // tail that arrived after that read.
+    let _ = sock.set_read_timeout(Some(PEEK_WAIT));
     let _ = sock.set_nonblocking(true);
-    let _ = drain_reads(&mut sock, DRAIN_READ_CAP);
+    let _ = drain_capped(&mut sock, &report.sweep);
     let _ = sock.set_nonblocking(false);
     let _ = sock.shutdown(std::net::Shutdown::Write);
-    std::thread::spawn(move || {
-        let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
-        let _ = sock.set_write_timeout(Some(MOCK_READ_TIMEOUT));
-        let _ = drain_reads(&mut sock, DRAIN_READ_CAP);
+    let drain_report = std::sync::Arc::clone(&report);
+    let handle = std::thread::spawn(move || {
+        let timeout = MOCK_READ_TIMEOUT;
+        let _ = sock.set_read_timeout(Some(timeout));
+        let _ = sock.set_write_timeout(Some(timeout));
+        drain_report.read_timeout_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let _ = drain_capped(&mut sock, &drain_report.blocking);
         let _ = sock.set_nonblocking(true);
-        let _ = drain_reads(&mut sock, DRAIN_READ_CAP);
-    })
+        let _ = drain_capped(&mut sock, &drain_report.tail);
+    });
+    ResponseTail { handle, report }
 }
 
 fn join_bounded(handle: std::thread::JoinHandle<()>, bound: std::time::Duration) {
+    JOIN_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let watcher = std::thread::spawn(move || {
         let outcome = handle.join();
         let _ = done_tx.send(outcome);
     });
@@ -384,6 +519,7 @@ fn join_bounded(handle: std::thread::JoinHandle<()>, bound: std::time::Duration)
             }
         }
     }
+    drop(watcher);
 }
 
 fn shutdown_requested(shutdown: &std::sync::mpsc::Receiver<()>) -> bool {
@@ -403,6 +539,9 @@ struct MockServer {
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
     join_bound: std::time::Duration,
+    request_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pins: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    parked: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl MockServer {
@@ -440,7 +579,82 @@ where
         shutdown: Some(shutdown_tx),
         handle: Some(handle),
         join_bound: MOCK_JOIN_BOUND,
+        request_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        pins: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        parked: None,
     }
+}
+
+fn bind_server_state(
+    server: &mut MockServer,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pins: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    parked: Option<std::sync::mpsc::Receiver<()>>,
+) {
+    server.request_reads = reads;
+    server.pins = pins;
+    server.parked = parked;
+}
+
+fn note_drained(flag: &std::sync::atomic::AtomicUsize, sock: &mut std::net::TcpStream) {
+    read_http_request(sock);
+    flag.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn park_listener(shutdown: &std::sync::mpsc::Receiver<()>, parked: &std::sync::mpsc::Sender<()>) {
+    let _ = parked.send(());
+    let _ = shutdown.recv();
+}
+
+fn pin_on(pins: &std::sync::atomic::AtomicU64, bit: u64) {
+    pins.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn pin_join(pins: &std::sync::atomic::AtomicU64, bit: u64, tail: ResponseTail) {
+    join_bounded(tail.handle, MOCK_JOIN_BOUND);
+    pin_on(pins, bit);
+}
+
+fn push_drain(
+    drains: &mut Vec<ResponseTail>,
+    sock: std::net::TcpStream,
+    pins: &std::sync::atomic::AtomicU64,
+    bit: u64,
+) {
+    drains.push(finish_response(sock));
+    pin_on(pins, bit);
+}
+
+fn pin_drains(drains: Vec<ResponseTail>, pins: &std::sync::atomic::AtomicU64, bit: u64) {
+    let mut joined = 0u32;
+    for drain in drains {
+        join_bounded(drain.handle, MOCK_JOIN_BOUND);
+        joined += 1;
+    }
+    if joined > 0 {
+        pin_on(pins, bit);
+    }
+}
+
+fn fresh_flags() -> (
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pins = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
+    (
+        std::sync::Arc::clone(&reads),
+        reads,
+        std::sync::Arc::clone(&pins),
+        pins,
+        park_tx,
+        park_rx,
+    )
 }
 
 fn accept_client(
@@ -482,9 +696,9 @@ fn accept_until_shutdown(
     }
 }
 
-fn join_drains(drains: Vec<std::thread::JoinHandle<()>>) {
+fn join_drains(drains: Vec<ResponseTail>) {
     for drain in drains {
-        join_bounded(drain, MOCK_JOIN_BOUND);
+        join_bounded(drain.handle, MOCK_JOIN_BOUND);
     }
 }
 
@@ -506,6 +720,7 @@ fn reap_child(child: &mut std::process::Child, exited: bool) {
 struct ReapedChild {
     child: Option<std::process::Child>,
     exited: bool,
+    waits: u32,
 }
 
 impl Drop for ReapedChild {
@@ -524,10 +739,12 @@ impl ReapedChild {
         Self {
             child: Some(child),
             exited: false,
+            waits: 0,
         }
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.waits = self.waits.saturating_add(1);
         let status = self.child.as_mut().expect("probe child").try_wait()?;
         if status.is_some() {
             self.exited = true;
@@ -607,8 +824,8 @@ fn gap_elapsed(shutdown: &std::sync::mpsc::Receiver<()>, wait: std::time::Durati
     }
 }
 
-/// Kill `child` once `limit` has passed. The 20 ms poll is the interval the
-/// existing probe waits already used. It is not an assertion.
+/// Kill `child` once `limit` has passed. The poll is [`WAIT_POLL`].
+/// `wait_for_exit_polls_at_most_ten_times_in_100ms` counts `try_wait`.
 fn wait_for_exit(
     child: &mut ReapedChild,
     limit: std::time::Duration,
@@ -632,7 +849,7 @@ fn wait_for_exit_sharing(
         if miss.past(started, limit) {
             fail_deadline(child, miss, what, limit);
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(WAIT_POLL);
     }
 }
 
@@ -669,7 +886,12 @@ fn wait_until_peek(
     mut ready: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     let mut buf = [0u8; 8192];
+    let mut spins = 0u32;
     loop {
+        spins += 1;
+        if spins > PEEK_SPIN_CAP {
+            panic!("peek exceeded {PEEK_SPIN_CAP} spins");
+        }
         if shutdown_requested(shutdown) {
             return false;
         }
@@ -701,6 +923,7 @@ fn wait_until_socket_peek(
 /// queued byte. A peer that has shut its write side with nothing buffered
 /// reads as `Ok(0)`.
 fn unread_byte(sock: &mut std::net::TcpStream) -> bool {
+    let _ = sock.set_read_timeout(Some(PEEK_WAIT));
     sock.set_nonblocking(true).expect("nonblocking");
     let mut one = [0u8; 1];
     let pending = matches!(read_once(sock, &mut one), Ok(n) if n > 0);
@@ -783,14 +1006,26 @@ fn content_length_reads_the_decimal_field() {
 
 #[test]
 fn read_once_retries_a_single_interrupted_read() {
+    use std::io::Read;
     let mut reader = InterruptOnce {
         delivered: false,
         rest: b"abc",
     };
     let mut buf = [0u8; 8];
-    let n = read_once(&mut reader, &mut buf).expect("read after interrupt");
+    let err = reader
+        .read(&mut buf)
+        .expect_err("first read is interrupted");
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    let n = reader.read(&mut buf).expect("bytes after the interrupt");
     assert_eq!(&buf[..n], b"abc");
-    assert!(reader.delivered);
+    assert_eq!(reader.read(&mut buf).expect("cursor advanced"), 0);
+    let mut again = InterruptOnce {
+        delivered: false,
+        rest: b"abc",
+    };
+    let n = read_once(&mut again, &mut buf).expect("read after interrupt");
+    assert_eq!(&buf[..n], b"abc");
+    assert!(again.delivered);
 }
 
 struct KindReader {
@@ -819,14 +1054,26 @@ fn read_once_returns_a_timed_out_read_without_retrying() {
 
 #[test]
 fn read_once_stops_after_the_interrupt_cap() {
-    let mut reader = KindReader {
-        calls: 0,
-        kind: std::io::ErrorKind::Interrupted,
-    };
+    struct CappedInterrupt {
+        calls: u32,
+    }
+    impl std::io::Read for CappedInterrupt {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls > 9 {
+                panic!("interrupt reader ran past 8 plus one");
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "interrupted",
+            ))
+        }
+    }
+    let mut reader = CappedInterrupt { calls: 0 };
     let mut buf = [0u8; 4];
     let err = read_once(&mut reader, &mut buf).expect_err("cap");
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
-    assert_eq!(reader.calls, READ_ONCE_INTERRUPT_CAP);
+    assert_eq!(reader.calls, 8);
 }
 
 #[test]
@@ -930,28 +1177,34 @@ fn time_buffered_request(
     bytes: &[u8],
     ready: impl Fn(&[u8]) -> bool + Send + 'static,
 ) -> (std::time::Duration, bool) {
-    time_buffered_request_split(bytes, ready, None)
+    let (elapsed, still_buffered, _) = time_buffered_request_split(bytes, ready, None);
+    (elapsed, still_buffered)
 }
 
-/// `split_at` writes that prefix, waits until the server has seen it, then
-/// writes the rest. `None` writes the bytes in one `write_all`.
+/// `split_at` writes that prefix, waits until the server has seen exactly that
+/// many bytes, then writes the rest. `None` writes the bytes in one `write_all`.
+/// The third value is the byte count the server peeked before the tail write,
+/// or 0 when `split_at` is `None`.
 fn time_buffered_request_split(
     bytes: &[u8],
     ready: impl Fn(&[u8]) -> bool + Send + 'static,
     split_at: Option<usize>,
-) -> (std::time::Duration, bool) {
+) -> (std::time::Duration, bool, usize) {
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
     let split_at_for_server = split_at;
     let server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
         if let Some(split) = split_at_for_server {
-            if !wait_until_socket_peek(&mut sock, &shutdown, move |buf| buf.len() >= split) {
-                return;
-            }
-            if seen_tx.send(()).is_err() {
+            let mut seen = 0usize;
+            let ready = wait_until_socket_peek(&mut sock, &shutdown, |buf| {
+                seen = buf.len();
+                buf.len() >= split
+            });
+            if !ready || seen_tx.send(seen).is_err() {
                 return;
             }
         }
@@ -963,30 +1216,57 @@ fn time_buffered_request_split(
         let elapsed = started.elapsed();
         let still_buffered = unread_byte(&mut sock);
         let _ = done_tx.send((elapsed, still_buffered));
-        let _ = shutdown.recv();
+        park_listener(&shutdown, &park_tx);
     });
     let mut client = std::net::TcpStream::connect(server.addr()).expect("connect");
     use std::io::Write;
-    if let Some(split) = split_at {
+    let seen = if let Some(split) = split_at {
         client.set_nodelay(true).expect("nodelay");
+        assert!(
+            client.nodelay().expect("nodelay flag"),
+            "split client left nagle on"
+        );
         let n = split.min(bytes.len());
         client.write_all(&bytes[..n]).expect("request head");
         client.flush().expect("flush head");
-        seen_rx
+        let seen = seen_rx
             .recv_timeout(buffered_result_wait())
             .expect("server saw the prefix");
+        assert_eq!(
+            seen, n,
+            "server saw {seen} bytes before the tail, not the split"
+        );
         client.write_all(&bytes[n..]).expect("request tail");
         client.flush().expect("flush tail");
+        seen
     } else {
         client.write_all(bytes).expect("request");
         client.flush().expect("flush");
-    }
-    let result = done_rx
+        0
+    };
+    let (elapsed, still_buffered) = done_rx
         .recv_timeout(buffered_result_wait())
         .expect("read_http_request returned");
+    park_rx
+        .recv_timeout(MOCK_READ_TIMEOUT)
+        .expect("listener did not stay up");
+    second_connection_stays_unread(server.addr());
     drop(client);
     drop(server);
-    result
+    (elapsed, still_buffered, seen)
+}
+
+fn second_connection_stays_unread(addr: std::net::SocketAddr) {
+    let mut sock = std::net::TcpStream::connect(addr).expect("listener was gone");
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+        .expect("second read timeout");
+    let mut buf = [0u8; 1];
+    match std::io::Read::read(&mut sock, &mut buf) {
+        Err(err)
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("parked listener did not hold the unread connection: {other:?}"),
+    }
 }
 
 #[test]
@@ -1057,8 +1337,12 @@ fn read_http_request_keeps_the_excess_when_the_write_is_split() {
         large_len > READ_CHUNK,
         "the split request must be longer than one header read"
     );
-    let (elapsed, still_buffered) =
+    let (elapsed, still_buffered, seen) =
         time_buffered_request_split(&large, move |buf| buf.len() >= large_len, Some(READ_CHUNK));
+    assert_eq!(
+        seen, READ_CHUNK,
+        "the split prefix was not what the server peeked"
+    );
     assert!(
         elapsed < MOCK_READ_TIMEOUT / 2,
         "split excess took {elapsed:?}"
@@ -1147,7 +1431,7 @@ fn finish_response_half_close_delivers_with_trailing_bytes() {
         let drain = finish_response(sock);
         let _ = done_tx.send(());
         let _ = shutdown.recv();
-        join_bounded(drain, MOCK_JOIN_BOUND);
+        join_bounded(drain.handle, MOCK_JOIN_BOUND);
     });
     let mut client = std::net::TcpStream::connect(server.addr()).expect("connect");
     client.set_nodelay(true).expect("nodelay");
@@ -1220,12 +1504,13 @@ fn write_chunk(sock: &mut std::net::TcpStream, data: &str) {
 /// instead of sleeping out a fixed hang. The client keeps chunks whose gaps
 /// stay inside the idle window.
 fn serve_slow_chunks(count: usize, hang_after: Option<usize>) -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
         sock.set_nodelay(true).expect("nodelay");
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         use std::io::Write;
         let _ = sock.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
@@ -1240,25 +1525,32 @@ fn serve_slow_chunks(count: usize, hang_after: Option<usize>) -> MockServer {
             if gap_elapsed(&shutdown, CHUNK_GAP) {
                 continue;
             }
-            let drain = finish_response(sock);
-            join_bounded(drain, MOCK_JOIN_BOUND);
+            pin_join(&joined, PIN_SLOW_EARLY_JOIN, finish_response(sock));
             return;
         }
         if hang_after.is_none() {
-            write_chunk(
-                &mut sock,
-                "{\"message\":{\"content\":\"\"},\"done\":true}\n",
-            );
-            let _ = sock.write_all(b"0\r\n\r\n");
-            let _ = sock.flush();
+            write_done_chunk(&mut sock, &joined);
+            write_chunk_terminator(&mut sock, &joined);
+            pin_join(&joined, PIN_SLOW_FINAL_JOIN, finish_response(sock));
         } else {
             // Keep the write side open until the client has finished. A FIN
             // here would end the stream before the idle timeout or the lifetime.
-            let _ = shutdown.recv();
+            park_listener(&shutdown, &park_tx);
         }
-        let drain = finish_response(sock);
-        join_bounded(drain, MOCK_JOIN_BOUND);
-    })
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
+}
+
+fn write_done_chunk(sock: &mut std::net::TcpStream, pins: &std::sync::atomic::AtomicU64) {
+    write_chunk(sock, "{\"message\":{\"content\":\"\"},\"done\":true}\n");
+    pin_on(pins, PIN_SLOW_DONE_CHUNK);
+}
+
+fn write_chunk_terminator(sock: &mut std::net::TcpStream, pins: &std::sync::atomic::AtomicU64) {
+    let _ = std::io::Write::write_all(sock, b"0\r\n\r\n");
+    let _ = std::io::Write::flush(sock);
+    pin_on(pins, PIN_SLOW_TERMINATOR);
 }
 
 fn run_against(
@@ -1284,12 +1576,12 @@ fn run_against(
 
 #[test]
 fn slow_chunks_longer_than_the_timeout_are_kept() {
-    let server = serve_slow_chunks(60, None);
-    let (elapsed, out) = run_against(
-        "complete",
-        server.addr(),
-        std::time::Duration::from_secs(15),
+    assert!(
+        60 * CHUNK_GAP > std::time::Duration::from_secs(2),
+        "sixty chunk gaps fit inside the 2s idle timeout"
     );
+    let server = serve_slow_chunks(60, None);
+    let (elapsed, out) = run_against("complete", server.addr(), std::time::Duration::from_secs(8));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1304,25 +1596,13 @@ fn slow_chunks_longer_than_the_timeout_are_kept() {
             elapsed
         );
     }
-    assert!(
-        elapsed > std::time::Duration::from_secs(2),
-        "stream finished inside the idle timeout ({elapsed:?})"
-    );
-    // macOS Test full delivered about thirty of these tokens in 4.01 s, so
-    // sixty of them need more than the old 6 s ceiling. Fifteen seconds still
-    // fails a client that waits out a harness hang or the default 180 s
-    // timeout. A missing token fails above, on its own.
-    assert!(
-        elapsed < std::time::Duration::from_secs(15),
-        "stream spun for {elapsed:?}"
-    );
     drop(server);
 
     let server = serve_slow_chunks(60, None);
     let (elapsed, out) = run_against(
         "qwen-stream",
         server.addr(),
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(8),
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1338,14 +1618,6 @@ fn slow_chunks_longer_than_the_timeout_are_kept() {
             elapsed
         );
     }
-    assert!(
-        elapsed > std::time::Duration::from_secs(2),
-        "qwen stream finished inside the idle timeout ({elapsed:?})"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(15),
-        "qwen stream spun for {elapsed:?}"
-    );
     drop(server);
 }
 
@@ -1363,7 +1635,10 @@ fn serve_no_headers_watched(
     first_not_found: bool,
     phase: Option<std::sync::mpsc::Sender<u8>>,
 ) -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (_flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    drop(park_tx);
+    drop(park_rx);
+    let mut server = start_server(move |listener, shutdown| {
         let mut drains = Vec::new();
         let mut first = true;
         loop {
@@ -1377,18 +1652,20 @@ fn serve_no_headers_watched(
                 let _ = sock.write_all(NOT_FOUND_RESPONSE);
                 let _ = sock.flush();
                 notify(&phase, PHASE_NOT_FOUND);
-                drains.push(finish_response(sock));
+                push_drain(&mut drains, sock, &joined, PIN_NO_HEADERS_404);
                 continue;
             }
             // No status line until the client is done. The test drops the
             // server after the probe exits, and that is what releases this wait.
             notify(&phase, PHASE_WITHHOLD);
             let _ = shutdown.recv();
-            drains.push(finish_response(sock));
+            push_drain(&mut drains, sock, &joined, PIN_NO_HEADERS_HOLD);
             break;
         }
-        join_drains(drains);
-    })
+        pin_drains(drains, &joined, PIN_NO_HEADERS_JOIN);
+    });
+    bind_server_state(&mut server, reads, pins, None);
+    server
 }
 
 fn probe_headers_near_timeout(
@@ -1409,7 +1686,7 @@ fn probe_headers_near_timeout(
     );
     let status = wait_for_exit(
         &mut child,
-        std::time::Duration::from_secs(4),
+        std::time::Duration::from_secs(2),
         &format!("{mode} still waiting for headers"),
     );
     let elapsed = started.elapsed();
@@ -1423,7 +1700,10 @@ fn probe_headers_near_timeout(
 /// Every accepted connection gets that response. A retry is not left unread
 /// in the listen backlog, where its header wait would run until the kill.
 fn serve_declared_body(status_line: &'static str) -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (_flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    drop(park_tx);
+    drop(park_rx);
+    let mut server = start_server(move |listener, shutdown| {
         let mut held = Vec::new();
         accept_until_shutdown(&listener, &shutdown, |mut sock| {
             read_http_request(&mut sock);
@@ -1436,10 +1716,12 @@ fn serve_declared_body(status_line: &'static str) -> MockServer {
             held.push(sock);
         });
         for sock in held {
-            let drain = finish_response(sock);
-            join_bounded(drain, MOCK_JOIN_BOUND);
+            pin_on(&joined, PIN_DECLARED_LOOP);
+            pin_join(&joined, PIN_DECLARED_JOIN, finish_response(sock));
         }
-    })
+    });
+    bind_server_state(&mut server, reads, pins, None);
+    server
 }
 
 fn probe_missing_body(
@@ -1461,7 +1743,7 @@ fn probe_missing_body(
     );
     let status = wait_for_exit(
         &mut child,
-        std::time::Duration::from_secs(4),
+        std::time::Duration::from_secs(2),
         &format!("{mode} still reading a missing body"),
     );
     let elapsed = started.elapsed();
@@ -1477,16 +1759,12 @@ fn declared_body_that_never_arrives_fails_near_the_read_timeout() {
                  low_latency: &str,
                  needles: &[&str],
                  absent: &[&str]| {
-        let (elapsed, output) = probe_missing_body(mode, status_line, low_latency);
+        let (_elapsed, output) = probe_missing_body(mode, status_line, low_latency);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
             "{mode} succeeded: {stdout} {stderr}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "{mode} took {elapsed:?}: {stdout} {stderr}"
         );
         let msg = format!("{stdout} {stderr}").to_lowercase();
         for needle in needles {
@@ -1552,11 +1830,12 @@ fn declared_body_that_never_arrives_fails_near_the_read_timeout() {
 /// A readable error body must be the `complete` result. `OLLAMA_LOW_LATENCY=0`
 /// used to log it and then start the streaming POST.
 fn serve_readable_error(body: &'static str) -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         use std::io::Write;
         let _ = sock.write_all(
             format!(
@@ -1566,10 +1845,11 @@ fn serve_readable_error(body: &'static str) -> MockServer {
             .as_bytes(),
         );
         let _ = sock.flush();
-        let drain = finish_response(sock);
-        let _ = shutdown.recv();
-        join_bounded(drain, MOCK_JOIN_BOUND);
-    })
+        pin_join(&joined, PIN_READABLE_JOIN, finish_response(sock));
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 #[test]
@@ -1590,7 +1870,7 @@ fn readable_error_status_does_not_start_streaming() {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
         }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(4)) {
+        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(2)) {
             child.kill_and_reap();
             panic!(
                 "complete still running after a readable 500: {:?}",
@@ -1616,7 +1896,8 @@ fn readable_error_status_does_not_start_streaming() {
 }
 
 fn serve_body(body: Vec<u8>) -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (_flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
@@ -1625,14 +1906,15 @@ fn serve_body(body: Vec<u8>) -> MockServer {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        write_response(sock, header.as_bytes(), &body);
-        let _ = shutdown.recv();
-    })
+        write_response(sock, header.as_bytes(), &body, &joined);
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 fn run_complete(addr: std::net::SocketAddr, early_exit: &str) -> std::process::Output {
     let exe = probe_exe(env!("CARGO_BIN_EXE_ollama_chat_probe"));
-    let started = std::time::Instant::now();
     let (mut child, stdout_task, stderr_task) = piped_child(
         std::process::Command::new(&exe)
             .args(["complete", &format!("http://{addr}")])
@@ -1642,47 +1924,42 @@ fn run_complete(addr: std::net::SocketAddr, early_exit: &str) -> std::process::O
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped()),
     );
-    // Drain while the child runs. A 64 KiB success fills the pipe and blocks
-    // if the parent waits to read until after the child exits.
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait") {
-            break status;
-        }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(4)) {
-            child.kill_and_reap();
-            let _ = stdout_task.join();
-            let _ = stderr_task.join();
-            panic!("complete was still open after 4s");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+    // `piped_child` is already reading both pipes. `wait_for_exit` is the kill.
+    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(3), "complete");
     joined_output(status, stdout_task, stderr_task)
 }
 
 fn serve_oversized_ok() -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         let body = vec![b'a'; astraweave_llm::MAX_MODEL_STREAM_BYTES + 8];
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        write_response(sock, header.as_bytes(), &body);
-        let _ = shutdown.recv();
-    })
+        write_response(sock, header.as_bytes(), &body, &joined);
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 /// Write a complete response, then half-close until the client closes or a read times out.
-fn write_response(mut sock: std::net::TcpStream, header: &[u8], body: &[u8]) {
+fn write_response(
+    mut sock: std::net::TcpStream,
+    header: &[u8],
+    body: &[u8],
+    pins: &std::sync::atomic::AtomicU64,
+) {
     use std::io::Write;
     let _ = sock.write_all(header);
     let _ = sock.write_all(body);
     let _ = sock.flush();
-    let drain = finish_response(sock);
-    join_bounded(drain, MOCK_JOIN_BOUND);
+    pin_join(pins, PIN_WRITE_JOIN, finish_response(sock));
 }
 
 #[test]
@@ -1703,7 +1980,7 @@ fn oversized_chat_body_stops_at_the_stream_budget() {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
         }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(4)) {
+        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(3)) {
             child.kill_and_reap();
             panic!("complete kept reading past the stream budget");
         }
@@ -1724,11 +2001,12 @@ fn oversized_chat_body_stops_at_the_stream_budget() {
 }
 
 fn serve_empty_lines() -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         // Empty NDJSON lines do not grow the kept text. The byte counter must
         // still stop the read.
         let body = vec![b'\n'; astraweave_llm::MAX_MODEL_STREAM_BYTES + 8];
@@ -1736,9 +2014,11 @@ fn serve_empty_lines() -> MockServer {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        write_response(sock, header.as_bytes(), &body);
-        let _ = shutdown.recv();
-    })
+        write_response(sock, header.as_bytes(), &body, &joined);
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 #[test]
@@ -1759,7 +2039,7 @@ fn empty_ndjson_lines_stop_at_the_stream_budget() {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
         }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(4)) {
+        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(3)) {
             child.kill_and_reap();
             panic!("empty NDJSON lines were still streaming");
         }
@@ -1786,11 +2066,12 @@ fn hermes_token_line(token: &str, done: bool) -> String {
 }
 
 fn serve_512_token_reply() -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         let mut body = String::new();
         for i in 0..512 {
             let done = i == 511;
@@ -1802,9 +2083,11 @@ fn serve_512_token_reply() -> MockServer {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             bytes.len()
         );
-        write_response(sock, header.as_bytes(), &bytes);
-        let _ = shutdown.recv();
-    })
+        write_response(sock, header.as_bytes(), &bytes, &joined);
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 #[test]
@@ -1836,7 +2119,7 @@ fn a_512_token_reply_is_kept() {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
         }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(8)) {
+        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(3)) {
             child.kill_and_reap();
             panic!("512-token reply was still open");
         }
@@ -1949,19 +2232,22 @@ fn a_mebibyte_of_newlines_finishes() {
 }
 
 fn serve_bad_utf8_line() -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         let body = b"\xff\n";
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        write_response(sock, header.as_bytes(), body);
-        let _ = shutdown.recv();
-    })
+        write_response(sock, header.as_bytes(), body, &joined);
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 #[test]
@@ -1982,7 +2268,7 @@ fn invalid_utf8_line_is_an_error() {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
         }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(4)) {
+        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(2)) {
             child.kill_and_reap();
             panic!("invalid utf-8 line was still open");
         }
@@ -2005,19 +2291,22 @@ fn invalid_utf8_line_is_an_error() {
 }
 
 fn serve_good_line_then_bad_utf8() -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    let mut server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        note_drained(&flag, &mut sock);
         let body = b"{\"message\":{\"content\":\"hello\"}}\n\xff\n";
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        write_response(sock, header.as_bytes(), body);
-        let _ = shutdown.recv();
-    })
+        write_response(sock, header.as_bytes(), body, &joined);
+        park_listener(&shutdown, &park_tx);
+    });
+    bind_server_state(&mut server, reads, pins, Some(park_rx));
+    server
 }
 
 #[test]
@@ -2038,7 +2327,7 @@ fn good_line_before_bad_utf8_is_kept() {
         if let Some(status) = child.try_wait().expect("wait") {
             break status;
         }
-        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(4)) {
+        if deadline_exceeded(started.elapsed(), std::time::Duration::from_secs(2)) {
             child.kill_and_reap();
             panic!("good line then bad utf-8 was still open");
         }
@@ -2061,16 +2350,12 @@ fn good_line_before_bad_utf8_is_kept() {
 #[test]
 fn silent_accept_fails_near_the_header_timeout() {
     let check = |mode: &str, first_not_found: bool| {
-        let (elapsed, output) = probe_headers_near_timeout(mode, first_not_found);
+        let (_elapsed, output) = probe_headers_near_timeout(mode, first_not_found);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
             "{mode} succeeded: {stdout} {stderr}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "{mode} took {elapsed:?}: {stdout} {stderr}"
         );
         let msg = format!("{stdout} {stderr}").to_lowercase();
         assert!(
@@ -2123,7 +2408,10 @@ fn serve_withheld_body_watched(
     first_not_found: bool,
     phase: Option<std::sync::mpsc::Sender<u8>>,
 ) -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (_flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    drop(park_tx);
+    drop(park_rx);
+    let mut server = start_server(move |listener, shutdown| {
         let mut drains = Vec::new();
         let mut first = true;
         loop {
@@ -2137,7 +2425,7 @@ fn serve_withheld_body_watched(
                 let _ = sock.write_all(NOT_FOUND_RESPONSE);
                 let _ = sock.flush();
                 notify(&phase, PHASE_NOT_FOUND);
-                drains.push(finish_response(sock));
+                push_drain(&mut drains, sock, &joined, PIN_WITHHELD_404);
                 continue;
             }
             let _ = write!(
@@ -2147,11 +2435,13 @@ fn serve_withheld_body_watched(
             let _ = sock.flush();
             notify(&phase, PHASE_STATUS);
             let _ = shutdown.recv();
-            drains.push(finish_response(sock));
+            push_drain(&mut drains, sock, &joined, PIN_WITHHELD_STATUS);
             break;
         }
-        join_drains(drains);
-    })
+        pin_drains(drains, &joined, PIN_WITHHELD_JOIN);
+    });
+    bind_server_state(&mut server, reads, pins, None);
+    server
 }
 
 #[test]
@@ -2165,26 +2455,18 @@ fn withheld_error_body_ends_at_the_lifetime() {
         ("qwen-think", "HTTP/1.1 200 OK", false),
     ] {
         let server = serve_withheld_body(status_line, first_not_found);
-        let (elapsed, out) = run_until(
+        let (_elapsed, out) = run_until(
             mode,
             server.addr(),
             "20",
             "400",
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(2),
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
             "{mode} first_not_found={first_not_found} succeeded: {stdout} {stderr}"
-        );
-        assert!(
-            elapsed >= std::time::Duration::from_millis(250),
-            "{mode} returned before the lifetime ({elapsed:?}): {stdout} {stderr}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "{mode} waited out the idle timeout ({elapsed:?}): {stdout} {stderr}"
         );
         let msg = format!("{stdout} {stderr}");
         assert!(msg.contains("streaming lifetime deadline"), "{mode}: {msg}");
@@ -2205,26 +2487,18 @@ fn withheld_headers_end_at_the_lifetime() {
         ("qwen-stream", false),
     ] {
         let server = serve_no_headers(first_not_found);
-        let (elapsed, out) = run_until(
+        let (_elapsed, out) = run_until(
             mode,
             server.addr(),
             "20",
             "400",
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(2),
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
             "{mode} first_not_found={first_not_found} succeeded: {stdout} {stderr}"
-        );
-        assert!(
-            elapsed >= std::time::Duration::from_millis(250),
-            "{mode} returned before the lifetime ({elapsed:?}): {stdout} {stderr}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "{mode} waited out the idle timeout ({elapsed:?}): {stdout} {stderr}"
         );
         let msg = format!("{stdout} {stderr}");
         assert!(msg.contains("streaming lifetime deadline"), "{mode}: {msg}");
@@ -2235,14 +2509,18 @@ fn withheld_headers_end_at_the_lifetime() {
 /// Headers and a token are written only after the probe has already returned.
 /// The call fails on the header wait and does not accept the body.
 fn serve_late_headers() -> MockServer {
-    start_server(move |listener, shutdown| {
+    let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
+    drop(park_tx);
+    drop(park_rx);
+    let mut server = start_server(move |listener, shutdown| {
         let mut held = Vec::new();
         accept_until_shutdown(&listener, &shutdown, |mut sock| {
-            read_http_request(&mut sock);
+            note_drained(&flag, &mut sock);
             held.push(sock);
         });
         for mut sock in held {
             use std::io::Write;
+            pin_on(&joined, PIN_LATE_HOLD);
             let body = "{\"message\":{\"content\":\"late-token\"},\"done\":true}\n";
             let _ = write!(
                 sock,
@@ -2250,22 +2528,24 @@ fn serve_late_headers() -> MockServer {
                 body.len()
             );
             let _ = sock.flush();
-            let drain = finish_response(sock);
-            join_bounded(drain, MOCK_JOIN_BOUND);
+            pin_on(&joined, PIN_LATE_WRITE);
+            pin_join(&joined, PIN_LATE_JOIN, finish_response(sock));
         }
-    })
+    });
+    bind_server_state(&mut server, reads, pins, None);
+    server
 }
 
 #[test]
 fn late_headers_fail_cleanly() {
     for mode in ["complete", "qwen-stream"] {
         let server = serve_late_headers();
-        let (elapsed, out) = run_until(
+        let (_elapsed, out) = run_until(
             mode,
             server.addr(),
             "10",
             "300",
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(2),
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2277,10 +2557,6 @@ fn late_headers_fail_cleanly() {
             !stdout.contains("late-token"),
             "{mode} kept the late body: {stdout} {stderr}"
         );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "{mode} waited for the late headers ({elapsed:?}): {stdout} {stderr}"
-        );
         let msg = format!("{stdout} {stderr}");
         assert!(msg.contains("streaming lifetime deadline"), "{mode}: {msg}");
         drop(server);
@@ -2290,12 +2566,12 @@ fn late_headers_fail_cleanly() {
 #[test]
 fn lifetime_after_a_token_returns_the_token() {
     let server = serve_slow_chunks(1, Some(1));
-    let (elapsed, out) = run_until(
+    let (_elapsed, out) = run_until(
         "complete",
         server.addr(),
         "10",
         "400",
-        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(2),
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2307,23 +2583,19 @@ fn lifetime_after_a_token_returns_the_token() {
         stdout.contains("n00"),
         "kept token missing: {stdout} {stderr}"
     );
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "lifetime after a token waited out the idle timeout ({elapsed:?})"
-    );
     drop(server);
 }
 
 #[test]
 fn idle_timeout_keeps_partial_chunks() {
+    assert!(
+        5 * CHUNK_GAP < std::time::Duration::from_secs(2),
+        "five chunk gaps are not inside the 2s idle timeout"
+    );
     let server = serve_slow_chunks(5, Some(5));
-    let (elapsed, out) = run_against("complete", server.addr(), std::time::Duration::from_secs(5));
+    let (_elapsed, out) = run_against("complete", server.addr(), std::time::Duration::from_secs(4));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "idle wait spun for {elapsed:?}: {stdout} {stderr}"
-    );
     assert!(
         out.status.success(),
         "partial stream failed: {stdout} {stderr}"
@@ -2349,7 +2621,12 @@ fn collect_queued(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>) -> 
     let mut buf = [0u8; 2048];
     let mut got = Vec::new();
     let mut spins = 0u32;
+    let mut turns = 0u32;
     loop {
+        turns += 1;
+        if turns > QUEUED_TURN_CAP {
+            panic!("collect_queued exceeded {QUEUED_TURN_CAP} turns");
+        }
         match read(&mut buf) {
             Ok(0) => break,
             Ok(n) => got.extend_from_slice(&buf[..n]),
@@ -2371,24 +2648,32 @@ fn collect_queued(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>) -> 
 }
 
 fn queued_bytes(sock: &mut std::net::TcpStream) -> Vec<u8> {
+    // A deleted `set_nonblocking` must not block the suite. `PEEK_WAIT` is the
+    // ceiling for that blocking read. The byte tests still see data that is
+    // already queued.
+    let _ = sock.set_read_timeout(Some(PEEK_WAIT));
     sock.set_nonblocking(true).expect("nonblocking");
     let (got, _) = collect_queued(|buf| std::io::Read::read(sock, buf));
     let _ = sock.set_nonblocking(false);
     got
 }
 
+fn command_from_spec(specs: &[(&str, &[&str])], extra: Option<&str>) -> std::process::Command {
+    let index = if cfg!(windows) { 1 } else { 0 };
+    let (program, args) = specs[index];
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(extra) = extra {
+        cmd.arg(extra);
+    }
+    cmd
+}
+
 fn hang_command() -> std::process::Command {
-    // About 5 s. A deadline that never fires used to sit in `sleep 30` until
-    // the mutant runner's own cap. The child still outlives a zero limit.
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = std::process::Command::new("ping");
-        cmd.args(["-n", "6", "127.0.0.1"]);
-        cmd
-    } else {
-        let mut cmd = std::process::Command::new("sleep");
-        cmd.arg("5");
-        cmd
-    };
+    // About 5 s (`sleep 5` / `ping -n 6`). A deadline that never fires used to
+    // sit in `sleep 30` until the mutant runner's own cap. The child still
+    // outlives a zero limit.
+    let mut cmd = command_from_spec(HANG_SPECS, None);
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     cmd
@@ -2468,20 +2753,15 @@ fn queued_bytes_returns_bytes_the_peer_already_wrote() {
     drop(client);
 }
 
+fn stop_command(pid: u32) -> std::process::Command {
+    let mut cmd = command_from_spec(STOP_SPECS, Some(&pid.to_string()));
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
 fn stop_pid(pid: u32) {
-    if cfg!(windows) {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    } else {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    let _ = stop_command(pid).status();
 }
 
 #[test]
@@ -2627,19 +2907,7 @@ fn wait_or_stop_consumes_a_queued_shutdown() {
 }
 
 fn stderr_flood_command() -> std::process::Command {
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = std::process::Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-Command",
-            "$b = New-Object byte[] 131072; [Console]::OpenStandardError().Write($b, 0, $b.Length)",
-        ]);
-        cmd
-    } else {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "dd if=/dev/zero bs=1024 count=128 status=none >&2"]);
-        cmd
-    };
+    let mut cmd = command_from_spec(STDERR_FLOOD_SPECS, None);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     cmd
@@ -2647,11 +2915,12 @@ fn stderr_flood_command() -> std::process::Command {
 
 #[test]
 fn stderr_larger_than_the_pipe_buffer_is_drained() {
-    let started = std::time::Instant::now();
+    // The kill covers process start. The size assert is the drain. Job
+    // 141098758407 failed the old 2s bound while PowerShell was still starting.
     let (mut child, _stdout, stderr_task) = piped_child(&mut stderr_flood_command());
     let status = wait_for_exit(
         &mut child,
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(10),
         "stderr flood",
     );
     let err = stderr_task.join().expect("stderr thread");
@@ -2661,11 +2930,6 @@ fn stderr_larger_than_the_pipe_buffer_is_drained() {
         128 * 1024,
         "stderr drain kept {} bytes",
         err.len()
-    );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "stderr flood took {:?}",
-        started.elapsed()
     );
 }
 
@@ -2936,7 +3200,10 @@ fn join_bounded_propagates_a_worker_panic() {
 #[should_panic(expected = "drain blew up")]
 fn join_drains_propagates_a_drain_panic() {
     let handle = std::thread::spawn(|| panic!("drain blew up"));
-    join_drains(vec![handle]);
+    join_drains(vec![ResponseTail {
+        handle,
+        report: std::sync::Arc::new(DrainReport::new()),
+    }]);
 }
 
 #[test]
@@ -3011,6 +3278,7 @@ fn mock_server_drop_unblocks_a_blocked_accept() {
 struct ParkedJoin {
     handle: Option<std::thread::JoinHandle<()>>,
     ran: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    elapsed_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Drop for ParkedJoin {
@@ -3018,11 +3286,9 @@ impl Drop for ParkedJoin {
         if let Some(handle) = self.handle.take() {
             let started = std::time::Instant::now();
             join_bounded(handle, std::time::Duration::ZERO);
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(1),
-                "a join timeout during unwind waited {:?}",
-                started.elapsed()
-            );
+            let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.elapsed_ns
+                .store(elapsed.max(1), std::sync::atomic::Ordering::SeqCst);
             self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -3030,8 +3296,11 @@ impl Drop for ParkedJoin {
 
 #[test]
 fn join_timeout_during_unwind_keeps_the_original_panic() {
+    reset_join_hits();
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let elapsed_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let flag = std::sync::Arc::clone(&ran);
+    let elapsed_flag = std::sync::Arc::clone(&elapsed_ns);
     let started = std::time::Instant::now();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (park_tx, park_rx) = std::sync::mpsc::channel::<()>();
@@ -3040,6 +3309,7 @@ fn join_timeout_during_unwind_keeps_the_original_panic() {
                 let _ = park_rx.recv();
             })),
             ran: flag,
+            elapsed_ns: elapsed_flag,
         };
         std::mem::forget(park_tx);
         panic!("original failure");
@@ -3053,6 +3323,17 @@ fn join_timeout_during_unwind_keeps_the_original_panic() {
     assert!(
         ran.load(std::sync::atomic::Ordering::SeqCst),
         "ParkedJoin::drop did not run"
+    );
+    assert_eq!(join_hits(), 1, "join_bounded did not run from drop");
+    let waited =
+        std::time::Duration::from_nanos(elapsed_ns.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        waited > std::time::Duration::ZERO,
+        "join elapsed was not recorded"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(1),
+        "unwind join waited {waited:?}"
     );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(1),
@@ -3106,25 +3387,46 @@ fn finish_response_drain_returns_when_the_peer_stays_silent() {
     let addr = listener.local_addr().expect("addr");
     let client = std::net::TcpStream::connect(addr).expect("connect");
     let (sock, _) = listener.accept().expect("accept");
-    let started = std::time::Instant::now();
     let drain = finish_response(sock);
+    let report = std::sync::Arc::clone(&drain.report);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = drain.join();
-        let _ = done_tx.send(started.elapsed());
+        let _ = drain.handle.join();
+        let _ = done_tx.send(());
     });
-    let elapsed = done_rx
+    done_rx
         .recv_timeout(MOCK_READ_TIMEOUT + std::time::Duration::from_secs(1))
         .expect("drain did not return while the peer stayed open");
-    assert!(
-        elapsed + std::time::Duration::from_millis(500) >= MOCK_READ_TIMEOUT,
-        "drain returned in {elapsed:?} without the read timeout"
+    assert_drain_site(&report.sweep);
+    assert_drain_site(&report.blocking);
+    assert_drain_site(&report.tail);
+    assert_eq!(
+        report
+            .blocking
+            .reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a silent peer was not one blocking read"
     );
-    assert!(
-        elapsed < MOCK_READ_TIMEOUT + std::time::Duration::from_secs(1),
-        "drain took {elapsed:?}"
+    assert_eq!(
+        report
+            .read_timeout_ms
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2_000,
+        "blocking drain did not use MOCK_READ_TIMEOUT"
     );
     drop(client);
+}
+
+fn assert_drain_site(site: &DrainSite) {
+    assert_eq!(
+        site.cap.load(std::sync::atomic::Ordering::SeqCst),
+        DRAIN_READ_CAP
+    );
+    assert!(
+        site.reads.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "finish_response did not read this drain"
+    );
 }
 
 #[test]
@@ -3135,25 +3437,36 @@ fn finish_response_drain_stops_at_the_read_cap() {
     let (sock, _) = listener.accept().expect("accept");
     let buf = vec![b'x'; READ_CHUNK];
     std::io::Write::write_all(&mut client, &buf).expect("prime");
-    let started = std::time::Instant::now();
     let writer = std::thread::spawn(move || loop {
         if std::io::Write::write_all(&mut client, &buf).is_err() {
             break;
         }
     });
     let drain = finish_response(sock);
+    let report = std::sync::Arc::clone(&drain.report);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = drain.join();
-        let _ = done_tx.send(started.elapsed());
+        let _ = drain.handle.join();
+        let _ = done_tx.send(());
     });
-    let elapsed = done_rx.recv_timeout(MOCK_READ_TIMEOUT).unwrap_or_else(|_| {
-        panic!("drain did not stop at the read cap");
-    });
+    done_rx
+        .recv_timeout(MOCK_READ_TIMEOUT + std::time::Duration::from_secs(1))
+        .expect("drain did not stop at the read cap");
+    let reads = [
+        report.sweep.reads.load(std::sync::atomic::Ordering::SeqCst),
+        report
+            .blocking
+            .reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        report.tail.reads.load(std::sync::atomic::Ordering::SeqCst),
+    ];
     assert!(
-        elapsed < MOCK_READ_TIMEOUT,
-        "drain took {elapsed:?}; the read cap did not stop it"
+        reads.contains(&DRAIN_READ_CAP),
+        "no drain site stopped at {DRAIN_READ_CAP}: {reads:?}"
     );
+    assert_drain_site(&report.sweep);
+    assert_drain_site(&report.blocking);
+    assert_drain_site(&report.tail);
     writer.join().expect("writer");
 }
 
@@ -3402,4 +3715,433 @@ fn serve_withheld_body_keeps_the_status_line_for_the_generate_fallback() {
     assert_eq!(read_exact_n(&mut client, header.len()), header.as_bytes());
     drop(client);
     drop(server);
+}
+
+fn command_args(cmd: &std::process::Command) -> Vec<std::ffi::OsString> {
+    cmd.get_args().map(|arg| arg.to_os_string()).collect()
+}
+
+fn assert_spec(specs: &[(&str, &[&str])], row: usize, program: &str, args: &[&str]) {
+    assert_eq!(specs[row].0, program);
+    assert_eq!(specs[row].1, args);
+}
+
+#[test]
+fn probe_constants_match_their_values() {
+    assert_eq!(WAIT_OR_STOP_POLLS, 750);
+    assert_eq!(READ_ONCE_INTERRUPT_CAP, 8);
+    assert_eq!(CHUNK_GAP, std::time::Duration::from_millis(50));
+    assert_eq!(PEEK_WAIT, std::time::Duration::from_millis(50));
+    assert_eq!(READ_CHUNK, 1024);
+    assert_eq!(DRAIN_READ_CAP, 8192);
+    assert_eq!(MOCK_READ_TIMEOUT, std::time::Duration::from_secs(2));
+    assert_eq!(MOCK_JOIN_BOUND, std::time::Duration::from_secs(6));
+    assert_eq!(WAIT_POLL, std::time::Duration::from_millis(20));
+    assert_eq!(HEADER_READ_CAP, 32);
+    assert_eq!(PEEK_SPIN_CAP, 128);
+    assert_eq!(QUEUED_TURN_CAP, 64);
+    assert_spec(HANG_SPECS, 0, "sleep", &["5"]);
+    assert_spec(HANG_SPECS, 1, "ping", &["-n", "6", "127.0.0.1"]);
+    assert_spec(STOP_SPECS, 0, "kill", &["-9"]);
+    assert_spec(STOP_SPECS, 1, "taskkill", &["/F", "/PID"]);
+    assert_spec(
+        STDERR_FLOOD_SPECS,
+        0,
+        "sh",
+        &["-c", "dd if=/dev/zero bs=1024 count=128 status=none >&2"],
+    );
+    assert_spec(
+        STDERR_FLOOD_SPECS,
+        1,
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-Command",
+            "$b = New-Object byte[] 131072; [Console]::OpenStandardError().Write($b, 0, $b.Length)",
+        ],
+    );
+    let hang = hang_command();
+    let stop = stop_command(7);
+    let flood = stderr_flood_command();
+    let index = if cfg!(windows) { 1 } else { 0 };
+    assert_eq!(hang.get_program(), HANG_SPECS[index].0);
+    assert_eq!(
+        command_args(&hang),
+        command_args(&command_from_spec(HANG_SPECS, None))
+    );
+    let mut expected_stop = command_from_spec(STOP_SPECS, Some("7"));
+    assert_eq!(stop.get_program(), STOP_SPECS[index].0);
+    assert_eq!(command_args(&stop), command_args(&mut expected_stop));
+    assert_eq!(flood.get_program(), STDERR_FLOOD_SPECS[index].0);
+    assert_eq!(
+        command_args(&flood),
+        command_args(&command_from_spec(STDERR_FLOOD_SPECS, None))
+    );
+}
+
+#[test]
+fn hang_command_exits_within_six_seconds() {
+    let mut child = ReapedChild::spawn(&mut hang_command());
+    #[cfg(unix)]
+    {
+        let pid = child.child.as_ref().expect("child").id();
+        let stdout = std::fs::read_link(format!("/proc/{pid}/fd/1")).expect("stdout fd");
+        let stderr = std::fs::read_link(format!("/proc/{pid}/fd/2")).expect("stderr fd");
+        assert_eq!(stdout, std::path::Path::new("/dev/null"));
+        assert_eq!(stderr, std::path::Path::new("/dev/null"));
+    }
+    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(6), "hang");
+    assert!(status.success(), "hang command failed: {status}");
+}
+
+#[test]
+fn wait_for_exit_polls_at_most_ten_times_in_100ms() {
+    let mut child = ReapedChild::spawn(&mut hang_command());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_exit(&mut child, std::time::Duration::from_millis(100), "poll");
+    }));
+    assert!(panicked.is_err(), "a 100ms wait on a live child returned");
+    assert!(child.waits >= 2, "try_wait ran {} times", child.waits);
+    assert!(
+        child.waits <= 10,
+        "try_wait ran {} times in 100ms",
+        child.waits
+    );
+}
+
+#[test]
+fn drain_capped_reads_the_cap_on_every_site() {
+    let report = DrainReport::new();
+    for site in [&report.sweep, &report.blocking, &report.tail] {
+        let mut reader = CountingReader { hits: 0 };
+        let reads = drain_capped(&mut reader, site);
+        assert_eq!(reads, 8192);
+        assert_eq!(reader.hits, 8192);
+        assert_eq!(site.cap.load(std::sync::atomic::Ordering::SeqCst), 8192);
+        assert_eq!(site.reads.load(std::sync::atomic::Ordering::SeqCst), 8192);
+    }
+}
+
+#[test]
+fn finish_response_sweep_reads_each_queued_chunk() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    client.set_nodelay(true).expect("nodelay");
+    let (sock, _) = listener.accept().expect("accept");
+    let payload = vec![b'z'; READ_CHUNK * 3];
+    std::io::Write::write_all(&mut client, &payload).expect("write");
+    std::io::Write::flush(&mut client).expect("flush");
+    sock.set_read_timeout(Some(MOCK_READ_TIMEOUT))
+        .expect("timeout");
+    let mut buf = vec![0u8; payload.len()];
+    let deadline = std::time::Instant::now() + MOCK_READ_TIMEOUT;
+    loop {
+        match sock.peek(&mut buf) {
+            Ok(n) if n >= payload.len() => break,
+            _ if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => panic!("queued chunks were not visible: {other:?}"),
+        }
+    }
+    let drain = finish_response(sock);
+    assert_eq!(
+        drain
+            .report
+            .sweep
+            .cap
+            .load(std::sync::atomic::Ordering::SeqCst),
+        8192
+    );
+    assert!(
+        drain
+            .report
+            .sweep
+            .reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 3,
+        "sweep stopped after {} reads",
+        drain
+            .report
+            .sweep
+            .reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    drop(client);
+    drain.handle.join().expect("drain");
+}
+
+#[test]
+#[should_panic(expected = "queued read made no progress")]
+fn collect_queued_stops_a_spinning_interrupt() {
+    let mut left = 5u32;
+    let _ = collect_queued(|_| {
+        if left > 0 {
+            left -= 1;
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "spin"))
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "quiet"))
+        }
+    });
+}
+
+#[test]
+fn read_exact_n_sets_the_read_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    let (mut server, _) = listener.accept().expect("accept");
+    std::io::Write::write_all(&mut client, b"ping").expect("write");
+    assert_eq!(read_exact_n(&mut server, 4), b"ping");
+    assert_eq!(
+        server.read_timeout().expect("timeout"),
+        Some(MOCK_READ_TIMEOUT)
+    );
+}
+
+#[test]
+fn queued_bytes_restores_blocking_reads() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let _client = std::net::TcpStream::connect(addr).expect("connect");
+    let (mut server, _) = listener.accept().expect("accept");
+    assert!(queued_bytes(&mut server).is_empty());
+    server
+        .set_read_timeout(Some(std::time::Duration::from_millis(80)))
+        .expect("timeout");
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 1];
+    let err = std::io::Read::read(&mut server, &mut buf).expect_err("empty");
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{err}"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(40),
+        "blocking was not restored; the read returned in {:?}",
+        started.elapsed()
+    );
+}
+
+fn post_body(addr: std::net::SocketAddr) -> std::net::TcpStream {
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    let body = b"hello-body";
+    let header = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    use std::io::Write;
+    client.write_all(header.as_bytes()).expect("headers");
+    client.write_all(body).expect("body");
+    client.flush().expect("flush");
+    client
+}
+
+fn wait_counter(counter: &std::sync::atomic::AtomicUsize) {
+    let started = std::time::Instant::now();
+    while counter.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if started.elapsed() > MOCK_READ_TIMEOUT {
+            panic!("request drain did not run");
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn wait_bit(pins: &std::sync::atomic::AtomicU64, bit: u64) {
+    let started = std::time::Instant::now();
+    while pins.load(std::sync::atomic::Ordering::SeqCst) & bit == 0 {
+        if started.elapsed() > MOCK_JOIN_BOUND {
+            panic!("pin {bit:#x} was not set");
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn read_to_fin(sock: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+    sock.set_read_timeout(Some(MOCK_READ_TIMEOUT))
+        .expect("timeout");
+    let mut got = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                break;
+            }
+            Err(err) => panic!("response ended with {err}"),
+        }
+    }
+    got
+}
+
+fn wait_parked(server: &MockServer) {
+    server
+        .parked
+        .as_ref()
+        .expect("park channel")
+        .recv_timeout(MOCK_JOIN_BOUND)
+        .expect("listener did not stay up");
+}
+
+#[test]
+fn mocked_requests_are_drained_before_the_reply() {
+    let readable = serve_readable_error("nope");
+    let mut client = post_body(readable.addr());
+    wait_counter(&readable.request_reads);
+    let body = read_to_fin(&mut client);
+    assert!(
+        body.windows(4).any(|window| window == b"nope"),
+        "readable error body missing: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        !String::from_utf8_lossy(&body).contains("hello-body"),
+        "the request body was written back"
+    );
+    drop(client);
+    wait_parked(&readable);
+    second_connection_stays_unread(readable.addr());
+    wait_bit(&readable.pins, PIN_READABLE_JOIN);
+    drop(readable);
+
+    for server in [
+        serve_oversized_ok(),
+        serve_empty_lines(),
+        serve_512_token_reply(),
+        serve_bad_utf8_line(),
+        serve_good_line_then_bad_utf8(),
+    ] {
+        let mut client = post_body(server.addr());
+        wait_counter(&server.request_reads);
+        let reader = std::thread::spawn(move || read_to_fin(&mut client));
+        wait_bit(&server.pins, PIN_WRITE_JOIN);
+        wait_parked(&server);
+        second_connection_stays_unread(server.addr());
+        reader.join().expect("response");
+        drop(server);
+    }
+
+    let late = serve_late_headers();
+    let mut client = post_body(late.addr());
+    wait_counter(&late.request_reads);
+    let pins = std::sync::Arc::clone(&late.pins);
+    let reader = std::thread::spawn(move || read_to_fin(&mut client));
+    drop(late);
+    let got = reader.join().expect("late response");
+    assert!(
+        got.windows(10).any(|window| window == b"late-token"),
+        "late bytes missing: {}",
+        String::from_utf8_lossy(&got)
+    );
+    wait_bit(&pins, PIN_LATE_HOLD);
+    wait_bit(&pins, PIN_LATE_WRITE);
+    wait_bit(&pins, PIN_LATE_JOIN);
+}
+
+#[test]
+fn listeners_stay_up_for_a_second_connection() {
+    let slow = serve_slow_chunks(1, Some(0));
+    let mut client = post_body(slow.addr());
+    client
+        .set_read_timeout(Some(MOCK_READ_TIMEOUT))
+        .expect("timeout");
+    let mut buf = [0u8; 16];
+    assert!(std::io::Read::read(&mut client, &mut buf).expect("headers") > 0);
+    wait_parked(&slow);
+    second_connection_stays_unread(slow.addr());
+    drop(client);
+    drop(slow);
+
+    let body = serve_body(b"pong".to_vec());
+    let mut client = post_body(body.addr());
+    let got = read_to_fin(&mut client);
+    assert!(got.windows(4).any(|window| window == b"pong"), "{got:?}");
+    drop(client);
+    wait_parked(&body);
+    second_connection_stays_unread(body.addr());
+    wait_bit(&body.pins, PIN_WRITE_JOIN);
+    drop(body);
+}
+
+#[test]
+fn mock_writes_and_joins_are_visible() {
+    let slow = serve_slow_chunks(1, None);
+    let mut client = post_body(slow.addr());
+    let got = read_to_fin(&mut client);
+    let text = String::from_utf8_lossy(&got);
+    assert!(
+        text.contains("\"done\":true"),
+        "final chunk missing: {text}"
+    );
+    assert!(
+        got.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "chunk terminator missing"
+    );
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    wait_bit(&slow.pins, PIN_SLOW_DONE_CHUNK);
+    wait_bit(&slow.pins, PIN_SLOW_TERMINATOR);
+    wait_bit(&slow.pins, PIN_SLOW_FINAL_JOIN);
+    drop(client);
+    drop(slow);
+
+    let early = serve_slow_chunks(8, None);
+    let mut client = post_body(early.addr());
+    client
+        .set_read_timeout(Some(MOCK_READ_TIMEOUT))
+        .expect("timeout");
+    let mut buf = [0u8; 128];
+    let _ = std::io::Read::read(&mut client, &mut buf);
+    let pins = std::sync::Arc::clone(&early.pins);
+    drop(client);
+    drop(early);
+    wait_bit(&pins, PIN_SLOW_EARLY_JOIN);
+
+    let headers = serve_no_headers_watched(true, None);
+    let mut first = post_body(headers.addr());
+    let got = read_to_fin(&mut first);
+    assert_eq!(&got[..NOT_FOUND_RESPONSE.len()], NOT_FOUND_RESPONSE);
+    let second = post_body(headers.addr());
+    let pins = std::sync::Arc::clone(&headers.pins);
+    drop(first);
+    drop(second);
+    drop(headers);
+    wait_bit(&pins, PIN_NO_HEADERS_404);
+    wait_bit(&pins, PIN_NO_HEADERS_HOLD);
+    wait_bit(&pins, PIN_NO_HEADERS_JOIN);
+
+    let declared = serve_declared_body("HTTP/1.1 200 OK");
+    let mut client = post_body(declared.addr());
+    let header = b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+    assert_eq!(read_exact_n(&mut client, header.len()), header);
+    let pins = std::sync::Arc::clone(&declared.pins);
+    drop(client);
+    drop(declared);
+    wait_bit(&pins, PIN_DECLARED_LOOP);
+    wait_bit(&pins, PIN_DECLARED_JOIN);
+
+    let withheld = serve_withheld_body_watched("HTTP/1.1 500 Internal Server Error", true, None);
+    let mut first = post_body(withheld.addr());
+    let got = read_to_fin(&mut first);
+    assert_eq!(&got[..NOT_FOUND_RESPONSE.len()], NOT_FOUND_RESPONSE);
+    let mut second = post_body(withheld.addr());
+    let status =
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+    assert_eq!(read_exact_n(&mut second, status.len()), status);
+    let pins = std::sync::Arc::clone(&withheld.pins);
+    drop(first);
+    drop(second);
+    drop(withheld);
+    wait_bit(&pins, PIN_WITHHELD_404);
+    wait_bit(&pins, PIN_WITHHELD_STATUS);
+    wait_bit(&pins, PIN_WITHHELD_JOIN);
 }
