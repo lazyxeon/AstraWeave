@@ -2,8 +2,11 @@
 """In-process mutation sweep for the pages copy checker.
 
 The checker is Python, so this is the reproducible stand-in for a cargo-mutants
-run. It splices scripts/ci/test_workflow_policy.py and reruns the pages tests
-in this process. test_shell_state_cap_bounds_conditional_directories is not
+run. It splices scripts/ci/test_workflow_policy.py and reruns the TESTS tuple
+below in this process. That tuple is the suite this file measures. It includes
+the pages helpers, test_parsed_command_words_match_bash, the bash -e write
+tests, and the operand, source-word, errexit-default, and allowlisted
+eval/trap tests. test_shell_state_cap_bounds_conditional_directories is not
 part of the suite: that test reloads the file from disk and cannot see an
 in-process splice. test_shell_state_cap_boundary calls _shell_states directly.
 
@@ -48,6 +51,23 @@ TESTS = (
     "test_benchmark_alert_gh_pages_publish_paths",
     "test_docs_no_archive_benchmark_dashboard_copy",
     "test_pages_checker_branch_results",
+    "test_parsed_command_words_match_bash",
+    "test_previous_directory_state_writes",
+    "test_oldpwd_assignment_writes",
+    "test_function_arguments_write",
+    "test_eval_unquoted_words_write",
+    "test_eval_stored_word_writes",
+    "test_eval_function_definition_writes",
+    "test_trap_option_end_writes",
+    "test_trap_signal_words_write",
+    "test_set_positionals_write",
+    "test_cdpath_workspace_prefix_writes",
+    "test_stored_directory_word_writes",
+    "test_directory_parameter_forms_write",
+    "test_modeled_operands_match_bash",
+    "test_source_word_rejects_unreadable_script",
+    "test_errexit_default_stops_after_failed_cd",
+    "test_allowlisted_eval_and_trap_expand_parameters",
 )
 
 _CMP = {
@@ -306,6 +326,8 @@ def main() -> int:
     print(f"generated: {len(mutants)} viable, {unviable} unviable", flush=True)
     counts = {"killed": 0, "survived": 0, "timeout": 0, "crash": 0}
     survivors: list[tuple[int, str]] = []
+    timeouts: list[tuple[int, str]] = []
+    crashes: list[tuple[int, str]] = []
     with ProcessPoolExecutor(max_workers=WORKERS) as pool:
         future_map = {pool.submit(_run_one, mutant): (line, kind) for line, kind, mutant in mutants}
         done = 0
@@ -314,6 +336,10 @@ def main() -> int:
             counts[status] += 1
             if status == "survived":
                 survivors.append(future_map[future])
+            elif status == "timeout":
+                timeouts.append(future_map[future])
+            elif status == "crash":
+                crashes.append(future_map[future])
             done += 1
             if done % 200 == 0:
                 print(f"progress {done}/{len(mutants)} {counts}", flush=True)
@@ -330,7 +356,10 @@ def main() -> int:
         f"survived={counts['survived']}",
         f"timeout={counts['timeout']}",
         f"crash={counts['crash']}",
+        "suite=" + ",".join(TESTS),
     ]
+    lines.extend(f"timeout {line} {kind}" for line, kind in sorted(timeouts))
+    lines.extend(f"crash {line} {kind}" for line, kind in sorted(crashes))
     lines.extend(f"survivor {line} {kind}" for line, kind in ordered)
     RESULTS.write_text("\n".join(lines) + "\n", encoding="utf-8")
     for line, kind in ordered:
