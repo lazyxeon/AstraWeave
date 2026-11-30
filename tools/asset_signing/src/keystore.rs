@@ -11,6 +11,7 @@ use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, SECRET_KEY_LENGTH};
 use keyring::Entry;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 /// KeyStore manages persistent signing keys using the OS keyring
@@ -55,8 +56,12 @@ impl KeyStore {
                 SigningKey::from_bytes(&key_array)
             }
             Err(_) => {
-                // Generate new key and store it
-                let new_key = SigningKey::generate(&mut OsRng);
+                // Generate new key and store it. ed25519-dalek 3's
+                // SigningKey::generate takes a rand_core 0.10 RNG. This crate
+                // still draws the seed from rand 0.8's OsRng.
+                let mut seed = [0u8; SECRET_KEY_LENGTH];
+                OsRng.fill_bytes(&mut seed);
+                let new_key = SigningKey::from_bytes(&seed);
                 let encoded = BASE64.encode(new_key.to_bytes());
 
                 entry
@@ -177,6 +182,18 @@ impl KeyStore {
         Ok(public_key.verify_strict(&hash, &signature).is_ok())
     }
 
+    /// Build a store from a seed. Tests use this so sign/verify does not
+    /// need the OS keyring.
+    #[cfg(test)]
+    fn from_seed(seed: [u8; SECRET_KEY_LENGTH]) -> Self {
+        let signing_key = SigningKey::from_bytes(&seed);
+        let verifying_key = VerifyingKey::from(&signing_key);
+        Self {
+            signing_key,
+            verifying_key,
+        }
+    }
+
     /// Get the verifying (public) key
     pub fn verifying_key(&self) -> &VerifyingKey {
         &self.verifying_key
@@ -189,7 +206,7 @@ mod tests {
 
     #[test]
     fn test_keystore_sign_verify() {
-        let keystore = KeyStore::load_or_generate("test_key_roundtrip").unwrap();
+        let keystore = KeyStore::from_seed([7u8; 32]);
         let message = r#"{"entries":[{"src":"test.png","out":"test.ktx2"}]}"#;
 
         let signature = keystore.sign(message);
@@ -200,7 +217,7 @@ mod tests {
 
     #[test]
     fn test_keystore_tamper_detection() {
-        let keystore = KeyStore::load_or_generate("test_key_tamper").unwrap();
+        let keystore = KeyStore::from_seed([9u8; 32]);
         let message = r#"{"entries":[{"src":"test.png","out":"test.ktx2"}]}"#;
         let tampered = r#"{"entries":[{"src":"evil.png","out":"test.ktx2"}]}"#;
 
@@ -208,11 +225,19 @@ mod tests {
         let verified = KeyStore::verify(keystore.verifying_key(), tampered, &signature).unwrap();
 
         assert!(!verified, "Tampered message should fail verification");
+
+        let mut bad_sig = base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .unwrap();
+        bad_sig[0] ^= 0xff;
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(bad_sig);
+        let verified_sig = KeyStore::verify(keystore.verifying_key(), message, &bad_b64).unwrap();
+        assert!(!verified_sig, "Tampered signature should fail verification");
     }
 
     #[test]
     fn test_export_import_public_key() {
-        let keystore = KeyStore::load_or_generate("test_key_export").unwrap();
+        let keystore = KeyStore::from_seed([11u8; 32]);
         let temp_path = "test_pubkey.pem";
 
         keystore.export_public_key(temp_path).unwrap();
