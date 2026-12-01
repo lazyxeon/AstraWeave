@@ -35,7 +35,14 @@ impl KeyStore {
         let service = "AstraWeave-AssetSigning";
         let entry = Entry::new(service, key_name)
             .map_err(|e| format!("Failed to access OS keyring: {}", e))?;
+        Self::load_or_generate_with(&entry, key_name)
+    }
 
+    /// Load or generate using an already-opened entry.
+    ///
+    /// `load_or_generate` opens the OS keyring. Tests pass an in-memory entry
+    /// so the same statements run without that store.
+    fn load_or_generate_with(entry: &Entry, key_name: &str) -> Result<Self, String> {
         let signing_key = match entry.get_password() {
             Ok(encoded_key) => {
                 // Decode existing key from base64
@@ -250,6 +257,59 @@ mod tests {
         );
 
         std::fs::remove_file(temp_path).ok();
+    }
+
+    fn memory_entry() -> Entry {
+        Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()))
+    }
+
+    #[test]
+    fn load_or_generate_length_check_and_generate_without_os_keyring() {
+        let wrong_bytes = [1u8; 31];
+        let wrong = memory_entry();
+        wrong.set_password(&BASE64.encode(wrong_bytes)).unwrap();
+        let err = match KeyStore::load_or_generate_with(&wrong, "wrong-length") {
+            Err(err) => err,
+            Ok(_) => panic!("wrong-length stored key must error"),
+        };
+        assert_eq!(
+            err,
+            format!(
+                "Stored key has invalid length: {} (expected {})",
+                wrong_bytes.len(),
+                SECRET_KEY_LENGTH
+            )
+        );
+
+        let seed = [42u8; SECRET_KEY_LENGTH];
+        let good = memory_entry();
+        good.set_password(&BASE64.encode(seed)).unwrap();
+        let loaded = KeyStore::load_or_generate_with(&good, "good-key").unwrap();
+        let expected = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            loaded.verifying_key().as_bytes(),
+            expected.verifying_key().as_bytes()
+        );
+
+        let fresh = memory_entry();
+        let generated = KeyStore::load_or_generate_with(&fresh, "generated-key").unwrap();
+        let stored = fresh.get_password().unwrap();
+        let stored_bytes = BASE64.decode(stored).unwrap();
+        assert_eq!(stored_bytes.len(), SECRET_KEY_LENGTH);
+        let mut stored_seed = [0u8; SECRET_KEY_LENGTH];
+        stored_seed.copy_from_slice(&stored_bytes);
+        assert_ne!(stored_seed, [0u8; SECRET_KEY_LENGTH]);
+        let from_stored = SigningKey::from_bytes(&stored_seed);
+        assert_eq!(
+            generated.verifying_key().as_bytes(),
+            from_stored.verifying_key().as_bytes()
+        );
+
+        let loaded_again = KeyStore::load_or_generate_with(&fresh, "generated-key").unwrap();
+        assert_eq!(
+            loaded_again.verifying_key().as_bytes(),
+            generated.verifying_key().as_bytes()
+        );
     }
 
     #[test]
