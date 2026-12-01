@@ -38,7 +38,7 @@ Provides a grab-bag of security primitives: path-traversal validation, size-limi
 It was created to close a set of remediation findings (insecure secret storage, unbounded deserialization, path traversal, unsandboxed scripting) catalogued during a 2025 security/remediation pass.
 
 **Where it primarily lives:**
-- [`astraweave-security/src/lib.rs`](../../astraweave-security/src/lib.rs) (960 lines incl. tests) — plugin, sandbox, anti-cheat, LLM validator, crypto helpers
+- [`astraweave-security/src/lib.rs`](../../astraweave-security/src/lib.rs) (957 lines incl. tests) — plugin, sandbox, anti-cheat, LLM validator, crypto helpers
 - [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) — `safe_under`, `validate_extension`
 - [`astraweave-security/src/deserialization.rs`](../../astraweave-security/src/deserialization.rs) — size-limited JSON/TOML/RON parsing
 - [`astraweave-secrets/src/`](../../astraweave-secrets/src) — `SecretManager`, `SecretBackend`, `KeyringBackend`, `SecretValue`, and the `aw_secrets` CLI bin
@@ -111,7 +111,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
           >50% of players are low-trust
 ```
 
-> **Note:** No production `App` registers `SecurityPlugin`. The only `SecurityPlugin::build` calls are in two tests — [`lib.rs:867`](../../astraweave-security/src/lib.rs) (`test_security_plugin_build`, lib.rs:864-873) and [`lib.rs:905`](../../astraweave-security/src/lib.rs) (`mutation_plugin_build_sets_correct_memory_limit`, lib.rs:899-911). The pipeline above is real code but unreachable at runtime. (Corrected — the prior text said this was the *only* build call; there are two, both in tests.)
+> **Note:** No production `App` registers `SecurityPlugin`. The only `SecurityPlugin::build` calls are in two tests — [`lib.rs:869`](../../astraweave-security/src/lib.rs) (`test_security_plugin_build`, lib.rs:865-875) and [`lib.rs:907`](../../astraweave-security/src/lib.rs) (`mutation_plugin_build_sets_correct_memory_limit`, lib.rs:901-917). The pipeline above is real code but unreachable at runtime. (Corrected — the prior text said this was the *only* build call; there are two, both in tests.)
 
 ### Stage-by-stage detail (path validation, the wired surface)
 
@@ -145,13 +145,13 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | **`SecretValue`** | Newtype over `Vec<u8>` that `zeroize()`s on drop; holds a secret's bytes. | `astraweave-secrets/src/backend.rs:4-29` |
 | **`SecretBackend`** | Trait (`get`/`set`/`delete`/`list_keys`) abstracting where secrets live. Impls: `KeyringBackend` (prod), `MockBackend` (test-only). | `backend.rs:31-36` |
 | **`SecretManager`** | Front door wrapping an `Arc<dyn SecretBackend>`; `global()` lazily builds a keyring-backed singleton. | `manager.rs:6-35` |
-| **`ScriptSandbox`** | Holds an `Arc<Mutex<rhai::Engine>>` + `allowed_functions` map + `ExecutionLimits`. | `lib.rs:60-66` |
-| **`ExecutionLimits`** | `max_operations`, `max_memory_bytes`, `timeout_ms` for sandboxed scripts. | `lib.rs:68-74` |
-| **`CAntiCheat`** | ECS component: `player_id`, `trust_score` (f32), `last_validation`, `anomaly_flags`. The `C` prefix marks it an ECS component. | `lib.rs:85-92` |
+| **`ScriptSandbox`** | Holds an `Arc<Mutex<rhai::Engine>>` + `allowed_functions` map + `ExecutionLimits`. | `lib.rs:61-67` |
+| **`ExecutionLimits`** | `max_operations`, `max_memory_bytes`, `timeout_ms` for sandboxed scripts. | `lib.rs:69-75` |
+| **`CAntiCheat`** | ECS component: `player_id`, `trust_score` (f32), `last_validation`, `anomaly_flags`. The `C` prefix marks it an ECS component. | `lib.rs:86-93` |
 | **`trust_score`** | f32 in [0,1]; multiplicatively decayed per detected anomaly, EMA-blended frame-to-frame. | `lib.rs:290-331` |
-| **`anomaly_flags`** | Free-form `Vec<String>` of flag names. Only three are interpreted: `rapid_input`, `impossible_movement`, `memory_tamper`. | `lib.rs:299-326` |
+| **`anomaly_flags`** | Free-form `Vec<String>` of flag names. Only three are interpreted: `rapid_input`, `impossible_movement`, `memory_tamper`. | `lib.rs:296-323` |
 | **`LLMValidator`** | Config struct (banned patterns, allowed domains, max length, content-filter toggle) consumed by `sanitize_llm_prompt`. `SecurityPlugin` fills domains from `default_allowed_llm_domains` (`localhost` only). | `lib.rs:77-83` |
-| **`TelemetryData` / `TelemetryEvent`** | In-memory event log resource and per-event record. | `lib.rs:33-58` |
+| **`TelemetryData` / `TelemetryEvent`** | In-memory event log resource and per-event record. | `lib.rs:34-49` |
 | **`ReadLimiter`** | Private `Read` adapter that errors once a byte budget is exhausted. | `deserialization.rs:14-43` |
 
 ### Terms to NOT confuse
@@ -169,7 +169,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | Source system | Interface | Data | Notes |
 |---|---|---|---|
 | `astraweave-ecs` | `Plugin` trait, `App::add_system`, `World::insert_resource`, `World::entities_with::<CAntiCheat>` | resources + systems | Only exercised by `SecurityPlugin` (dormant); `lib.rs:17,130-175`. |
-| `rhai` | `rhai::Engine`, `Scope`, `Dynamic`, `compile`/`eval_ast_with_scope` | script source + context vars | Sandbox internals; `lib.rs:374-408`. |
+| `rhai` | `rhai::Engine`, `Scope`, `Dynamic`, `compile`/`eval_ast_with_scope` | script source + context vars | Sandbox internals; `lib.rs:371-405`. |
 | `ed25519-dalek`, `sha2`, `hex`, `rand` | `SigningKey`/`VerifyingKey`, `Sha256` | crypto primitives | `lib.rs:408-429`; no internal or external consumer. |
 | `keyring` (v3.6) | `keyring::Entry::new`/`get_password`/`set_password`/`delete_credential` | OS credential store under service `"astraweave.secrets"` | `keyring_backend.rs`. |
 | `serde_json` / `toml` / `ron` | `from_reader` / `from_str` | config bytes | Deserialization limiters; `deserialization.rs:45-84`. |
@@ -204,7 +204,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | [`astraweave-secrets/src/backend.rs`](../../astraweave-secrets/src/backend.rs) | `SecretBackend` trait, `SecretValue`, `MockBackend` (test-cfg) | **In-design-but-tested (DORMANT)** | `MockBackend` is `#[cfg(test)]`. `SecretValue` zeroizes on drop. |
 | [`astraweave-secrets/src/keyring_backend.rs`](../../astraweave-secrets/src/keyring_backend.rs) | OS-keyring `SecretBackend` impl | **In-design-but-tested (DORMANT)** | `list_keys` returns empty (no metadata index) — `keyring_backend.rs:34-38`. |
 | [`astraweave-secrets/src/bin/aw_secrets.rs`](../../astraweave-secrets/src/bin/aw_secrets.rs) | CLI (`set`/`get`/`delete`/`list`/`init`) | **Active (bin)** | The one runnable entry point. `get` prints the secret verbatim (`aw_secrets.rs:39`); `list` is unimplemented (`:46`). |
-| [`astraweave-security/tests/*.rs`](../../astraweave-security/tests) | 9 external test suites (~3,600 LoC) | Active (test) | sandbox, anticheat, llm_validation, unicode_bypass, property, boundary, concurrent_stress, error_message, mutation_resistant. |
+| [`astraweave-security/tests/*.rs`](../../astraweave-security/tests) | 11 external test suites (~3,600 LoC) | Active (test) | sandbox, anticheat, llm_validation, unicode_bypass, property, boundary, concurrent_stress, error_message, mutation_resistant, mod_manifest_props, security_followup. |
 | [`astraweave-security/benches/security_adversarial.rs`](../../astraweave-security/benches/security_adversarial.rs) | Adversarial benchmark harness (1,209 LoC) | Active (bench) | criterion, `harness = false`. |
 | [`astraweave-secrets/benches/secrets_adversarial.rs`](../../astraweave-secrets/benches/secrets_adversarial.rs) | Adversarial benchmark harness (903 LoC) | Active (bench) | criterion, `harness = false`. |
 
@@ -293,7 +293,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | 4 | `parse_{json,toml,ron}_limited` reject inputs exceeding `MAX_*_BYTES` (JSON 10 MiB, TOML/RON 5 MiB). | Yes | `deserialization.rs:10-12,46-84`; tests `deserialization.rs:107-170,312-367` (boundary uses `>`, so exactly-max passes). |
 | 5 | `SecretValue` is zeroized on drop. | Partial (Drop runs; bytes-cleared is harder to assert) | `backend.rs:25-29`; relies on `zeroize` crate semantics. |
 | 6 | ed25519 `verify_signature` returns false for tampered data or wrong key. | Yes | Tests `lib.rs:486-497,817-824`. |
-| 7 | `validate_player_input` is `is_valid` iff `trust_score > 0.2` (strict). | Yes | Tests `lib.rs:664-708,917-954`. |
+| 7 | `validate_player_input` is `is_valid` iff `trust_score > 0.2` (strict). | Yes | Tests `lib.rs:666-710,919-956`. |
 | 8 | Neither crate contains `unsafe`. | Yes | `#![forbid(unsafe_code)]` (compiler-enforced). |
 | 9 | `KeyringBackend::list_keys` returns an empty Vec (no enumeration). | Yes | `keyring_backend.rs:34-38`. (This is a limitation, recorded as an invariant so callers don't rely on it.) |
 | 10 | The deterministic sandbox is `Engine::new_raw` plus arithmetic, logic, array, map, string, and iterator packages. It does not register the time package or language-core `sleep`. `import` / `eval` are disabled and `max_modules` is 0. | Yes | `sandbox.rs` tests `sandbox_rejects_filesystem_network_process_and_clock`. |
@@ -314,15 +314,15 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 - **`input_validation_system`** (dormant): O(entities with `CAntiCheat`) per `pre_simulation` tick; collects `entities_with` then re-fetches per entity (`lib.rs:179-226`).
 - **`TelemetryData.events`** grows unbounded until trimmed to the last 1000 each `post_simulation` tick (`lib.rs:232-233`). The hardening plan (P1 finding 4) flags this as a DoS surface if ever wired.
 - **`safe_under`** performs up to two `canonicalize` syscalls plus a parent-walk loop for non-existent paths; cold path, runs at editor save/load and tool-export time.
-- **Resource ownership:** `ScriptSandbox` owns `Arc<Mutex<rhai::Engine>>` — a single shared, lock-serialized engine; `execute_script_sandboxed` spawns a `spawn_blocking` task under a `tokio::time::timeout` (`lib.rs:379-400`).
+- **Resource ownership:** `ScriptSandbox` owns `Arc<Mutex<rhai::Engine>>` — a single shared, lock-serialized engine; `execute_script_sandboxed` spawns a `spawn_blocking` task under a `tokio::time::timeout` (`lib.rs:381-402`).
 
 ---
 
 ## 10. Testing & Validation
 
 - **Unit tests (in-crate):** Extensive `#[cfg(test)]` modules in `lib.rs` (anti-cheat, sanitization, crypto, sandbox, plugin build), `path.rs`, `deserialization.rs`, and all `astraweave-secrets` modules.
-- **Integration tests (external):** 9 files in [`astraweave-security/tests/`](../../astraweave-security/tests) (~3,600 LoC): `sandbox_tests`, `anticheat_tests`, `llm_validation_tests`, `unicode_bypass_tests` (795 LoC), `property_tests`, `boundary_condition_tests`, `concurrent_stress_tests`, `error_message_validation_tests`, `mutation_resistant_comprehensive_tests`. `astraweave-secrets/tests/mutation_resistant_comprehensive_tests.rs` for secrets.
-- **Mutation testing:** Covered. `docs/current/MUTATION_TESTING_AUDIT.md` records `astraweave-security` at 92.0% raw / 100% adjusted (93 mutants) and `astraweave-secrets` at 56.3% raw / 100% adjusted. In-code "MUTATION REMEDIATION TESTS" exist (`lib.rs:895-954`, `deserialization.rs:307-367`).
+- **Integration tests (external):** 11 files in [`astraweave-security/tests/`](../../astraweave-security/tests) (~3,600 LoC): `sandbox_tests`, `anticheat_tests`, `llm_validation_tests`, `unicode_bypass_tests` (795 LoC), `property_tests`, `boundary_condition_tests`, `concurrent_stress_tests`, `error_message_validation_tests`, `mutation_resistant_comprehensive_tests`, `mod_manifest_props`, `security_followup`. `astraweave-secrets/tests/mutation_resistant_comprehensive_tests.rs` for secrets.
+- **Mutation testing:** Covered. `docs/current/MUTATION_TESTING_AUDIT.md` records `astraweave-security` at 92.0% raw / 100% adjusted (93 mutants) and `astraweave-secrets` at 56.3% raw / 100% adjusted. In-code "MUTATION REMEDIATION TESTS" exist (`lib.rs:897-956`, `deserialization.rs:307-367`).
 - **Property tests:** `tests/property_tests.rs` (proptest dependency, `Cargo.toml:34`).
 - **Benchmarks:** `benches/security_adversarial.rs` (1,209 LoC) and `astraweave-secrets/benches/secrets_adversarial.rs` (903 LoC), both criterion `harness = false`.
 - **Miri/Kani:** Not applicable — both crates `#![forbid(unsafe_code)]`.
