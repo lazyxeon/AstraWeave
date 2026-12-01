@@ -312,7 +312,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 Performance is largely irrelevant for the wired surface (path validation runs at file-I/O cadence, not per-frame). The dormant ECS systems would run per-tick if wired:
 
 - **`input_validation_system`** (dormant): O(entities with `CAntiCheat`) per `pre_simulation` tick; collects `entities_with` then re-fetches per entity (`lib.rs:179-226`).
-- **`TelemetryData.events`** grows unbounded until trimmed to the last 1000 each `post_simulation` tick (`lib.rs:234-237`). The hardening plan (P1 finding 4) flags this as a DoS surface if ever wired.
+- **`TelemetryData.events`** grows unbounded until trimmed to the last 1000 each `post_simulation` tick (`lib.rs:232-233`). The hardening plan (P1 finding 4) flags this as a DoS surface if ever wired.
 - **`safe_under`** performs up to two `canonicalize` syscalls plus a parent-walk loop for non-existent paths; cold path, runs at editor save/load and tool-export time.
 - **Resource ownership:** `ScriptSandbox` owns `Arc<Mutex<rhai::Engine>>` — a single shared, lock-serialized engine; `execute_script_sandboxed` spawns a `spawn_blocking` task under a `tokio::time::timeout` (`lib.rs:379-400`).
 
