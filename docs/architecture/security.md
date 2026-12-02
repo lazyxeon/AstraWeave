@@ -129,7 +129,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 #### Stage 3: Escape check
 **File:** [`path.rs:65-74`, `path.rs:102-111`](../../astraweave-security/src/path.rs)
-**Role:** `starts_with(base_canonical)` gate. Catches symlink escapes *post-canonicalization* (the unix-only test at `path.rs:282-304` documents this resolves a symlink and confirms it lands outside base).
+**Role:** `starts_with(base_canonical)` gate, intended to catch symlink escapes after canonicalization. No test enforces this yet. The unix-only test at `path.rs:282-304` passes whether `safe_under` rejects the path or returns one outside `base`, so it does not prove the gate (tracked separately).
 
 #### Stage 4: Extension allowlist
 **File:** [`path.rs:159-173`](../../astraweave-security/src/path.rs)
@@ -196,7 +196,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | File | Role | Status | Notes |
 |---|---|---|---|
-| [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) | Path-traversal + extension validation | **Active (WIRED)** | The only surface with production callers (3 sites). `#![forbid(unsafe_code)]` at crate root. |
+| [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) | Path-traversal + extension validation | **Active (WIRED)** | Has production callers (the `safe_under` sites are listed in the §6 coexisting-abstractions row). Not the only wired surface: `ScriptSandbox` is built in production through `into_script_sandbox` (`astraweave-scripting/src/sim_mod.rs:183`, `astraweave-author/src/lib.rs:60`). `#![forbid(unsafe_code)]` at crate root. |
 | [`astraweave-security/src/sandbox.rs`](../../astraweave-security/src/sandbox.rs) | Deterministic Rhai engine, capability allowlist, mod manifest, path-capped script reads, reload queue | **Active (WIRED)** | Callers: `astraweave-author`, `astraweave-scripting`, `tools/aw_editor/src/rhai_reload.rs`. `load_mod_dir` keys scripts by the manifest path. No wall clock on the sim executor. |
 | [`astraweave-security/src/lib.rs`](../../astraweave-security/src/lib.rs) | `SecurityPlugin`, `ScriptSandbox`, anti-cheat, `LLMValidator`, crypto | **Mixed** | `ScriptSandbox` is now filled by `sandbox::SandboxEngine::into_script_sandbox` for production. `SecurityPlugin::build` allows only `default_allowed_llm_domains` (`localhost`). `SecurityPlugin`, `execute_script_sandboxed`, anticheat, and crypto helpers still have no production caller. |
 | [`astraweave-security/src/deserialization.rs`](../../astraweave-security/src/deserialization.rs) | `parse_{json,toml,ron}_limited`, `ReadLimiter` | **In-design-but-tested (DORMANT)** | Zero production callers; only own crate + 2 test files. |
@@ -219,7 +219,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | Abstraction | Files | Status | Disposition |
 |---|---|---|---|
 | ed25519 signing (`generate_signature`/`verify_signature`) | `lib.rs:408-410,413-415` | Dormant | Coexists with the *real, wired* HMAC-SHA256 input signing in `aw-net-proto`. Different algorithm, different crate, no shared code. [Disposition is S-series's call, not this doc's.] |
-| `astraweave-security::path::safe_under` vs ad-hoc `fs` calls | `path.rs` vs the rest of the workspace | Active (wired) but partial adoption | Only 3 production sites adopt it; most file I/O in the workspace does not route through it. [`tools/aw_editor/PRODUCTION_READINESS_AUDIT.md:438`](../../tools/aw_editor/PRODUCTION_READINESS_AUDIT.md) recommends broader adoption. |
+| `astraweave-security::path::safe_under` vs ad-hoc `fs` calls | `path.rs` vs the rest of the workspace | Active (wired) but partial adoption | Production call sites: `astraweave-asset/src/lib.rs:837,865`, `astraweave-asset/src/cell_loader.rs:224`, `astraweave-scripting/src/loader.rs:20`, `astraweave-render/src/mesh_gltf.rs:24`, `tools/aw_editor/src/scene_serialization.rs:185,217`, `tools/aw_asset_cli/src/main.rs:377`, `tools/aw_texture_gen/src/main.rs:32`, `tools/aw_demo_builder/src/main.rs:78`; most file I/O in the workspace does not route through it. [`tools/aw_editor/PRODUCTION_READINESS_AUDIT.md:438`](../../tools/aw_editor/PRODUCTION_READINESS_AUDIT.md) recommends broader adoption. |
 | `KeyringBackend` (prod) vs env-var secret reads | `keyring_backend.rs` vs `astraweave-ai/src/orchestrator.rs:376-412` | Both live | The hardening plan (P1 finding 1) notes secrets are *still* read from env vars in the orchestrator/examples while `SecretManager` sits unused. See [`SECURITY_AUDIT_AND_HARDENING_PLAN.md:40-43`](../../docs/current/SECURITY_AUDIT_AND_HARDENING_PLAN.md). |
 
 ### Naming collisions
@@ -287,7 +287,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | # | Invariant | Checkable? | Enforced by |
 |---|---|---|---|
-| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243,282-304`; property test in `tests/property_tests.rs`. |
+| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243` (`..` and absolute paths); property test in `tests/property_tests.rs`. Symlink escape has no enforcing test yet (`path.rs:282-304` passes in both outcomes; tracked separately). |
 | 2 | `safe_under` rejects any `user_path` containing a `..` component, pre-canonicalize. | Yes | `path.rs:121-126`; tests `path.rs:350-356,438-442`. |
 | 3 | `validate_extension` matches only the final extension and is case-sensitive. | Yes | Tests `path.rs:334-347`. |
 | 4 | `parse_{json,toml,ron}_limited` reject inputs exceeding `MAX_*_BYTES` (JSON 10 MiB, TOML/RON 5 MiB). | Yes | `deserialization.rs:10-12,46-84`; tests `deserialization.rs:107-170,312-367` (boundary uses `>`, so exactly-max passes). |
@@ -332,11 +332,11 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 ## 11. Open Questions / Parked Decisions
 
-- **Is the dormant surface intended to ship, or is it design scaffolding?** `SecurityPlugin`, `ScriptSandbox`, `CAntiCheat`, the deserialization limiters, and the ed25519 helpers have zero callers. The hardening plan (Phases 2-4) describes *intended* integration, but as of `7c29b8182` none has landed. Resolution belongs to the S-series; until then this is in-design-but-tested code.
+- **Is the dormant surface intended to ship, or is it design scaffolding?** `SecurityPlugin`, `CAntiCheat`, the deserialization limiters, and the ed25519 helpers have zero production callers. (`ScriptSandbox` is built in production through `into_script_sandbox`; see §5.) The hardening plan (Phases 2-4) describes *intended* integration, but as of `7c29b8182` none has landed. Resolution belongs to the S-series; until then this is in-design-but-tested code.
 - ~~**Should `astraweave-scripting` actually use `astraweave-security`?**~~ **CLOSED (WS-MOD).** The gameplay engine and `mod_script_system` call `sandbox`. The async helper is still unused.
 - **Should the three live S-series findings (S0-1 net plaintext, S0-2 LLM log leak, S0-3 sandbox allowlist) gate any use of this crate's sandbox?** S0-3 still describes `execute_script_sandboxed`: that helper does not read `allowed_functions`. The WS-MOD sim path does. Do not route new sim work through the async helper. See [`S0_FINDINGS_SEED.md`](../../docs/campaigns/security/S0_FINDINGS_SEED.md).
 - **Does ed25519 `generate_keypair` use a CSPRNG?** It calls `SigningKey::from_bytes(&rand::random())` (`lib.rs:419`). `rand::random()` uses the thread RNG (ChaCha-based). The sibling net-proto finding (P2 finding 3) raised RNG-source concerns for `SessionKey`; whether the same scrutiny applies here is unexamined. [NEEDS VERIFICATION.] (Verification note: the crate depends on `rand = "0.9"` (`Cargo.toml:23` → workspace `Cargo.toml:185`); in rand 0.9 the global `rand::random()`/`rng()` is `ThreadRng`, a CSPRNG seeded from the OS and backed by ChaCha12 — so the *generation* is cryptographically sound. The open part is whether the net-proto RNG-source scrutiny needs to be formally applied here; that judgment is parked.)
-- **Path-validation adoption gap:** Only 3 of many file-I/O sites route through `safe_under`. Whether broader adoption is intended (per the editor production-readiness audit recommendation) is a parked decision.
+- **Path-validation adoption gap:** `safe_under` is adopted at the production call sites listed in §6, but most file-I/O sites still do not route through it. Whether broader adoption is intended (per the editor production-readiness audit recommendation) is a parked decision.
 
 ---
 
@@ -358,7 +358,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 ## Appendix A: Quick reference for agents
 
 **If you're working on this system, remember:**
-1. **Only `path::safe_under` / `validate_extension` are wired.** Everything else is tested-but-unwired (in-design) or dormant scaffolding. Don't assume the sandbox, anti-cheat, secrets, or signature code runs at runtime — grep for callers first.
+1. **Wired at runtime: `path::safe_under` / `validate_extension` and the deterministic sandbox** (`SandboxEngine`, `execute_deterministic`, `into_script_sandbox`; see §4). Everything else is tested-but-unwired (in-design) or dormant scaffolding. Don't assume anti-cheat, secrets, or signature code runs at runtime — grep for callers first.
 2. **The sandbox doesn't sandbox functions, and the LLM "sanitizer" doesn't sanitize.** `allowed_functions` is never consulted (S0-3); `sanitize_llm_prompt` prefixes `SAFE:` instead of blocking. Treat these as known-incomplete (hardening plan + S-series).
 3. **Two different "signature" systems exist.** ed25519 here (dormant) vs HMAC-SHA256 in `aw-net-proto` (wired). They share no code; don't merge them.
 
@@ -371,7 +371,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 - `keyring_backend.rs` — touches the OS credential store; `list_keys` emptiness is a documented limitation, not a bug to "fix" without the metadata-index design (hardening plan P2-4).
 
 **Common mistakes when changing this system:**
-- **Assuming the security plugin is active.** It is built only by a test. Wiring it requires an `App` registration that doesn't currently exist.
+- **Assuming the security plugin is active.** It is built only by two tests (`lib.rs:869` and `:907`). Wiring it requires an `App` registration that doesn't currently exist.
 - **Treating high coverage/mutation scores as "shipped."** Per CLAUDE.md Key Lesson 8, tests without callers = dormant code.
 - **Adding a second path-validator or signing surface.** Extend `path.rs` / reuse `aw-net-proto`; do not duplicate (CLAUDE.md "never build a second implementation").
 
