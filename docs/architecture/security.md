@@ -156,7 +156,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 ### Terms to NOT confuse
 
-- **Two unrelated "signature" surfaces.** `astraweave-security`'s `generate_signature`/`verify_signature` (`lib.rs:408-410,413-415`) are **ed25519** helpers (via `ed25519-dalek`) with **zero callers**. The networking session-input signing described as "the signature work" is **HMAC-SHA256** and lives entirely in `aw-net-proto` (`SigningKey` / `input_frame_sig_payload`), not here. See [`docs/architecture/net_ecs.md`](net_ecs.md) and [`docs/audits/net_trio_signature_remediation_findings_2026-06.md`](../../docs/audits/net_trio_signature_remediation_findings_2026-06.md). Do not conflate the two; they share no code.
+- **Two unrelated "signature" surfaces.** `astraweave-security`'s `generate_signature`/`verify_signature` (`lib.rs:408-410,413-415`) are **ed25519** helpers (via `ed25519-dalek`) with **zero production callers**. The networking session-input signing described as "the signature work" is **HMAC-SHA256** and lives entirely in `aw-net-proto` (`SigningKey` / `input_frame_sig_payload`), not here. See [`docs/architecture/net_ecs.md`](net_ecs.md) and [`docs/audits/net_trio_signature_remediation_findings_2026-06.md`](../../docs/audits/net_trio_signature_remediation_findings_2026-06.md). Do not conflate the two; they share no code.
 - **"Secrets" (the crate) vs `SecretValue`.** `astraweave-secrets` is the keyring crate; `SecretValue` is its zeroizing byte-wrapper. Neither is referenced by `astraweave-security`.
 - **`allowed_functions` (sandbox) vs `allowed_domains` (LLM).** Different structs, different fields. `allowed_domains` is defined but never consulted. `execute_script_sandboxed` does not read `allowed_functions`, but the deterministic paths do (`sandbox.rs:362`, `:399`; see §6 traps).
 
@@ -287,7 +287,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | # | Invariant | Checkable? | Enforced by |
 |---|---|---|---|
-| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243` (`..` and absolute paths); property test in `tests/property_tests.rs`. Symlink escape has no enforcing test yet (`path.rs:282-304` passes in both outcomes; tracked in #800). |
+| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243` (`..` and absolute paths). No property test covers `safe_under` (the path tests in `tests/property_tests.rs` cover only `validate_extension`). Symlink escape has no enforcing test yet (`path.rs:282-304` passes in both outcomes; tracked in #800). |
 | 2 | `safe_under` rejects any `user_path` containing a `..` component, pre-canonicalize. | Yes | `path.rs:121-126`; tests `path.rs:350-356,438-442`. |
 | 3 | `validate_extension` matches only the final extension and is case-sensitive. | Yes | Tests `path.rs:334-347`. |
 | 4 | `parse_{json,toml,ron}_limited` reject inputs exceeding `MAX_*_BYTES` (JSON 10 MiB, TOML/RON 5 MiB). | Yes | `deserialization.rs:10-12,46-84`; tests `deserialization.rs:107-170,312-367` (boundary uses `>`, so exactly-max passes). |
