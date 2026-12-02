@@ -281,6 +281,22 @@ mod tests {
             )
         );
 
+        let long_bytes = [1u8; 33];
+        let long = memory_entry();
+        long.set_password(&BASE64.encode(long_bytes)).unwrap();
+        let err = match KeyStore::load_or_generate_with(&long, "long-secret") {
+            Err(err) => err,
+            Ok(_) => panic!("wrong-length stored key must error"),
+        };
+        assert_eq!(
+            err,
+            format!(
+                "Stored key has invalid length: {} (expected {})",
+                long_bytes.len(),
+                SECRET_KEY_LENGTH
+            )
+        );
+
         let seed = [42u8; SECRET_KEY_LENGTH];
         let good = memory_entry();
         good.set_password(&BASE64.encode(seed)).unwrap();
@@ -309,6 +325,21 @@ mod tests {
         assert_eq!(
             loaded_again.verifying_key().as_bytes(),
             generated.verifying_key().as_bytes()
+        );
+
+        let fresh_other = memory_entry();
+        let generated_other =
+            KeyStore::load_or_generate_with(&fresh_other, "generated-key-other").unwrap();
+        let stored_other = fresh_other.get_password().unwrap();
+        let stored_bytes_other = BASE64.decode(stored_other).unwrap();
+        assert_eq!(stored_bytes_other.len(), SECRET_KEY_LENGTH);
+        let mut stored_seed_other = [0u8; SECRET_KEY_LENGTH];
+        stored_seed_other.copy_from_slice(&stored_bytes_other);
+        assert_ne!(stored_seed, stored_seed_other);
+        let from_stored_other = SigningKey::from_bytes(&stored_seed_other);
+        assert_eq!(
+            generated_other.verifying_key().as_bytes(),
+            from_stored_other.verifying_key().as_bytes()
         );
     }
 

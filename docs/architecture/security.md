@@ -148,7 +148,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | **`ScriptSandbox`** | Holds an `Arc<Mutex<rhai::Engine>>` + `allowed_functions` map + `ExecutionLimits`. | `lib.rs:61-67` |
 | **`ExecutionLimits`** | `max_operations`, `max_memory_bytes`, `timeout_ms` for sandboxed scripts. | `lib.rs:69-75` |
 | **`CAntiCheat`** | ECS component: `player_id`, `trust_score` (f32), `last_validation`, `anomaly_flags`. The `C` prefix marks it an ECS component. | `lib.rs:86-93` |
-| **`trust_score`** | f32 in [0,1]; multiplicatively decayed per detected anomaly, EMA-blended frame-to-frame. | `lib.rs:290-331` |
+| **`trust_score`** | f32 in [0,1]; multiplicatively decayed per detected anomaly, EMA-blended frame-to-frame. | `lib.rs:290-331`, `lib.rs:192-193` |
 | **`anomaly_flags`** | Free-form `Vec<String>` of flag names. Only three are interpreted: `rapid_input`, `impossible_movement`, `memory_tamper`. | `lib.rs:296-323` |
 | **`LLMValidator`** | Config struct (banned patterns, allowed domains, max length, content-filter toggle) consumed by `sanitize_llm_prompt`. `SecurityPlugin` fills domains from `default_allowed_llm_domains` (`localhost` only). | `lib.rs:77-83` |
 | **`TelemetryData` / `TelemetryEvent`** | In-memory event log resource and per-event record. | `lib.rs:34-49` |
