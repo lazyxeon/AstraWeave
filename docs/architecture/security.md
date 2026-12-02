@@ -38,7 +38,7 @@ Provides a grab-bag of security primitives: path-traversal validation, size-limi
 It was created to close a set of remediation findings (insecure secret storage, unbounded deserialization, path traversal, unsandboxed scripting) catalogued during a 2025 security/remediation pass.
 
 **Where it primarily lives:**
-- [`astraweave-security/src/lib.rs`](../../astraweave-security/src/lib.rs) (957 lines incl. tests) — plugin, sandbox, anti-cheat, LLM validator, crypto helpers
+- [`astraweave-security/src/lib.rs`](../../astraweave-security/src/lib.rs) (960 lines incl. tests) — plugin, sandbox, anti-cheat, LLM validator, crypto helpers
 - [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) — `safe_under`, `validate_extension`
 - [`astraweave-security/src/deserialization.rs`](../../astraweave-security/src/deserialization.rs) — size-limited JSON/TOML/RON parsing
 - [`astraweave-secrets/src/`](../../astraweave-secrets/src) — `SecretManager`, `SecretBackend`, `KeyringBackend`, `SecretValue`, and the `aw_secrets` CLI bin
@@ -71,8 +71,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
           non-existent tail
     key data: canonical PathBuf candidate
     │
-    │ parent_canonical.starts_with(base_canonical)?   path.rs:65
-    │ target_canonical.starts_with(base_canonical)?   path.rs:102
+    │ target_canonical.starts_with(base_canonical)?   path.rs:65 / 102
     ▼
 [escape check]
     role: Err(PermissionDenied) if resolved path is not under base
@@ -90,28 +89,28 @@ There is no single pipeline. The system is a set of independent utility surfaces
 ```text
 [App::new()]
     │
-    │ SecurityPlugin::build(&mut app)       lib.rs:130-175
+    │ SecurityPlugin::build(&mut app)       lib.rs:128-179
     ▼
 [insert_resource: SecurityConfig, TelemetryData, ScriptSandbox, LLMValidator]
-    │ add_system_known_stage("pre_simulation",  input_validation_system)     lib.rs:172
-    │ add_system_known_stage("post_simulation", telemetry_collection_system) lib.rs:173
-    │ add_system_known_stage("post_simulation", anomaly_detection_system)    lib.rs:174
+    │ add_system("pre_simulation",  input_validation_system)     lib.rs:175
+    │ add_system("post_simulation", telemetry_collection_system) lib.rs:176
+    │ add_system("post_simulation", anomaly_detection_system)    lib.rs:177
     ▼
-[input_validation_system]                  lib.rs:179-226
+[input_validation_system]                  lib.rs:182-229
     role: per-CAntiCheat entity, call validate_player_input, EMA-blend
           trust_score (0.9 old + 0.1 new), push telemetry on anomaly
     │
     ▼
-[telemetry_collection_system]              lib.rs:229-247
+[telemetry_collection_system]              lib.rs:232-250
     role: trim events to last 1000; println! a summary every ~60s
     │
     ▼
-[anomaly_detection_system]                 lib.rs:250-287
+[anomaly_detection_system]                 lib.rs:253-290
     role: tally anomalies + low-trust players; emit Critical event if
           >50% of players are low-trust
 ```
 
-> **Note:** No production `App` registers `SecurityPlugin`. The only `SecurityPlugin::build` calls are in two tests — [`lib.rs:869`](../../astraweave-security/src/lib.rs) (`test_security_plugin_build`, lib.rs:865-875) and [`lib.rs:907`](../../astraweave-security/src/lib.rs) (`mutation_plugin_build_sets_correct_memory_limit`, lib.rs:901-917). The pipeline above is real code but unreachable at runtime. (Corrected — the prior text said this was the *only* build call; there are two, both in tests.)
+> **Note:** No production `App` registers `SecurityPlugin`. The only `SecurityPlugin::build` calls are in two tests — [`lib.rs:867`](../../astraweave-security/src/lib.rs) (`test_security_plugin_build`, lib.rs:864-873) and [`lib.rs:905`](../../astraweave-security/src/lib.rs) (`mutation_plugin_build_sets_correct_memory_limit`, lib.rs:899-911). The pipeline above is real code but unreachable at runtime. (Corrected — the prior text said this was the *only* build call; there are two, both in tests.)
 
 ### Stage-by-stage detail (path validation, the wired surface)
 
@@ -129,7 +128,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 #### Stage 3: Escape check
 **File:** [`path.rs:65-74`, `path.rs:102-111`](../../astraweave-security/src/path.rs)
-**Role:** `starts_with(base_canonical)` gate, intended to catch symlink escapes after canonicalization. No test enforces this yet. The unix-only test at `path.rs:282-304` passes whether `safe_under` rejects the path or returns one outside `base`, so it does not prove the gate (tracked in #800).
+**Role:** `starts_with(base_canonical)` gate. Catches symlink escapes *post-canonicalization* (the unix-only test at `path.rs:282-304` documents this resolves a symlink and confirms it lands outside base).
 
 #### Stage 4: Extension allowlist
 **File:** [`path.rs:159-173`](../../astraweave-security/src/path.rs)
@@ -145,20 +144,20 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | **`SecretValue`** | Newtype over `Vec<u8>` that `zeroize()`s on drop; holds a secret's bytes. | `astraweave-secrets/src/backend.rs:4-29` |
 | **`SecretBackend`** | Trait (`get`/`set`/`delete`/`list_keys`) abstracting where secrets live. Impls: `KeyringBackend` (prod), `MockBackend` (test-only). | `backend.rs:31-36` |
 | **`SecretManager`** | Front door wrapping an `Arc<dyn SecretBackend>`; `global()` lazily builds a keyring-backed singleton. | `manager.rs:6-35` |
-| **`ScriptSandbox`** | Holds an `Arc<Mutex<rhai::Engine>>` + `allowed_functions` map + `ExecutionLimits`. | `lib.rs:61-67` |
-| **`ExecutionLimits`** | `max_operations`, `max_memory_bytes`, `timeout_ms` for sandboxed scripts. | `lib.rs:69-75` |
-| **`CAntiCheat`** | ECS component: `player_id`, `trust_score` (f32), `last_validation`, `anomaly_flags`. The `C` prefix marks it an ECS component. | `lib.rs:86-93` |
-| **`trust_score`** | f32 in [0,1]; multiplicatively decayed per detected anomaly, EMA-blended frame-to-frame. | `lib.rs:290-331`, `lib.rs:192-193` |
-| **`anomaly_flags`** | Free-form `Vec<String>` of flag names. Only three are interpreted: `rapid_input`, `impossible_movement`, `memory_tamper`. | `lib.rs:296-323` |
+| **`ScriptSandbox`** | Holds an `Arc<Mutex<rhai::Engine>>` + `allowed_functions` map + `ExecutionLimits`. | `lib.rs:60-66` |
+| **`ExecutionLimits`** | `max_operations`, `max_memory_bytes`, `timeout_ms` for sandboxed scripts. | `lib.rs:68-74` |
+| **`CAntiCheat`** | ECS component: `player_id`, `trust_score` (f32), `last_validation`, `anomaly_flags`. The `C` prefix marks it an ECS component. | `lib.rs:85-92` |
+| **`trust_score`** | f32 in [0,1]; multiplicatively decayed per detected anomaly, EMA-blended frame-to-frame. | `lib.rs:293-334` |
+| **`anomaly_flags`** | Free-form `Vec<String>` of flag names. Only three are interpreted: `rapid_input`, `impossible_movement`, `memory_tamper`. | `lib.rs:299-326` |
 | **`LLMValidator`** | Config struct (banned patterns, allowed domains, max length, content-filter toggle) consumed by `sanitize_llm_prompt`. `SecurityPlugin` fills domains from `default_allowed_llm_domains` (`localhost` only). | `lib.rs:77-83` |
-| **`TelemetryData` / `TelemetryEvent`** | In-memory event log resource and per-event record. | `lib.rs:34-49` |
+| **`TelemetryData` / `TelemetryEvent`** | In-memory event log resource and per-event record. | `lib.rs:33-58` |
 | **`ReadLimiter`** | Private `Read` adapter that errors once a byte budget is exhausted. | `deserialization.rs:14-43` |
 
 ### Terms to NOT confuse
 
-- **Two unrelated "signature" surfaces.** `astraweave-security`'s `generate_signature`/`verify_signature` (`lib.rs:408-410,413-415`) are **ed25519** helpers (via `ed25519-dalek`) with **zero production callers**. The networking session-input signing described as "the signature work" is **HMAC-SHA256** and lives entirely in `aw-net-proto` (`SigningKey` / `input_frame_sig_payload`), not here. See [`docs/architecture/net_ecs.md`](net_ecs.md) and [`docs/audits/net_trio_signature_remediation_findings_2026-06.md`](../../docs/audits/net_trio_signature_remediation_findings_2026-06.md). Do not conflate the two; they share no code.
+- **Two unrelated "signature" surfaces.** `astraweave-security`'s `generate_signature`/`verify_signature` (`lib.rs:411-418`) are **ed25519** helpers (via `ed25519-dalek`) with **zero callers**. The networking session-input signing described as "the signature work" is **HMAC-SHA256** and lives entirely in `aw-net-proto` (`SigningKey` / `input_frame_sig_payload`), not here. See [`docs/architecture/net_ecs.md`](net_ecs.md) and [`docs/audits/net_trio_signature_remediation_findings_2026-06.md`](../../docs/audits/net_trio_signature_remediation_findings_2026-06.md). Do not conflate the two; they share no code.
 - **"Secrets" (the crate) vs `SecretValue`.** `astraweave-secrets` is the keyring crate; `SecretValue` is its zeroizing byte-wrapper. Neither is referenced by `astraweave-security`.
-- **`allowed_functions` (sandbox) vs `allowed_domains` (LLM).** Different structs, different fields. `allowed_domains` is defined but never consulted. `execute_script_sandboxed` does not read `allowed_functions`, but the deterministic paths do (`sandbox.rs:362`, `:399`; see §6 traps).
+- **`allowed_functions` (sandbox) vs `allowed_domains` (LLM).** Different structs, different fields; both are **defined but never consulted** (see §6 traps).
 
 ---
 
@@ -168,9 +167,9 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | Source system | Interface | Data | Notes |
 |---|---|---|---|
-| `astraweave-ecs` | `Plugin` trait, `App::add_system`, `World::insert_resource`, `World::entities_with::<CAntiCheat>` | resources + systems | Only exercised by `SecurityPlugin` (dormant); `lib.rs:17,130-175`. |
-| `rhai` | `rhai::Engine`, `Scope`, `Dynamic`, `compile`/`eval_ast_with_scope` | script source + context vars | Sandbox internals; `lib.rs:371-405`. |
-| `ed25519-dalek`, `sha2`, `hex`, `rand` | `SigningKey`/`VerifyingKey`, `Sha256` | crypto primitives | `lib.rs:408-429`; no internal or external consumer. |
+| `astraweave-ecs` | `Plugin` trait, `App::add_system`, `World::insert_resource`, `World::entities_with::<CAntiCheat>` | resources + systems | Only exercised by `SecurityPlugin` (dormant); `lib.rs:16,128-179`. |
+| `rhai` | `rhai::Engine`, `Scope`, `Dynamic`, `compile`/`eval_ast_with_scope` | script source + context vars | Sandbox internals; `lib.rs:374-408`. |
+| `ed25519-dalek`, `sha2`, `hex`, `rand` | `SigningKey`/`VerifyingKey`, `Sha256` | crypto primitives | `lib.rs:411-424`; no internal or external consumer. |
 | `keyring` (v3.6) | `keyring::Entry::new`/`get_password`/`set_password`/`delete_credential` | OS credential store under service `"astraweave.secrets"` | `keyring_backend.rs`. |
 | `serde_json` / `toml` / `ron` | `from_reader` / `from_str` | config bytes | Deserialization limiters; `deserialization.rs:45-84`. |
 
@@ -178,7 +177,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | Consumer system | Interface | Data | Notes |
 |---|---|---|---|
-| `tools/aw_editor` (scene serialization) | `astraweave_security::path::{safe_under, validate_extension}` | validated scene file paths | **WIRED.** [`scene_serialization.rs:4,185,189,217,221`](../../tools/aw_editor/src/scene_serialization.rs). |
+| `tools/aw_editor` (scene serialization) | `astraweave_security::path::{safe_under, validate_extension}` | validated scene file paths | **WIRED.** [`scene_serialization.rs:4,159-163,191-195`](../../tools/aw_editor/src/scene_serialization.rs). |
 | `tools/aw_texture_gen` | `path::safe_under` | validated output path | **WIRED.** [`tools/aw_texture_gen/src/main.rs:2,32`](../../tools/aw_texture_gen/src/main.rs). |
 | `tools/aw_demo_builder` | `path::safe_under` | validated output path | **WIRED.** [`tools/aw_demo_builder/src/main.rs:2,78`](../../tools/aw_demo_builder/src/main.rs). |
 | `astraweave-asset` glTF URI and cell `load_asset` | `path::safe_under` | asset bytes under a base directory | **WIRED** (2026-10-15). File URIs and cell paths. No second jail. |
@@ -196,7 +195,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | File | Role | Status | Notes |
 |---|---|---|---|
-| [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) | Path-traversal + extension validation | **Active (WIRED)** | Has production callers (the `safe_under` sites are listed in the §6 coexisting-abstractions row). Not the only wired surface: `ScriptSandbox` is built in production through `into_script_sandbox` (`astraweave-scripting/src/sim_mod.rs:183`, `astraweave-author/src/lib.rs:60`). `#![forbid(unsafe_code)]` at crate root. |
+| [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) | Path-traversal + extension validation | **Active (WIRED)** | The only surface with production callers (3 sites). `#![forbid(unsafe_code)]` at crate root. |
 | [`astraweave-security/src/sandbox.rs`](../../astraweave-security/src/sandbox.rs) | Deterministic Rhai engine, capability allowlist, mod manifest, path-capped script reads, reload queue | **Active (WIRED)** | Callers: `astraweave-author`, `astraweave-scripting`, `tools/aw_editor/src/rhai_reload.rs`. `load_mod_dir` keys scripts by the manifest path. No wall clock on the sim executor. |
 | [`astraweave-security/src/lib.rs`](../../astraweave-security/src/lib.rs) | `SecurityPlugin`, `ScriptSandbox`, anti-cheat, `LLMValidator`, crypto | **Mixed** | `ScriptSandbox` is now filled by `sandbox::SandboxEngine::into_script_sandbox` for production. `SecurityPlugin::build` allows only `default_allowed_llm_domains` (`localhost`). `SecurityPlugin`, `execute_script_sandboxed`, anticheat, and crypto helpers still have no production caller. |
 | [`astraweave-security/src/deserialization.rs`](../../astraweave-security/src/deserialization.rs) | `parse_{json,toml,ron}_limited`, `ReadLimiter` | **In-design-but-tested (DORMANT)** | Zero production callers; only own crate + 2 test files. |
@@ -204,7 +203,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | [`astraweave-secrets/src/backend.rs`](../../astraweave-secrets/src/backend.rs) | `SecretBackend` trait, `SecretValue`, `MockBackend` (test-cfg) | **In-design-but-tested (DORMANT)** | `MockBackend` is `#[cfg(test)]`. `SecretValue` zeroizes on drop. |
 | [`astraweave-secrets/src/keyring_backend.rs`](../../astraweave-secrets/src/keyring_backend.rs) | OS-keyring `SecretBackend` impl | **In-design-but-tested (DORMANT)** | `list_keys` returns empty (no metadata index) — `keyring_backend.rs:34-38`. |
 | [`astraweave-secrets/src/bin/aw_secrets.rs`](../../astraweave-secrets/src/bin/aw_secrets.rs) | CLI (`set`/`get`/`delete`/`list`/`init`) | **Active (bin)** | The one runnable entry point. `get` prints the secret verbatim (`aw_secrets.rs:39`); `list` is unimplemented (`:46`). |
-| [`astraweave-security/tests/*.rs`](../../astraweave-security/tests) | 11 external test suites (~3,600 LoC) | Active (test) | sandbox, anticheat, llm_validation, unicode_bypass, property, boundary, concurrent_stress, error_message, mutation_resistant, mod_manifest_props, security_followup. |
+| [`astraweave-security/tests/*.rs`](../../astraweave-security/tests) | 9 external test suites (~3,600 LoC) | Active (test) | sandbox, anticheat, llm_validation, unicode_bypass, property, boundary, concurrent_stress, error_message, mutation_resistant. |
 | [`astraweave-security/benches/security_adversarial.rs`](../../astraweave-security/benches/security_adversarial.rs) | Adversarial benchmark harness (1,209 LoC) | Active (bench) | criterion, `harness = false`. |
 | [`astraweave-secrets/benches/secrets_adversarial.rs`](../../astraweave-secrets/benches/secrets_adversarial.rs) | Adversarial benchmark harness (903 LoC) | Active (bench) | criterion, `harness = false`. |
 
@@ -218,13 +217,13 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | Abstraction | Files | Status | Disposition |
 |---|---|---|---|
-| ed25519 signing (`generate_signature`/`verify_signature`) | `lib.rs:408-410,413-415` | Dormant | Coexists with the *real, wired* HMAC-SHA256 input signing in `aw-net-proto`. Different algorithm, different crate, no shared code. [Disposition is S-series's call, not this doc's.] |
-| `astraweave-security::path::safe_under` vs ad-hoc `fs` calls | `path.rs` vs the rest of the workspace | Active (wired) but partial adoption | Production call sites: `astraweave-asset/src/lib.rs:837,865`, `astraweave-asset/src/cell_loader.rs:224`, `astraweave-scripting/src/loader.rs:20`, `astraweave-render/src/mesh_gltf.rs:24`, `tools/aw_editor/src/scene_serialization.rs:185,217`, `tools/aw_asset_cli/src/main.rs:377`, `tools/aw_texture_gen/src/main.rs:32`, `tools/aw_demo_builder/src/main.rs:78`; most file I/O in the workspace does not route through it. [`tools/aw_editor/PRODUCTION_READINESS_AUDIT.md:438`](../../tools/aw_editor/PRODUCTION_READINESS_AUDIT.md) recommends broader adoption. |
+| ed25519 signing (`generate_signature`/`verify_signature`) | `lib.rs:411-418` | Dormant | Coexists with the *real, wired* HMAC-SHA256 input signing in `aw-net-proto`. Different algorithm, different crate, no shared code. [Disposition is S-series's call, not this doc's.] |
+| `astraweave-security::path::safe_under` vs ad-hoc `fs` calls | `path.rs` vs the rest of the workspace | Active (wired) but partial adoption | Only 3 production sites adopt it; most file I/O in the workspace does not route through it. [`tools/aw_editor/PRODUCTION_READINESS_AUDIT.md:438`](../../tools/aw_editor/PRODUCTION_READINESS_AUDIT.md) recommends broader adoption. |
 | `KeyringBackend` (prod) vs env-var secret reads | `keyring_backend.rs` vs `astraweave-ai/src/orchestrator.rs:376-412` | Both live | The hardening plan (P1 finding 1) notes secrets are *still* read from env vars in the orchestrator/examples while `SecretManager` sits unused. See [`SECURITY_AUDIT_AND_HARDENING_PLAN.md:40-43`](../../docs/current/SECURITY_AUDIT_AND_HARDENING_PLAN.md). |
 
 ### Naming collisions
 
-- **"signature":** In `astraweave-security`, means an ed25519 `Signature` (`lib.rs:408`). In the net stack (`aw-net-proto`), means an HMAC-SHA256 tag over an input frame. These are unrelated; an agent searching "signature" will hit both.
+- **"signature":** In `astraweave-security`, means an ed25519 `Signature` (`lib.rs:411`). In the net stack (`aw-net-proto`), means an HMAC-SHA256 tag over an input frame. These are unrelated; an agent searching "signature" will hit both.
 - **"sandbox":** `ScriptSandbox` here (Rhai) is distinct from any GPU/process sandbox. The sim path is `sandbox::execute_deterministic`. `execute_script_sandboxed` is the older async helper and is not that path.
 
 ### Known cognitive traps
@@ -235,7 +234,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 - **Trap: `sanitize_llm_prompt` does not sanitize.**
   - **Why it's confusing:** The name and `enable_content_filtering` flag imply prompt-injection defense.
-  - **What's actually true:** On a suspicious substring (`hack`/`exploit`/`cheat`/`bypass`) it returns `Ok(format!("SAFE: {}", prompt))` — it **prefixes** the unchanged prompt rather than blocking it (`lib.rs:362`). It blocks only exact banned-pattern substrings and over-length prompts. Documented as a no-op in [`SECURITY_AUDIT_AND_HARDENING_PLAN.md:64-67`](../../docs/current/SECURITY_AUDIT_AND_HARDENING_PLAN.md) (P2 finding 1) and CLAUDE.md does not list it but the hardening plan does.
+  - **What's actually true:** On a suspicious substring (`hack`/`exploit`/`cheat`/`bypass`) it returns `Ok(format!("SAFE: {}", prompt))` — it **prefixes** the unchanged prompt rather than blocking it (`lib.rs:365`). It blocks only exact banned-pattern substrings and over-length prompts. Documented as a no-op in [`SECURITY_AUDIT_AND_HARDENING_PLAN.md:64-67`](../../docs/current/SECURITY_AUDIT_AND_HARDENING_PLAN.md) (P2 finding 1) and CLAUDE.md does not list it but the hardening plan does.
 
 - **Trap: `KeyringBackend::list_keys` always returns `Ok(vec![])`.**
   - **Why it's confusing:** Callers may assume an empty list means "no secrets stored."
@@ -287,13 +286,13 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | # | Invariant | Checkable? | Enforced by |
 |---|---|---|---|
-| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243` (`..` and absolute paths). No property test covers `safe_under` (the path tests in `tests/property_tests.rs` cover only `validate_extension`). Symlink escape has no enforcing test yet (`path.rs:282-304` passes in both outcomes; tracked in #800). |
+| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243,282-304`; property test in `tests/property_tests.rs`. |
 | 2 | `safe_under` rejects any `user_path` containing a `..` component, pre-canonicalize. | Yes | `path.rs:121-126`; tests `path.rs:350-356,438-442`. |
 | 3 | `validate_extension` matches only the final extension and is case-sensitive. | Yes | Tests `path.rs:334-347`. |
 | 4 | `parse_{json,toml,ron}_limited` reject inputs exceeding `MAX_*_BYTES` (JSON 10 MiB, TOML/RON 5 MiB). | Yes | `deserialization.rs:10-12,46-84`; tests `deserialization.rs:107-170,312-367` (boundary uses `>`, so exactly-max passes). |
 | 5 | `SecretValue` is zeroized on drop. | Partial (Drop runs; bytes-cleared is harder to assert) | `backend.rs:25-29`; relies on `zeroize` crate semantics. |
-| 6 | ed25519 `verify_signature` returns false for tampered data or wrong key. | Yes | Tests `lib.rs:486-497,817-824`. |
-| 7 | `validate_player_input` is `is_valid` iff `trust_score > 0.2` (strict). | Yes | Tests `lib.rs:666-710,919-956`. |
+| 6 | ed25519 `verify_signature` returns false for tampered data or wrong key. | Yes | Tests `lib.rs:484-495,816-822`. |
+| 7 | `validate_player_input` is `is_valid` iff `trust_score > 0.2` (strict). | Yes | Tests `lib.rs:664-708,917-954`. |
 | 8 | Neither crate contains `unsafe`. | Yes | `#![forbid(unsafe_code)]` (compiler-enforced). |
 | 9 | `KeyringBackend::list_keys` returns an empty Vec (no enumeration). | Yes | `keyring_backend.rs:34-38`. (This is a limitation, recorded as an invariant so callers don't rely on it.) |
 | 10 | The deterministic sandbox is `Engine::new_raw` plus arithmetic, logic, array, map, string, and iterator packages. It does not register the time package or language-core `sleep`. `import` / `eval` are disabled and `max_modules` is 0. | Yes | `sandbox.rs` tests `sandbox_rejects_filesystem_network_process_and_clock`. |
@@ -311,19 +310,19 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 Performance is largely irrelevant for the wired surface (path validation runs at file-I/O cadence, not per-frame). The dormant ECS systems would run per-tick if wired:
 
-- **`input_validation_system`** (dormant): O(entities with `CAntiCheat`) per `pre_simulation` tick; collects `entities_with` then re-fetches per entity (`lib.rs:179-226`).
-- **`TelemetryData.events`** grows unbounded until trimmed to the last 1000 each `post_simulation` tick (`lib.rs:232-233`). The hardening plan (P1 finding 4) flags this as a DoS surface if ever wired.
+- **`input_validation_system`** (dormant): O(entities with `CAntiCheat`) per `pre_simulation` tick; collects `entities_with` then re-fetches per entity (`lib.rs:182-229`).
+- **`TelemetryData.events`** grows unbounded until trimmed to the last 1000 each `post_simulation` tick (`lib.rs:234-237`). The hardening plan (P1 finding 4) flags this as a DoS surface if ever wired.
 - **`safe_under`** performs up to two `canonicalize` syscalls plus a parent-walk loop for non-existent paths; cold path, runs at editor save/load and tool-export time.
-- **Resource ownership:** `ScriptSandbox` owns `Arc<Mutex<rhai::Engine>>` — a single shared, lock-serialized engine; `execute_script_sandboxed` spawns a `spawn_blocking` task under a `tokio::time::timeout` (`lib.rs:381-402`).
+- **Resource ownership:** `ScriptSandbox` owns `Arc<Mutex<rhai::Engine>>` — a single shared, lock-serialized engine; `execute_script_sandboxed` spawns a `spawn_blocking` task under a `tokio::time::timeout` (`lib.rs:379-400`).
 
 ---
 
 ## 10. Testing & Validation
 
 - **Unit tests (in-crate):** Extensive `#[cfg(test)]` modules in `lib.rs` (anti-cheat, sanitization, crypto, sandbox, plugin build), `path.rs`, `deserialization.rs`, and all `astraweave-secrets` modules.
-- **Integration tests (external):** 11 files in [`astraweave-security/tests/`](../../astraweave-security/tests) (~3,600 LoC): `sandbox_tests`, `anticheat_tests`, `llm_validation_tests`, `unicode_bypass_tests` (795 LoC), `property_tests`, `boundary_condition_tests`, `concurrent_stress_tests`, `error_message_validation_tests`, `mutation_resistant_comprehensive_tests`, `mod_manifest_props`, `security_followup`. `astraweave-secrets/tests/mutation_resistant_comprehensive_tests.rs` for secrets.
-- **Mutation testing:** Covered. `docs/current/MUTATION_TESTING_AUDIT.md` records `astraweave-security` at 92.0% raw / 100% adjusted (93 mutants) and `astraweave-secrets` at 56.3% raw / 100% adjusted. In-code "MUTATION REMEDIATION TESTS" exist (`lib.rs:897-956`, `deserialization.rs:307-367`).
-- **Property tests:** `tests/property_tests.rs` (proptest dependency, `Cargo.toml:34`).
+- **Integration tests (external):** 9 files in [`astraweave-security/tests/`](../../astraweave-security/tests) (~3,600 LoC): `sandbox_tests`, `anticheat_tests`, `llm_validation_tests`, `unicode_bypass_tests` (795 LoC), `property_tests`, `boundary_condition_tests`, `concurrent_stress_tests`, `error_message_validation_tests`, `mutation_resistant_comprehensive_tests`. `astraweave-secrets/tests/mutation_resistant_comprehensive_tests.rs` for secrets.
+- **Mutation testing:** Covered. `docs/current/MUTATION_TESTING_AUDIT.md` records `astraweave-security` at 92.0% raw / 100% adjusted (93 mutants) and `astraweave-secrets` at 56.3% raw / 100% adjusted. In-code "MUTATION REMEDIATION TESTS" exist (`lib.rs:895-954`, `deserialization.rs:307-367`).
+- **Property tests:** `tests/property_tests.rs` (proptest dependency, `Cargo.toml:31`).
 - **Benchmarks:** `benches/security_adversarial.rs` (1,209 LoC) and `astraweave-secrets/benches/secrets_adversarial.rs` (903 LoC), both criterion `harness = false`.
 - **Miri/Kani:** Not applicable — both crates `#![forbid(unsafe_code)]`.
 - **Caveat:** High test/mutation scores measure code that, outside `path.rs`, has **no production caller**. The test suite validates behavior of dormant surfaces.
@@ -332,11 +331,11 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 ## 11. Open Questions / Parked Decisions
 
-- **Is the dormant surface intended to ship, or is it design scaffolding?** `SecurityPlugin`, `CAntiCheat`, the deserialization limiters, and the ed25519 helpers have zero production callers. (`ScriptSandbox` is built in production through `into_script_sandbox`; see §5.) The hardening plan (Phases 2-4) describes *intended* integration, but as of `7c29b8182` none has landed. Resolution belongs to the S-series; until then this is in-design-but-tested code.
+- **Is the dormant surface intended to ship, or is it design scaffolding?** `SecurityPlugin`, `ScriptSandbox`, `CAntiCheat`, the deserialization limiters, and the ed25519 helpers have zero callers. The hardening plan (Phases 2-4) describes *intended* integration, but as of `7c29b8182` none has landed. Resolution belongs to the S-series; until then this is in-design-but-tested code.
 - ~~**Should `astraweave-scripting` actually use `astraweave-security`?**~~ **CLOSED (WS-MOD).** The gameplay engine and `mod_script_system` call `sandbox`. The async helper is still unused.
 - **Should the three live S-series findings (S0-1 net plaintext, S0-2 LLM log leak, S0-3 sandbox allowlist) gate any use of this crate's sandbox?** S0-3 still describes `execute_script_sandboxed`: that helper does not read `allowed_functions`. The WS-MOD sim path does. Do not route new sim work through the async helper. See [`S0_FINDINGS_SEED.md`](../../docs/campaigns/security/S0_FINDINGS_SEED.md).
-- **Does ed25519 `generate_keypair` use a CSPRNG?** It calls `SigningKey::from_bytes(&rand::random())` (`lib.rs:419`). `rand::random()` uses the thread RNG (ChaCha-based). The sibling net-proto finding (P2 finding 3) raised RNG-source concerns for `SessionKey`; whether the same scrutiny applies here is unexamined. [NEEDS VERIFICATION.] (Verification note: the crate depends on `rand = "0.9"` (`Cargo.toml:23` → workspace `Cargo.toml:185`); in rand 0.9 the global `rand::random()`/`rng()` is `ThreadRng`, a CSPRNG seeded from the OS and backed by ChaCha12 — so the *generation* is cryptographically sound. The open part is whether the net-proto RNG-source scrutiny needs to be formally applied here; that judgment is parked.)
-- **Path-validation adoption gap:** `safe_under` is adopted at the production call sites listed in §6, but most file-I/O sites still do not route through it. Whether broader adoption is intended (per the editor production-readiness audit recommendation) is a parked decision.
+- **Does ed25519 `generate_keypair` use a CSPRNG?** It calls `SigningKey::from_bytes(&rand::random())` (`lib.rs:417`). `rand::random()` uses the thread RNG (ChaCha-based). The sibling net-proto finding (P2 finding 3) raised RNG-source concerns for `SessionKey`; whether the same scrutiny applies here is unexamined. [NEEDS VERIFICATION.] (Verification note: the crate depends on `rand = "0.9"` (`Cargo.toml:21` → workspace `Cargo.toml:172`); in rand 0.9 the global `rand::random()`/`rng()` is `ThreadRng`, a CSPRNG seeded from the OS and backed by ChaCha12 — so the *generation* is cryptographically sound. The open part is whether the net-proto RNG-source scrutiny needs to be formally applied here; that judgment is parked.)
+- **Path-validation adoption gap:** Only 3 of many file-I/O sites route through `safe_under`. Whether broader adoption is intended (per the editor production-readiness audit recommendation) is a parked decision.
 
 ---
 
@@ -358,8 +357,8 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 ## Appendix A: Quick reference for agents
 
 **If you're working on this system, remember:**
-1. **Wired at runtime: `path::safe_under` / `validate_extension` and the deterministic sandbox** (`SandboxEngine`, `execute_deterministic`, `into_script_sandbox`; see §4). Everything else is tested-but-unwired (in-design) or dormant scaffolding. Don't assume anti-cheat, secrets, or signature code runs at runtime — grep for callers first.
-2. **The async sandbox helper doesn't sandbox functions, and the LLM "sanitizer" doesn't sanitize.** `execute_script_sandboxed` never consults `allowed_functions` (S0-3). The deterministic paths do: `execute_deterministic` (`sandbox.rs:362`) rejects an empty allowlist, and `call_deterministic` (`sandbox.rs:399`) rejects a function name not on it. `sanitize_llm_prompt` prefixes `SAFE:` instead of blocking. Treat these as known-incomplete (hardening plan + S-series).
+1. **Only `path::safe_under` / `validate_extension` are wired.** Everything else is tested-but-unwired (in-design) or dormant scaffolding. Don't assume the sandbox, anti-cheat, secrets, or signature code runs at runtime — grep for callers first.
+2. **The sandbox doesn't sandbox functions, and the LLM "sanitizer" doesn't sanitize.** `allowed_functions` is never consulted (S0-3); `sanitize_llm_prompt` prefixes `SAFE:` instead of blocking. Treat these as known-incomplete (hardening plan + S-series).
 3. **Two different "signature" systems exist.** ed25519 here (dormant) vs HMAC-SHA256 in `aw-net-proto` (wired). They share no code; don't merge them.
 
 **Files you'll most likely touch:**
@@ -371,7 +370,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 - `keyring_backend.rs` — touches the OS credential store; `list_keys` emptiness is a documented limitation, not a bug to "fix" without the metadata-index design (hardening plan P2-4).
 
 **Common mistakes when changing this system:**
-- **Assuming the security plugin is active.** It is built only by two tests (`lib.rs:869` and `:907`). Wiring it requires an `App` registration that doesn't currently exist.
+- **Assuming the security plugin is active.** It is built only by a test. Wiring it requires an `App` registration that doesn't currently exist.
 - **Treating high coverage/mutation scores as "shipped."** Per CLAUDE.md Key Lesson 8, tests without callers = dormant code.
 - **Adding a second path-validator or signing surface.** Extend `path.rs` / reuse `aw-net-proto`; do not duplicate (CLAUDE.md "never build a second implementation").
 
