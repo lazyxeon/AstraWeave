@@ -287,7 +287,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 | # | Invariant | Checkable? | Enforced by |
 |---|---|---|---|
-| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Yes | Tests: `path.rs:216-243` (`..` and absolute paths). No property test covers `safe_under` (the path tests in `tests/property_tests.rs` cover only `validate_extension`). Symlink escape has no enforcing test yet (`path.rs:282-304` passes in both outcomes; tracked in #800). |
+| 1 | `safe_under` never returns a path outside `base` for inputs whose resolved form escapes (incl. `..`, absolute, symlink-escape). | Partial (symlink escape unenforced, #800) | Tests: `path.rs:216-243` (`..` and absolute paths). No property test covers `safe_under`. The traversal properties in `tests/property_tests.rs` (`:232-245`) check only their own generated strings and call no validator. Symlink escape has no enforcing test yet (`path.rs:282-304` passes in both outcomes; tracked in #800). |
 | 2 | `safe_under` rejects any `user_path` containing a `..` component, pre-canonicalize. | Yes | `path.rs:121-126`; tests `path.rs:350-356,438-442`. |
 | 3 | `validate_extension` matches only the final extension and is case-sensitive. | Yes | Tests `path.rs:334-347`. |
 | 4 | `parse_{json,toml,ron}_limited` reject inputs exceeding `MAX_*_BYTES` (JSON 10 MiB, TOML/RON 5 MiB). | Yes | `deserialization.rs:10-12,46-84`; tests `deserialization.rs:107-170,312-367` (boundary uses `>`, so exactly-max passes). |
@@ -343,13 +343,13 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 ## 12. Maintenance Notes
 
 **Update this doc when:**
-- Any Active file in §5 changes (especially `path.rs` — the only wired surface).
+- Any Active file in §5 changes (especially the wired surfaces: `path.rs` and the deterministic sandbox in `sandbox.rs`; see §4).
 - A dormant surface becomes wired (e.g. `SecurityPlugin` is registered in a production `App`, or `SecretManager` is integrated into `astraweave-ai`/`astraweave-llm`) — at that point move it from DORMANT to Active and re-run the §4 touchpoint analysis.
 - An S-series finding (S0-1/2/3) is fixed — update §6 traps and §8 anti-invariants.
-- The `astraweave-scripting` declared-but-unused dep is resolved either way.
+- `astraweave-scripting`'s use of `astraweave-security` changes. It uses the sandbox and `safe_under` (`astraweave-scripting/src/lib.rs:23`, `loader.rs:20`, `sim_mod.rs:12-16`).
 
 **Verification process:**
-- Re-run the wired/dormant check: `rg 'safe_under|validate_extension|SecurityPlugin|execute_script_sandboxed|SecretManager|parse_.*_limited' --type rust -g '!*test*' -g '!*bench*' -g '!*example*'`. As of `7c29b8182` this returns only the three path-validation tool sites plus the `aw_secrets` bin.
+- Re-run the wired/dormant check: `rg 'safe_under|validate_extension|SecurityPlugin|execute_script_sandboxed|SecretManager|parse_.*_limited' --type rust -g '!*test*' -g '!*bench*' -g '!*example*'`. As of `9caef930` this matches the definitions in `astraweave-security` (`path.rs`, `lib.rs`, `deserialization.rs`), the `astraweave-secrets` crate (`lib.rs`, `manager.rs`, the `aw_secrets` bin), one fuzz target (`astraweave-asset/fuzz/fuzz_targets/fuzz_asset_path_resolution.rs`), and the files holding the production `safe_under` sites listed in §6. A new file in the results is a new wired surface.
 - Spot-check §2 pipelines against current `path.rs` / `lib.rs`.
 - Stamp the new commit hash and date in the Metadata table after verification.
 
@@ -364,7 +364,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 **Files you'll most likely touch:**
 - [`astraweave-security/src/path.rs`](../../astraweave-security/src/path.rs) — the live surface.
-- Callers: [`tools/aw_editor/src/scene_serialization.rs`](../../tools/aw_editor/src/scene_serialization.rs), [`tools/aw_texture_gen/src/main.rs`](../../tools/aw_texture_gen/src/main.rs), [`tools/aw_demo_builder/src/main.rs`](../../tools/aw_demo_builder/src/main.rs).
+- Callers: the production `safe_under` sites listed in §6 (the `path::safe_under` coexisting-abstractions row), and `into_script_sandbox` at `astraweave-scripting/src/sim_mod.rs:183` and `astraweave-author/src/lib.rs:60`.
 
 **Files you should NOT touch without strong reason:**
 - The `*_tests.rs` and `*_adversarial.rs` files — large, mutation-tuned; changes ripple into mutation/coverage audits (`docs/current/MUTATION_TESTING_AUDIT.md`).
