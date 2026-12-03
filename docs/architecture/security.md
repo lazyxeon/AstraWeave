@@ -382,7 +382,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 ## Revision history
 
-Each date is the America/New_York author date of the commit that set that `doc_version` (some of those commits, such as the pre-squash ones for 1.2 and 1.3, are no longer reachable from `main`), not the day the row text was last edited. Commit dates in Appendix B are UTC committer dates.
+Each date is the America/New_York author date of the commit that made that row's change and set its `doc_version`. For 1.2, 1.3 and 1.4 that commit is a pre-squash one no longer reachable from `main` (`baa4f42a`, `9e82a974`, `8aead7dd`); reachable history reuses the 1.2 and 1.3 strings on 2026-10-15 for other edits. Commit dates in Appendix B are UTC committer dates.
 
 | Version | Date | Notes |
 |---|---|---|
