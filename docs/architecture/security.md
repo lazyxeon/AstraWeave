@@ -158,7 +158,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 - **Two unrelated "signature" surfaces.** `astraweave-security`'s `generate_signature`/`verify_signature` (`lib.rs:408-410,413-415`) are **ed25519** helpers (via `ed25519-dalek`) with **zero production callers**. The networking session-input signing described as "the signature work" is **HMAC-SHA256** and lives entirely in `aw-net-proto` (`SigningKey` / `input_frame_sig_payload`), not here. See [`docs/architecture/net_ecs.md`](net_ecs.md) and [`docs/audits/net_trio_signature_remediation_findings_2026-06.md`](../../docs/audits/net_trio_signature_remediation_findings_2026-06.md). Do not conflate the two; they share no code.
 - **"Secrets" (the crate) vs `SecretValue`.** `astraweave-secrets` is the keyring crate; `SecretValue` is its zeroizing byte-wrapper. Neither is referenced by `astraweave-security`.
-- **`allowed_functions` (sandbox) vs `allowed_domains` (LLM).** Different structs, different fields. `allowed_domains` is defined but never consulted. `execute_script_sandboxed` does not read `allowed_functions`, but `execute_deterministic` and `call_deterministic` do (`sandbox.rs:362`, `:399`; see §6 traps). The gameplay `script_system` never reads it (`astraweave-scripting/src/lib.rs:74-76`, `:245`, `:295`).
+- **`allowed_functions` (sandbox) vs `allowed_domains` (LLM).** Different structs, different fields. `allowed_domains` is defined but never consulted. `execute_script_sandboxed` does not read `allowed_functions`, but `execute_deterministic` and `call_deterministic` do (`sandbox.rs:362`, `:399`; see §6 traps). The gameplay `script_system` never reads it (`astraweave-scripting/src/lib.rs:74-76`, `:245`, `:295`, `:417`).
 
 ---
 
@@ -169,7 +169,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 | Source system | Interface | Data | Notes |
 |---|---|---|---|
 | `astraweave-ecs` | `Plugin` trait, `App::add_system_known_stage`, `World::insert_resource`, `World::entities_with::<CAntiCheat>` | resources + systems | Only exercised by `SecurityPlugin` (dormant); `lib.rs:17,130-175`. |
-| `rhai` | `rhai::Engine`, `Scope`, `Dynamic`, `compile`/`eval_ast_with_scope`/`call_fn`/`run_ast_with_scope` | script source + context vars | Wired engine: `sandbox.rs:263-305` (`SandboxEngine::build`). There are three wired entry points:<br>- `execute_deterministic`: `compile` + `eval_ast_with_scope` at `sandbox.rs:384-389`.<br>- `call_deterministic`: `sandbox.rs:415-421`, used by `astraweave-author/src/lib.rs:61`.<br>- The gameplay `script_system` (`astraweave-scripting/src/lib.rs:245`, `:295`), which runs the engine from `into_engine()` (`lib.rs:74-76`) and never reads `allowed_functions`. Its callable surface is the packages `build` registers (`sandbox.rs:285-290`) plus the host functions and types `register_api` adds (`astraweave-scripting/src/api.rs:162`). That set isn't limited by the capability map. The module guard at `sandbox.rs:381` runs only inside `execute_deterministic`; `build` sets `max_modules` to 0 at `:275`.<br><br>The dormant async helper is `lib.rs:371-405`. |
+| `rhai` | `rhai::Engine`, `Scope`, `Dynamic`, `compile`/`eval_ast_with_scope`/`call_fn`/`run_ast_with_scope` | script source + context vars | Wired engine: `sandbox.rs:263-305` (`SandboxEngine::build`). There are three wired entry points:<br>- `execute_deterministic`: `compile` + `eval_ast_with_scope` at `sandbox.rs:384-389`.<br>- `call_deterministic`: `sandbox.rs:415-421`, used by `astraweave-author/src/lib.rs:61`.<br>- The gameplay `script_system` (`astraweave-scripting/src/lib.rs:194`) runs scripts two ways: `:245`/`:295` per tick, and event callbacks through `call_fn` at `:417`. Neither path puts `PhysicsProxy` or `NavMeshProxy` in the script scope (`lib.rs:193`). `script_system_rejects_physics_and_nav_proxies` (`lib.rs:1031`) enforces this for the per-tick path only; the callback path is unenforced (#804). It runs the engine from `into_engine()` (`lib.rs:74-76`) and never reads `allowed_functions`. Its callable surface is the packages `build` registers (`sandbox.rs:285-290`) plus the host functions and types `register_api` adds (`astraweave-scripting/src/api.rs:162`). That set isn't limited by the capability map. The module guard at `sandbox.rs:381` runs only inside `execute_deterministic`; `build` sets `max_modules` to 0 at `:275`.<br><br>The dormant async helper is `lib.rs:371-405`. |
 | `ed25519-dalek`, `sha2`, `hex`, `rand` | `SigningKey`/`VerifyingKey`, `Sha256` | crypto primitives | `ed25519-dalek` is used only by the dormant helpers at `lib.rs:408-422` (no production caller; callers are in-crate tests). `sha2`, `hex` and `rand` are also used on the wired sandbox path: `sha256_bytes` (`sandbox.rs:492-493`), `sha256_hex` (`sandbox.rs:499-500`), and the `rand::Rng` import at `sandbox.rs:16` for `roll_i64` (`sandbox.rs:442-443`). |
 | `keyring` (v3.6) | `keyring::Entry::new`/`get_password`/`set_password`/`delete_credential` | OS credential store under service `"astraweave.secrets"` | `keyring_backend.rs`. |
 | `serde_json` / `toml` / `ron` | `from_reader` / `from_str` | config bytes | Deserialization limiters; `deserialization.rs:45-84`. |
@@ -233,7 +233,7 @@ There is no single pipeline. The system is a set of independent utility surfaces
 
 - **Trap: `execute_script_sandboxed` still does not read `allowed_functions`.**
   - **Why it's confusing:** `ScriptSandbox.allowed_functions` looks like it gates every executor.
-  - **What's actually true:** `sandbox::execute_deterministic` refuses an empty map, and `call_deterministic` requires the entry-point name to be in it. The gameplay `script_system` runs the engine from `into_engine()` and never reads the map (`astraweave-scripting/src/lib.rs:74-76`, `:245`, `:295`). `execute_script_sandboxed` (`lib.rs`) still compiles and evals whatever the engine contains, under a tokio timeout. Production sim and author paths do not call that async helper. `SecurityPlugin` still constructs an empty allowlist. S0-3 remains open for the async helper.
+  - **What's actually true:** `sandbox::execute_deterministic` refuses an empty map, and `call_deterministic` requires the entry-point name to be in it. The gameplay `script_system` runs the engine from `into_engine()` and never reads the map (`astraweave-scripting/src/lib.rs:74-76`, `:245`, `:295`, `:417`). `execute_script_sandboxed` (`lib.rs`) still compiles and evals whatever the engine contains, under a tokio timeout. Production sim and author paths do not call that async helper. `SecurityPlugin` still constructs an empty allowlist. S0-3 remains open for the async helper.
 
 - **Trap: `sanitize_llm_prompt` does not sanitize.**
   - **Why it's confusing:** The name and `enable_content_filtering` flag imply prompt-injection defense.
@@ -361,7 +361,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 **If you're working on this system, remember:**
 1. **Wired at runtime: `path::safe_under` / `validate_extension` and the deterministic sandbox** (`SandboxEngine`, `execute_deterministic`, `call_deterministic`, `into_script_sandbox`, `into_engine`; see §4). Everything else is tested-but-unwired (in-design) or dormant scaffolding. Don't assume anti-cheat, secrets, or signature code runs at runtime — grep for callers first.
-2. **The async sandbox helper doesn't sandbox functions, and the LLM "sanitizer" doesn't sanitize.** `execute_script_sandboxed` never consults `allowed_functions` (S0-3). Two deterministic entry points read it: `execute_deterministic` (`sandbox.rs:362`) rejects an empty allowlist without checking names, and `call_deterministic` (`sandbox.rs:399`) rejects an entry-point name not on it. Neither checks functions that the script calls, and the gameplay `script_system` never reads `allowed_functions` (`astraweave-scripting/src/lib.rs:74-76`, `:245`, `:295`). `sanitize_llm_prompt` prefixes `SAFE:` instead of blocking. Treat these as known-incomplete (hardening plan + S-series).
+2. **The async sandbox helper doesn't sandbox functions, and the LLM "sanitizer" doesn't sanitize.** `execute_script_sandboxed` never consults `allowed_functions` (S0-3). Two deterministic entry points read it: `execute_deterministic` (`sandbox.rs:362`) rejects an empty allowlist without checking names, and `call_deterministic` (`sandbox.rs:399`) rejects an entry-point name not on it. Neither checks functions that the script calls, and the gameplay `script_system` never reads `allowed_functions` (`astraweave-scripting/src/lib.rs:74-76`, `:245`, `:295`, `:417`). `sanitize_llm_prompt` prefixes `SAFE:` instead of blocking. Treat these as known-incomplete (hardening plan + S-series).
 3. **Two different "signature" systems exist.** ed25519 here (dormant) vs HMAC-SHA256 in `aw-net-proto` (wired). They share no code; don't merge them.
 
 **Files you'll most likely touch:**
@@ -382,14 +382,16 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 ## Revision history
 
+Version dates are the local (ET) day of the doc edit; commit dates in Appendix B are UTC.
+
 | Version | Date | Notes |
 |---|---|---|
+| 1.1 | 2026-06-25 | Prior verification (stamp `7c29b8182`, no longer resolvable in current history). Path validation wired; other surfaces dormant. |
 | 1.2 | 2026-10-14 | WS-MOD. Deterministic sandbox, mod manifests, and the reload queue are wired. Async `execute_script_sandboxed` remains unconsulted for the allowlist. |
 | 1.3 | 2026-10-14 | `load_mod_dir` script map keys are the relative manifest paths. |
-| 1.5 | 2026-10-15 | Rebase onto `adc8ade2`. `default_allowed_llm_domains` is `localhost` only, and `SecurityPlugin::build` uses it. |
 | 1.4 | 2026-10-15 | `queue_weave` on capability `Weave`. `MOD_COMMAND_API_VERSION` is 2. `max_weaves` defaults to 64 and is not a terrain-edit spend. |
+| 1.5 | 2026-10-15 | Rebase onto `adc8ade2`. `default_allowed_llm_domains` is `localhost` only, and `SecurityPlugin::build` uses it. |
 | 1.6 | 2026-10-15 | `aw_asset_cli` rejects glTF buffer and image file URIs that fail `safe_under` before `gltf::import`. |
-| 1.1 | 2026-06-25 | Prior verification (stamp `7c29b8182`, no longer resolvable in current history). Path validation wired; other surfaces dormant. |
 
 ## Appendix B: Historical context
 
