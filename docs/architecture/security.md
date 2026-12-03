@@ -382,7 +382,7 @@ Performance is largely irrelevant for the wired surface (path validation runs at
 
 ## Revision history
 
-Version dates are the local (ET) day of the doc edit; commit dates in Appendix B are UTC.
+Each date is the America/New_York author date of the commit that set that `doc_version` (some of those commits, such as the pre-squash ones for 1.2 and 1.3, are no longer reachable from `main`), not the day the row text was last edited. Commit dates in Appendix B are UTC committer dates.
 
 | Version | Date | Notes |
 |---|---|---|
