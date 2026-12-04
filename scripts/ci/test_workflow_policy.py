@@ -191,6 +191,134 @@ def nightly_failure_watched_workflows(text: str) -> list[str]:
     return watched
 
 
+def _nightly_failure_script(text: str) -> str:
+    marker = "\n          script: |\n"
+    start = text.find(marker)
+    if start < 0:
+        raise AssertionError("nightly-failure-issue.yml is missing its script")
+    lines: list[str] = []
+    for line in text[start + len(marker) :].splitlines():
+        if line.startswith("            "):
+            lines.append(line[12:])
+            continue
+        if line == "":
+            lines.append("")
+            continue
+        break
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _nightly_failure_sweep_failures(text: str) -> list[str]:
+    """Run the sweep helpers under node. Returns failure messages."""
+    node = shutil.which("node")
+    if node is None:
+        return ["node is not on PATH"]
+    script = _nightly_failure_script(text)
+    start = script.find("const WATCHED_WORKFLOWS")
+    end = script.find("async function listRuns")
+    if start < 0 or end < 0:
+        return ["sweep helpers missing from nightly-failure-issue.yml"]
+    chunk = script[start:end].replace(
+        "const repoFullName = `${context.repo.owner}/${context.repo.repo}`;",
+        'const repoFullName = "lazyxeon/AstraWeave";',
+    )
+    harness = chunk + r"""
+const failures = [];
+const check = (cond, msg) => {
+  if (!cond) failures.push(msg);
+};
+const url = "https://github.com/lazyxeon/AstraWeave/actions/runs/46218968412";
+check(textHasRunUrl("- Run: " + url, url), "url in body");
+check(textHasRunUrl("note\n" + url + "\n", url), "url in comment");
+check(!textHasRunUrl("- Run: " + url + "9", url), "longer run id is not this url");
+check(textHasRunUrl(url + "9\n" + url, url), "real url after a longer id");
+check(!textHasRunUrl("", url), "empty text");
+check(!textHasRunUrl("no url here", url), "absent");
+
+const sinceMs = Date.parse("2026-11-29T00:00:00Z");
+const codeql = {
+  conclusion: "startup_failure",
+  name: "CodeQL Analysis",
+  event: "schedule",
+  head_branch: "main",
+  created_at: "2026-11-29T03:08:10Z",
+  head_repository: { full_name: "lazyxeon/AstraWeave" },
+};
+check(isSweepCandidate(codeql, sinceMs), "codeql schedule startup_failure");
+check(
+  isSweepCandidate(
+    { ...codeql, name: "Kani Formal Verification", created_at: "2026-11-29T03:09:19Z" },
+    sinceMs,
+  ),
+  "kani",
+);
+check(
+  isSweepCandidate(
+    { ...codeql, name: "Sanitizers", created_at: "2026-11-29T03:02:44Z" },
+    sinceMs,
+  ),
+  "sanitizers",
+);
+check(!isSweepCandidate({ ...codeql, conclusion: "failure" }, sinceMs), "plain failure");
+check(!isSweepCandidate({ ...codeql, conclusion: "timed_out" }, sinceMs), "timed_out");
+check(
+  !isSweepCandidate({ ...codeql, name: "Nightly Failure Issue" }, sinceMs),
+  "unwatched name",
+);
+check(!isSweepCandidate({ ...codeql, event: "pull_request" }, sinceMs), "pull_request");
+check(isSweepCandidate({ ...codeql, event: "push" }, sinceMs), "main push");
+check(
+  isSweepCandidate({ ...codeql, event: "workflow_dispatch" }, sinceMs),
+  "main dispatch",
+);
+check(
+  !isSweepCandidate({ ...codeql, event: "push", head_branch: "feature" }, sinceMs),
+  "push off main",
+);
+check(
+  isSweepCandidate({ ...codeql, head_branch: "feature" }, sinceMs),
+  "schedule does not also require main",
+);
+check(
+  !isSweepCandidate(
+    { ...codeql, head_repository: { full_name: "other/fork" } },
+    sinceMs,
+  ),
+  "fork",
+);
+check(
+  isSweepCandidate({ ...codeql, head_repository: null }, sinceMs),
+  "missing head repository",
+);
+check(
+  !isSweepCandidate({ ...codeql, created_at: "2026-11-28T23:59:59Z" }, sinceMs),
+  "before window",
+);
+check(
+  isSweepCandidate({ ...codeql, created_at: "2026-11-29T00:00:00Z" }, sinceMs),
+  "window start",
+);
+check(!isSweepCandidate({ ...codeql, created_at: "" }, sinceMs), "missing created_at");
+if (failures.length) {
+  console.error(failures.join("\n"));
+  process.exit(1);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "sweep-check.mjs"
+        path.write_text(harness, encoding="utf-8")
+        result = subprocess.run(
+            [node, str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if result.returncode == 0:
+        return []
+    detail = (result.stdout + result.stderr).strip()
+    return [detail or f"node exited {result.returncode}"]
+
+
 def has_pull_request(text: str) -> bool:
     # Quoted "on" (scorecard) and bare on: both count.
     in_on = False
@@ -791,11 +919,15 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_nightly_failure_issue_serializes_per_upstream_run(self) -> None:
         text = (WORKFLOWS / "nightly-failure-issue.yml").read_text(encoding="utf-8")
+        # workflow_run stays keyed by the upstream run id. schedule and
+        # workflow_dispatch have no workflow_run id and use the sweep group,
+        # so a sweep cannot cancel a per-run report.
         self.assertIn(
-            "group: ${{ github.workflow }}-${{ github.event.workflow_run.id }}",
+            "group: ${{ github.workflow }}-${{ github.event.workflow_run.id || 'sweep' }}",
             text,
         )
         self.assertIn("cancel-in-progress: false", text)
+        self.assertNotIn("cancel-in-progress: true", text)
         self.assertNotIn("group: ${{ github.workflow }}-${{ github.ref }}", text)
 
     def test_nightly_failure_issue_watched_names_match_workflows(self) -> None:
@@ -820,6 +952,36 @@ class WorkflowPolicyTest(unittest.TestCase):
             "       github.event.workflow_run.head_branch == 'main')",
             text,
         )
+
+    def test_nightly_failure_issue_sweeps_startup_failure(self) -> None:
+        text = (WORKFLOWS / "nightly-failure-issue.yml").read_text(encoding="utf-8")
+        self.assertIn('cron: "17 13 * * *"', text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("github.event_name == 'schedule'", text)
+        self.assertIn("github.event_name == 'workflow_dispatch'", text)
+        self.assertIn("github.event.workflow_run.conclusion == 'failure'", text)
+        self.assertIn("github.event.workflow_run.conclusion == 'startup_failure'", text)
+        self.assertIn("github.event.workflow_run.conclusion == 'timed_out'", text)
+        self.assertEqual(text.count("async function reportRun(run)"), 1)
+        self.assertEqual(text.count("await reportRun("), 2)
+        self.assertIn("listWorkflowRunsForRepo", text)
+        self.assertIn("listComments", text)
+        self.assertIn("textHasRunUrl", text)
+        self.assertIn("SWEEP_LOOKBACK_MS = 26 * 60 * 60 * 1000", text)
+        self.assertIn('return await listRuns("startup_failure", sinceIso);', text)
+        perms = text.split("permissions:", 1)[1].split("\njobs:", 1)[0]
+        self.assertIn("contents: read", perms)
+        self.assertIn("issues: write", perms)
+        self.assertIn("actions: read", perms)
+        for forbidden in ("contents: write", "actions: write", "pull-requests:", "id-token:"):
+            self.assertNotIn(forbidden, perms)
+        watched = nightly_failure_watched_workflows(text)
+        script_names = re.findall(
+            r'"([^"]+)"',
+            text.split("const WATCHED_WORKFLOWS = new Set([", 1)[1].split("]);", 1)[0],
+        )
+        self.assertEqual(script_names, watched)
+        self.assertEqual(_nightly_failure_sweep_failures(text), [])
 
     def test_one_off_replay_workflows_stay_removed(self) -> None:
         for name in (
