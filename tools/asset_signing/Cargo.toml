@@ -10,7 +10,9 @@ ed25519-dalek = { workspace = true, features = ["rand_core"] }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 rand = "0.8"
-keyring = "3.6"
+# OS stores only: Credential Manager, Keychain, and Linux keyutils plus
+# secret-service. crypto-rust encrypts the secret-service bus. No file store.
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
 base64 = "0.22"
 
 [dev-dependencies]
