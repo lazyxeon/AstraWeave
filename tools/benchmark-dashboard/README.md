@@ -1,6 +1,6 @@
 # AstraWeave Benchmark Dashboard
 
-**Live Dashboard**: https://lazyxeon.github.io/AstraWeave/ *(once deployed)*
+**Live Dashboard**: https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
 
 Interactive performance telemetry dashboard for the AstraWeave AI-native game engine. Visualizes 30-day benchmark trends, detects regressions, and provides historical performance analysis.
 
@@ -10,8 +10,8 @@ Interactive performance telemetry dashboard for the AstraWeave AI-native game en
 
 ### 📊 Interactive Visualizations
 - **D3.js Line Charts**: Smooth, interactive trend lines for all benchmarks
-- **System Filtering**: Filter by ECS, AI, Physics, Terrain, Input systems
-- **Time Range Selection**: 7, 14, 30, or 60-day views
+- **System Filtering**: All Systems, plus ECS Core, AI & Intelligence, Physics & Navigation, Rendering, Math & SIMD, Terrain & World Gen, Networking, Persistence, Input, Audio, Animation, UI & Widgets, and Tools & SDK
+- **Time Range Selection**: 7, 14, 30, or 60 days, or All Time (the selected default)
 - **Drill-Down Views**: Select specific benchmarks for detailed analysis
 
 ### 🎯 Performance Metrics
@@ -91,7 +91,7 @@ python -m http.server 8000
 # http://localhost:8000/tools/benchmark-dashboard/
 ```
 
-**Note**: The dashboard must be served from the repository root to access data files via relative paths. Serving from `tools/benchmark-dashboard/` will cause a 404 error when loading benchmark data.
+**Note**: `DATA_SOURCES[0]` is the relative path `benchmark-data/history.jsonl`. Serving `tools/benchmark-dashboard/` loads that file. Serving the repository root and opening `/tools/benchmark-dashboard/` loads it too.
 
 ### 4. Validate Thresholds
 
@@ -179,7 +179,7 @@ Each line in `history.jsonl` is a JSON object with the following fields:
 
 The `.github/workflows/benchmark-dashboard.yml` workflow runs nightly to:
 
-1. **Run Benchmarks**: Execute core benchmark suite (30 min timeout)
+1. **Run Benchmarks**: Execute the core benchmark suite. The job `timeout-minutes` is 120. A step comment says "limit to 30 min"; that comment is not the job timeout.
 2. **Export JSONL**: Convert Criterion data to time-series format
 3. **Check Thresholds**: Validate against `benchmark_thresholds.json`
 4. **Deploy Dashboard**: Publish to GitHub Pages (gh-pages branch)
@@ -200,8 +200,8 @@ gh workflow run benchmark-dashboard.yml
 
 ### Filters
 
-- **System**: Filter by crate category (ECS, AI, Physics, Terrain, Input)
-- **Time Range**: Select 7, 14, 30, or 60-day window
+- **System**: All Systems, or one of ECS Core, AI & Intelligence, Physics & Navigation, Rendering, Math & SIMD, Terrain & World Gen, Networking, Persistence, Input, Audio, Animation, UI & Widgets, and Tools & SDK
+- **Time Range**: 7, 14, 30, or 60 days, or All Time (selected by default)
 - **Benchmark**: Choose specific benchmark or "All Benchmarks"
 
 ### Summary Cards
@@ -237,7 +237,7 @@ When a benchmark exceeds its threshold (defined in `.github/benchmark_thresholds
 .\scripts\check_benchmark_thresholds.ps1 -ShowDetails
 
 # 2. Check dashboard for trends
-# Open https://lazyxeon.github.io/AstraWeave/
+# Open https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
 
 # 3. Run local benchmarks to reproduce
 cargo bench -p <crate> --bench <benchmark_name>
@@ -318,7 +318,7 @@ Edit `tools/benchmark-dashboard/dashboard.js` to:
 
 ### Issue: "Failed to load ../../target/benchmark-data/history.jsonl"
 
-**Root Cause**: Dashboard is being served from the wrong directory or data file doesn't exist.
+**Root Cause**: `benchmark-data/history.jsonl` is missing from the directory that is serving the page.
 
 **Solutions**:
 
@@ -329,9 +329,9 @@ Edit `tools/benchmark-dashboard/dashboard.js` to:
    python -m http.server 8000
    # Then open: http://localhost:8000/tools/benchmark-dashboard/
    
-   # INCORRECT - serving from dashboard directory will fail
-   cd tools/benchmark-dashboard  # ❌ Don't do this
-   python -m http.server 8000     # ❌ Data won't be accessible
+   # Also valid: the data path is relative to this directory
+   cd tools/benchmark-dashboard
+   python -m http.server 8000
    ```
 
 2. **Generate benchmark data**:
@@ -457,7 +457,7 @@ cargo bench -p astraweave-behavior --bench goap_planning
 
 ## Resources
 
-- **Live Dashboard**: https://lazyxeon.github.io/AstraWeave/
+- **Live Dashboard**: https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
 - **Threshold Config**: `.github/benchmark_thresholds.json`
 - **CI Workflow**: `.github/workflows/benchmark-dashboard.yml`
 - **Export Script**: `scripts/export_benchmark_jsonl.ps1`

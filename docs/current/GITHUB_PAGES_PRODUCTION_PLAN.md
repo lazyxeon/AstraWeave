@@ -10,10 +10,10 @@
 
 AstraWeave has a **documentation foundation** with 1,078+ files and 2M+ words of content, but the GitHub Pages deployment requires significant infrastructure improvements to achieve production-grade quality. This plan addresses:
 
-- **CRITICAL**: Deployment conflict between two workflows that destroys content
+- **Publishing**: `docs.yml`, `benchmark-dashboard.yml`, and `benchmark_alert.yml` each publish with `peaceiris/actions-gh-pages@v4` and `keep_files`. None sets `force_orphan`. The book, `dashboard/benchmark_dashboard/`, and `dashboard/benchmark_data/` are separate directories.
 - **Content Gaps**: 40-50% of mdBook pages are stubs
 - **Missing Features**: 12/12 production-grade features not implemented
-- **Infrastructure**: Zero mdBook plugins installed (vanilla configuration)
+- **Infrastructure**: `book.toml` enables `mdbook-mermaid`, and `docs.yml` installs it
 
 **Current Grade**: D+ (Functional but fragile)  
 **Target Grade**: A (Production-ready, best-in-class)  
@@ -23,35 +23,38 @@ AstraWeave has a **documentation foundation** with 1,078+ files and 2M+ words of
 
 ## Current State Analysis
 
+The rows below are the tree at this head, not the 2026-01-02 inventory.
+
 ### What We Have
 
 | Component | Status | Notes |
 |-----------|--------|-------|
 | **mdBook Framework** | Working | docs/book.toml configured |
-| **54 Source Pages** | docs/src/ | SUMMARY.md navigation |
+| **78 Source Pages** | docs/src/ | SUMMARY.md navigation |
 | **Benchmark Dashboard** | Working | tools/benchmark-dashboard/ |
 | **Cargo Doc Integration** | Partial | 5 core crates documented |
-| **GitHub Actions** | 2 Workflows | docs.yml + benchmark-dashboard.yml |
+| **GitHub Actions** | 3 Workflows | docs.yml, benchmark-dashboard.yml, and benchmark_alert.yml publish to gh-pages |
 | **gh-pages Branch** | Exists | Active deployment target |
 
 ### Critical Issues Identified
 
 | ID | Issue | Severity | Impact |
 |----|-------|----------|--------|
-| **C-001** | Two different deployment actions CONFLICT | CRITICAL | Last writer wins; docs or dashboard destroyed |
-| **C-002** | No `.nojekyll` file | HIGH | GitHub may break asset paths |
+| **C-001** | Resolved at this head: three `peaceiris/actions-gh-pages@v4` publishes, no `force_orphan` | — | Book, dashboard UI, and benchmark data use separate directories |
+| **C-002** | Resolved at this head: `docs.yml` runs `touch book/.nojekyll` | — | Jekyll processing stays off |
 | **C-003** | 5 broken external links (Veilweaver) | HIGH | 404 errors in navigation |
-| **C-004** | 20+ stub pages (<50 bytes) | HIGH | Poor user experience |
-| **C-005** | No mdBook plugins installed | MEDIUM | Missing diagrams, callouts, link checking |
+| **C-004** | 4 pages under 50 bytes, all under `docs/src/core-systems/ai/` | HIGH | Poor user experience |
+| **C-005** | `mdbook-mermaid` is enabled | MEDIUM | Callouts and link checking are still unset |
 
 ### Content Completeness
 
 ```
 Current Content Status:
 
-Complete Pages (>100 lines):    ~10 pages  (18%)
-Partial Pages (50-100 lines):   ~15 pages  (28%)  
-Stub Pages (<50 bytes):         ~29 pages  (54%)
+Complete Pages (>100 lines):    52 pages
+Partial Pages (50-100 lines):   18 pages
+Stub Pages (<50 bytes):         4 pages
+Other pages:                    4 pages
 
 Highest Quality:
 - architecture/overview.md (386 lines)
@@ -60,13 +63,19 @@ Highest Quality:
 - getting-started/quick-start.md (114 lines)
 - examples/index.md (317 lines)
 
-Critical Stubs (All Core Systems):
-- core-systems/audio.md (9 bytes)
-- core-systems/physics.md (11 bytes)
-- core-systems/rendering.md (13 bytes)
-- core-systems/navigation.md (14 bytes)
-- core-systems/networking.md (14 bytes)
-- core-systems/input.md (16 bytes)
+Core system pages at this head (not stubs):
+- core-systems/audio.md (4604 bytes)
+- core-systems/physics.md (6176 bytes)
+- core-systems/rendering.md (17456 bytes)
+- core-systems/navigation.md (16319 bytes)
+- core-systems/networking.md (4771 bytes)
+- core-systems/input.md (4512 bytes)
+
+Pages under 50 bytes:
+- core-systems/ai/behavior-trees.md (17 bytes)
+- core-systems/ai/planning.md (17 bytes)
+- core-systems/ai/perception.md (17 bytes)
+- core-systems/ai/tools.md (15 bytes)
 - All dev/*.md pages (stubs)
 ```
 
@@ -112,7 +121,7 @@ Critical Stubs (All Core Systems):
     user_email: 'github-actions[bot]@users.noreply.github.com'
 ```
 
-`docs.yml` must not copy `docs/archive/benchmark_dashboard` onto the book dashboard. `assert_docs_no_archive_benchmark_dashboard_copy` reads `working-directory` from the step, then the job `defaults.run`, then the workflow `defaults.run`. It strips a `github.workspace` expression and the `$GITHUB_WORKSPACE`, `${GITHUB_WORKSPACE}`, and `GITHUB_WORKSPACE` prefixes from that directory and from shell words. `cd` and `pushd` use the second word. An option in the `pushd` word is not a directory. `popd` pops the directory stack and does not read a directory word. A directory change before a newline or `;` replaces the directory for later commands. A directory change before `||`, or before `&&` when another command follows, keeps the earlier directory beside the new one, including when the next command is flush against `&&` or `||`. A command after `&&` or `||`, including an assignment-only command, may not run, so the earlier state is kept beside the new one. A directory change before a single `|` or a single `&` does not apply. `set +e`, `set "+e"`, `set +o errexit`, and `set -o errexit` change errexit, including when the option word is quoted. An assignment, `builtin`, or `command` prefix may stand in front of `set`. A `set` inside an `if` compound or after `&&` or `||` keeps the earlier errexit beside the new one. `set +e` keeps the earlier directory beside a later `cd` or `pushd` until `set -e`. The shell template is read from the step, then the job `defaults.run`, then the workflow `defaults.run`. An unset shell starts with errexit on. A bash, sh, or dash template starts with errexit on only when it passes `-e` or `-o errexit`. `bash {0}` starts with errexit off. Words after `{0}` are script arguments and do not change errexit. `shopt -u -o errexit` and `shopt -uo errexit` turn errexit off, and `shopt -s -o errexit` turns it on. A redirection operator that contains `&` or `|` is not a command separator. A function body runs when that function is called, and the call binds the function's arguments. `cd -` uses the previous directory, including the workspace root. Distinct previous directories stay in their states. An `OLDPWD` assignment sets that directory when the value is not empty. An empty value does not name the workspace root, and `cd -` stays in the current directory. A `cd` stores the previous directory in `OLDPWD`, and a later `cd` of that parameter uses it. `cd` with no operand uses `HOME` when `HOME` is set. `~`, `~-`, and `~+` expand as a `cd` operand or a path prefix, including a slash after the tilde. `pushd +N` rotates the directory stack. `CDPATH` is searched for a `cd` operand with no slash, including a `CDPATH` prefix assignment on that `cd`. A workspace prefix in that value is resolved from the workspace root. A stored variable in a directory word is expanded, including when the word is quoted, when the value holds a parameter, and when more text follows the parameter in the word. A single-quoted assignment value is not expanded, and a workspace prefix inside that value is not stripped. A `$GITHUB_WORKSPACE`, `${GITHUB_WORKSPACE}`, or `GITHUB_WORKSPACE` prefix is resolved from the workspace root. A run block that contains an unmodeled construct is rejected. The constructs are found on parsed command words after quote removal, ANSI-C `$'...'` decoding, locale `$"..."` quotes, and empty-quote joins. Those quote forms are also decoded on operand words before the path is resolved. Compound keywords `if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `for`, `while`, `until`, `case`, `esac`, `in`, `!`, `{`, and `}` are not commands. They are: a command name that is not a plain literal (`command-word`); `eval`; `trap`; `alias`; `source` (`.` or `source`); an unquoted glob character (`*`, `?`, or `[`); an unquoted backslash, and a hex, octal, or unicode `\u` or `\U` escape inside an ANSI-C quote; `set --`; brace expansion; a subshell, including a function body written as parentheses; `exec` or `env` (`wrapper`); `command` or `builtin` followed by an option other than `-v` or `-V` (`command-option`); `cd -P`, `cd --`, or another `cd` option (`cd-option`); `printf`, `read`, `mapfile`, `readarray`, `declare`, `typeset`, `local`, `readonly`, `export`, or `getopts` (`binding`); an `IFS` assignment or an `IFS` append; a here-string; a process substitution; `bash`, `sh`, or `dash` with `-c` or a non-literal argument (`shell-c`); a for-loop variable binding (`for-binding`); a case statement (`case`); a coproc prefix (`coproc`); and a tilde form other than `~`, `~-`, `~+`, or a slash after one of those (`tilde`). Call depth over the cap is rejected the same way. A row in `scripts/ci/pages_unmodeled_allowlist.txt` exempts one step only while the sha256 of that step's run text equals the digest in the row. The columns are the workflow path, the job key, the step name, and the digest. The exemption skips the unmodeled-construct rejection and the call-depth rejection. An edit voids the exemption. A copy the checker models is still reported. The entries are `docs.yml` `build-and-deploy` Build API documentation, `docs.yml` `build-and-deploy` Check for broken links, `benchmark-dashboard.yml` `benchmark-and-deploy` Prepare Dashboard Assets, and `benchmark-dashboard.yml` `benchmark-and-deploy` Verify deployed assets. The errexit scan, the paren scan, the backtick scan, the shell word scan, and the shell template scan raise if the index does not advance. The shell scan raises if its index does not advance. A quoted `if`, `elif`, `then`, `else`, or `fi` is not a reserved word. A relative word is joined onto the current directory. A word that begins with `/` is resolved from the workspace root. A quoted metacharacter stays literal. More than one match fails that directory change and keeps earlier copies. While errexit is on, later commands in that state do not run. Distinct shell states are capped at 32, and passing that cap raises. 32 states do not raise. 33 states raise. A quoted literal expression scan raises if its index does not advance. A blank or non-string `working-directory` is ignored. A source that is `docs/archive/benchmark_dashboard`, a file under it, or an ancestor (`docs/archive`, `docs`) counts when the other path is the book dashboard. The copy command is `cp`, `mv`, or `rsync`, matched by basename. A leading `command` or `builtin` word is skipped before `cd`, `pushd`, `popd`, and a copy, including when that word is quoted. A leading `{` group token is skipped the same way. A leading redirection is skipped the same way, including a file-descriptor redirection and more than one redirection. A leading `if`, `elif`, `then`, `else`, `fi`, `do`, `done`, `for`, `while`, `until`, `case`, `esac`, `in`, `!`, or a brace-group token is skipped when the word is unquoted, so a copy or directory change after `then` or `do` is read, including when it shares the command with `then` or `else`. A `cd`, `pushd`, `popd`, or assignment-only command inside an `if` compound is kept together with the state from before that command. A later copy is checked against each of those states. An unconditional `cd`, `pushd`, `popd`, or assignment still replaces the state. That scan raises if its index does not advance. `command` followed by an option is left in place. A leading `NAME=value` is skipped. An assignment-only command expands a workspace prefix and a stored parameter in the value, then stores it when no unexpanded `$name` and no backtick remain. A single-quoted dollar is stored escaped. `+=` appends to the stored value. A single-quoted dollar stays escaped in a later ordinary word. `eval` of a parameter, and a trap body taken from a parameter, parse that value again, so a modeled copy on an exempt step is still reported. A later copy word that is `$name`, `${name}`, `$n`, or `${n}` uses it, including a one-character name and more text in the same word. The assignment scan raises if its index does not advance. `cp` and `mv` contribute a `--target-directory=` or `--target=` value. `echo`, or `echo -n`, of one literal path is reduced when `$(...)` or backticks are the whole word. The check reads one step at a time.
+`docs.yml` must not copy `docs/archive/benchmark_dashboard` onto the book dashboard. `assert_docs_no_archive_benchmark_dashboard_copy` reads `working-directory` from the step, then the job `defaults.run`, then the workflow `defaults.run`. It strips a `github.workspace` expression and the `$GITHUB_WORKSPACE`, `${GITHUB_WORKSPACE}`, and `GITHUB_WORKSPACE` prefixes from that directory and from shell words. `cd` and `pushd` use the second word. An option in the `pushd` word is not a directory. `popd` pops the directory stack and does not read a directory word. A directory change before a newline or `;` replaces the directory for later commands. A directory change before `||`, or before `&&` when another command follows, keeps the earlier directory beside the new one, including when the next command is flush against `&&` or `||`. A command after `&&` or `||`, including an assignment-only command, may not run, so the earlier state is kept beside the new one. A directory change before a single `|` or a single `&` does not apply. `set +e`, `set "+e"`, `set +o errexit`, and `set -o errexit` change errexit, including when the option word is quoted. An assignment, `builtin`, or `command` prefix may stand in front of `set`. A `set` inside an `if` compound or after `&&` or `||` keeps the earlier errexit beside the new one. `set +e` keeps the earlier directory beside a later `cd` or `pushd` until `set -e`. The shell template is read from the step, then the job `defaults.run`, then the workflow `defaults.run`. An unset shell starts with errexit on. A bash, sh, or dash template starts with errexit on only when it passes `-e` or `-o errexit`. `bash {0}` starts with errexit off. Words after `{0}` are script arguments and do not change errexit. `shopt -u -o errexit` and `shopt -uo errexit` turn errexit off, and `shopt -s -o errexit` turns it on. A redirection operator that contains `&` or `|` is not a command separator. A function body runs when that function is called, and the call binds the function's arguments. `cd -` uses the previous directory, including the workspace root. Distinct previous directories stay in their states. An `OLDPWD` assignment sets that directory when the value is not empty. An empty value does not name the workspace root, and `cd -` stays in the current directory. A `cd` stores the previous directory in `OLDPWD`, and a later `cd` of that parameter uses it. `cd` with no operand uses `HOME` when `HOME` is set. `~`, `~-`, and `~+` expand when an unquoted assignment is stored, and on an unquoted `cd` operand or an unquoted copy operand, including a slash after the tilde. A quoted tilde stays literal. A tilde that came from a parameter stays literal. `pushd +N` rotates the directory stack. `CDPATH` is searched for a `cd` operand with no slash, including a `CDPATH` prefix assignment on that `cd`. A workspace prefix in that value is resolved from the workspace root. A stored variable in a directory word is expanded, including when the word is quoted, when the value holds a parameter, and when more text follows the parameter in the word. A single-quoted assignment value is not expanded, and a workspace prefix inside that value is not stripped. A `$GITHUB_WORKSPACE`, `${GITHUB_WORKSPACE}`, or `GITHUB_WORKSPACE` prefix is resolved from the workspace root. A run block that contains an unmodeled construct is rejected. The constructs are found on parsed command words after quote removal, ANSI-C `$'...'` decoding, locale `$"..."` quotes, and empty-quote joins. Those quote forms are also decoded on operand words before the path is resolved. Locale quotes use double-quote escapes and keep a backslash bash keeps. A decoded ANSI-C backslash stays in the path word, and a quoted trailing space or tab stays on that word. Compound keywords `if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `for`, `while`, `until`, `case`, `esac`, `in`, `!`, `{`, and `}` are not commands. They are: a command name that is not a plain literal (`command-word`); `eval`; `trap`; `alias`; `source` (`.` or `source`); an unquoted glob character (`*`, `?`, or `[`); an unquoted backslash, and a hex, octal, or unicode `\u` or `\U` escape inside an ANSI-C quote; `set --`; brace expansion; a subshell, including a function body written as parentheses; `exec` or `env` (`wrapper`); `command` or `builtin` followed by an option other than `-v` or `-V` (`command-option`); `cd -P`, `cd --`, or another `cd` option (`cd-option`); `printf`, `read`, `mapfile`, `readarray`, `declare`, `typeset`, `local`, `readonly`, `export`, or `getopts` (`binding`); an `IFS` assignment or an `IFS` append; a here-string; a process substitution; `bash`, `sh`, or `dash` with `-c` or a non-literal argument (`shell-c`); a for-loop variable binding (`for-binding`); a case statement (`case`); a coproc prefix (`coproc`); and a tilde form other than `~`, `~-`, `~+`, or a slash after one of those (`tilde`). Call depth over the cap is rejected the same way. A row in `scripts/ci/pages_unmodeled_allowlist.txt` exempts one step only while the sha256 of that step's run text equals the digest in the row. The columns are the workflow path, the job key, the step name, and the digest. The exemption skips the unmodeled-construct rejection and the call-depth rejection. An edit voids the exemption. A copy the checker models is still reported. The entries are `docs.yml` `build-and-deploy` Build API documentation, `docs.yml` `build-and-deploy` Check for broken links, `benchmark-dashboard.yml` `benchmark-and-deploy` Prepare Dashboard Assets, and `benchmark-dashboard.yml` `benchmark-and-deploy` Verify deployed assets. The errexit scan, the paren scan, the backtick scan, the shell word scan, and the shell template scan raise if the index does not advance. The shell scan raises if its index does not advance. A quoted `if`, `elif`, `then`, `else`, or `fi` is not a reserved word. A relative word is joined onto the current directory. A word that begins with `/` is resolved from the workspace root. A quoted metacharacter stays literal. More than one match fails that directory change and keeps earlier copies. While errexit is on, later commands in that state do not run. Distinct shell states are capped at 32, and passing that cap raises. 32 states do not raise. 33 states raise. A quoted literal expression scan raises if its index does not advance. A blank or non-string `working-directory` is ignored. A source that is `docs/archive/benchmark_dashboard`, a file under it, or an ancestor (`docs/archive`, `docs`) counts when the other path is the book dashboard. The copy command is `cp`, `mv`, or `rsync`, matched by basename. A leading `command` or `builtin` word is skipped before `cd`, `pushd`, `popd`, and a copy, including when that word is quoted. A leading `{` group token is skipped the same way. A leading redirection is skipped the same way, including a file-descriptor redirection and more than one redirection. A leading `if`, `elif`, `then`, `else`, `fi`, `do`, `done`, `for`, `while`, `until`, `case`, `esac`, `in`, `!`, or a brace-group token is skipped when the word is unquoted, so a copy or directory change after `then` or `do` is read, including when it shares the command with `then` or `else`. A `cd`, `pushd`, `popd`, or assignment-only command inside an `if` compound is kept together with the state from before that command. A later copy is checked against each of those states. An unconditional `cd`, `pushd`, `popd`, or assignment still replaces the state. That scan raises if its index does not advance. `command` followed by an option is left in place. A leading `NAME=value` is skipped. An assignment-only command expands a workspace prefix and a stored parameter in the value, then stores it when no unexpanded `$name` and no backtick remain. A single-quoted dollar is stored escaped. `+=` appends to the stored value. A single-quoted dollar stays escaped in a later ordinary word. `eval` of a parameter, and a trap body taken from a parameter, parse that value again, so a modeled copy on an exempt step is still reported. A later copy word that is `$name`, `${name}`, `$n`, or `${n}` uses it, including a one-character name and more text in the same word. An unquoted expansion splits on space, tab, and newline, including a function argument. A quoted expansion stays one field. An unquoted operand is pathname-expanded after that split, including a function argument. A quoted operand stays literal. `set` stores operands that do not start with `-` or `+`. `set --` still ends options. The assignment scan raises if its index does not advance. `cp` and `mv` contribute a `--target-directory=` or `--target=` value. `echo`, or `echo -n`, of one literal path is reduced when `$(...)` or backticks are the whole word, including an assignment value before the recordable check. The check reads one step at a time.
 
 A step whose `uses` contains `gh-pages` or `github-pages` is checked. When that `uses` also contains `github-pages-deploy-action`, the step is held to `folder`, `target-folder`, `single-commit`, `branch`, and `force`. `folder` and `target-folder` use the same normalization as `publish_dir`, including a dropped leading slash. `folder` must stay off `docs/archive/benchmark_dashboard` and files under it. Ancestors are not that check. A missing `folder` does not raise. `target-folder` must be present. A missing value, a blank value, and a path that normalizes to empty are the worktree root, and that root raises. `.`, `/`, and `dashboard/benchmark_dashboard/../..` are that root. `target-folder` must not be `dashboard` or `dashboard/benchmark_dashboard`, or a path under that directory, and must not be `dashboard/benchmark_data` or a path under it. `single-commit` must be unset or a known false. `branch` must be unset, blank, or `gh-pages`. `force` must be YAML false or the false string. Unset `force` is not false. Other inputs on that step are not read. Otherwise the step is read as peaceiris: `keep_files` must stay true, and `force_orphan` must stay unset or a known false. Known false is YAML false, or a string that is `false` after surrounding space is removed and the letters are uppercased. `publish_dir` must stay off `docs/archive/benchmark_dashboard` and files under it. Ancestors such as `docs` and `docs/archive` are not that check. `destination_dir` must not be `dashboard` or `dashboard/benchmark_dashboard`, or a path under that directory. A quoted literal in `${{ }}` is reduced before those path checks. Another `destination_dir` stays allowed while `keep_files` is true.
 
@@ -131,6 +140,8 @@ Untested classes, also named on `assert_docs_no_archive_benchmark_dashboard_copy
 
 ### Task 0.2: Add `.nojekyll` File
 
+**Status**: Done. `docs.yml` already runs `touch book/.nojekyll`.
+
 **Problem**: GitHub Pages may process files through Jekyll, breaking certain assets.
 
 **Solution**: Add to `docs.yml` workflow:
@@ -143,7 +154,7 @@ Untested classes, also named on `assert_docs_no_archive_benchmark_dashboard_copy
     mkdir -p book/api
     cp -r ../target/doc/* book/api/
     echo '<meta http-equiv="refresh" content="0; url=astraweave_core/index.html">' > book/api/index.html
-    touch book/.nojekyll  # <-- ADD THIS LINE
+    touch book/.nojekyll  # already present in docs.yml
 ```
 
 **Effort**: 2 minutes
@@ -187,7 +198,8 @@ Also fix line 85 (broken roadmap link):
 2. Wait for both workflows to complete
 3. Verify both URLs accessible:
    - https://lazyxeon.github.io/AstraWeave/
-   - https://lazyxeon.github.io/AstraWeave/benchmarks/
+   - https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
+   - https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_data/benchmark_history.jsonl
 
 **Effort**: 30 minutes (including wait time)
 
@@ -234,6 +246,8 @@ exclude = ["localhost", "127.0.0.1"]
 ---
 
 ### Task 1.2: Create Custom 404 Page
+
+**Status**: Done. `docs/src/404.md` exists and `book.toml` sets `input-404 = "404.md"`.
 
 **Create `docs/src/404.md`**:
 ```markdown
@@ -301,6 +315,8 @@ Browse the generated Rust API documentation for AstraWeave crates.
 
 ### Task 1.4: Add Copy-to-Clipboard for Code Blocks
 
+**Status**: `docs/theme/clipboard.js` exists and `book.toml` lists it under `additional-js`. `docs/theme/clipboard.css` is still absent.
+
 **Create `docs/theme/clipboard.js`**:
 ```javascript
 (function() {
@@ -362,7 +378,7 @@ additional-css = ["theme/clipboard.css"]
 - [Troubleshooting](./resources/troubleshooting.md)
 - [Community](./resources/community.md)
 - [Roadmap](./resources/roadmap.md)
-- [Benchmark Dashboard](../benchmarks/index.html)  # <-- ADD THIS
+- [Benchmark Dashboard](https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/)
 ```
 
 **Effort**: 5 minutes
@@ -384,12 +400,12 @@ additional-css = ["theme/clipboard.css"]
 **Files to expand**:
 | File | Current Size | Target Size | Priority |
 |------|-------------|-------------|----------|
-| `core-systems/physics.md` | 11 bytes | 200+ lines | P0 |
-| `core-systems/rendering.md` | 13 bytes | 300+ lines | P0 |
-| `core-systems/audio.md` | 9 bytes | 150+ lines | P1 |
-| `core-systems/navigation.md` | 14 bytes | 200+ lines | P1 |
-| `core-systems/networking.md` | 14 bytes | 200+ lines | P1 |
-| `core-systems/input.md` | 16 bytes | 150+ lines | P1 |
+| `core-systems/physics.md` | 6176 bytes | 200+ lines | P0 |
+| `core-systems/rendering.md` | 17456 bytes | 300+ lines | P0 |
+| `core-systems/audio.md` | 4604 bytes | 150+ lines | P1 |
+| `core-systems/navigation.md` | 16319 bytes | 200+ lines | P1 |
+| `core-systems/networking.md` | 4771 bytes | 200+ lines | P1 |
+| `core-systems/input.md` | 4512 bytes | 150+ lines | P1 |
 | `core-systems/ai/index.md` | 2 lines | 150+ lines | P0 |
 
 **Effort**: 2-3 days
@@ -425,6 +441,8 @@ additional-css = ["theme/clipboard.css"]
 ---
 
 ### Task 2.4: Create Reference Glossary
+
+**Status**: Done. `docs/src/reference/glossary.md` exists and `SUMMARY.md` links it.
 
 **Create `docs/src/reference/glossary.md`**:
 
@@ -488,6 +506,8 @@ copy-js = true
 [output.sitemap]
 hostname = "https://lazyxeon.github.io/AstraWeave"
 ```
+
+**Status**: `docs/src/robots.txt` exists. `clipboard.css` and `docs/src/veilweaver-placeholder.md` do not, and `SUMMARY.md` has no placeholder link.
 
 **Create `docs/src/robots.txt`**:
 ```
@@ -561,7 +581,8 @@ gh-pages/
 ├── latest/           # Current development
 ├── v0.1.0/          # Tagged release
 ├── v0.2.0/          # Tagged release
-└── benchmarks/      # Performance dashboard
+├── dashboard/benchmark_dashboard/  # Dashboard UI
+└── dashboard/benchmark_data/       # Benchmark history
 ```
 
 **Implementation**: Create version dropdown in custom theme that links to version directories.
@@ -669,7 +690,7 @@ docs/src/
 | Metric | Current | Target | Timeline |
 |--------|---------|--------|----------|
 | **Broken Links** | 5+ | 0 | Week 1 |
-| **Stub Pages** | ~29 | <5 | Week 3 |
+| **Stub Pages** | 4 | <5 | Week 3 |
 | **Content Completeness** | 40% | 85% | Month 2 |
 | **Core Web Vitals** | Unknown | Pass | Week 2 |
 | **Search Result Ranking** | N/A | Top 3 for "AI native game engine" | Month 3 |
@@ -686,11 +707,11 @@ docs/src/
 
 | Feature | Bevy | Tokio | AstraWeave (Now) | AstraWeave (Target) |
 |---------|------|-------|------------------|---------------------|
-| mdBook plugins | 4+ | 3+ | **0** | 4+ |
-| Custom 404 | Yes | Yes | **No** | Yes |
+| mdBook plugins | 4+ | 3+ | **1** (`mdbook-mermaid`) | 4+ |
+| Custom 404 | Yes | Yes | **Yes** | Yes |
 | Version selector | Yes | Yes | **No** | Yes |
 | Search quality | Advanced | Advanced | **Basic** | Advanced |
-| Code copy button | Yes | Yes | **No** | Yes |
+| Code copy button | Yes | Yes | **Partial** (`clipboard.js` is listed; `clipboard.css` is absent) | Yes |
 | Analytics | Yes | Yes | **No** | Yes |
 | Sitemap | Yes | Yes | **No** | Yes |
 | Deployment stability | Stable | Stable | **CONFLICT** | Stable |

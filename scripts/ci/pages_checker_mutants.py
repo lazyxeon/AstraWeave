@@ -68,6 +68,15 @@ TESTS = (
     "test_source_word_rejects_unreadable_script",
     "test_errexit_default_stops_after_failed_cd",
     "test_allowlisted_eval_and_trap_expand_parameters",
+    "test_unquoted_field_split_matches_bash",
+    "test_tilde_expands_when_assigned_matches_bash",
+    "test_quoted_tilde_stays_literal_matches_bash",
+    "test_locale_quote_keeps_backslash_matches_bash",
+    "test_set_positionals_match_bash",
+    "test_pathname_expansion_matches_bash",
+    "test_echo_assignment_matches_bash",
+    "test_ansi_c_and_trailing_whitespace_match_bash",
+    "test_shell_decoder_and_set_operands",
 )
 
 _CMP = {

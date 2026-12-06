@@ -451,7 +451,7 @@ _ECHO_LITERAL = re.compile(r"\$\(\s*echo\s+(?:-n\s+)?(.+?)\s*\)\Z")
 _ECHO_BACKTICK = re.compile(r"`\s*echo\s+(?:-n\s+)?(.+?)\s*`\Z")
 _ECHO_METACHARACTERS = frozenset("$`;&|<>(){}\\")
 _TARGET_DIRECTORY_PREFIXES = ("--target-directory=", "--target=")
-_ASSIGNMENT_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$")
+_ASSIGNMENT_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
 _JAMESIVES_DEPLOY = "github-pages-deploy-action"
 _JAMESIVES_FOLDER = "docs/benchmark_data"
 _JAMESIVES_TARGET = "dashboard/benchmark_data"
@@ -571,6 +571,34 @@ def _resolve_run_path(token: str, cwd: str) -> str:
     return _posix_norm(f"{cwd_norm}/{slash}")
 
 
+def _posix_shell_norm(path: str) -> str:
+    """Normalize ``/`` and ``.`` components. A backslash stays in the file name."""
+    parts: list[str] = []
+    for part in str(path).split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _resolve_shell_operand(token: str, cwd: str) -> str:
+    """Resolve one bash operand. Edge whitespace and a kept backslash stay."""
+    token = _unwrap_echo_literal(token)
+    token = _strip_workspace(token)
+    if token.endswith("/*"):
+        token = token[:-2]
+    if token.startswith("/"):
+        return _posix_shell_norm(token)
+    cwd_norm = _posix_shell_norm(cwd)
+    if not cwd_norm:
+        return _posix_shell_norm(token)
+    return _posix_shell_norm(f"{cwd_norm}/{token}")
+
+
 def _glob_escape(char: str) -> str:
     if char in "*?[":
         return "[" + char + "]"
@@ -626,6 +654,26 @@ def _closing_backtick(text: str, start: int) -> int:
             return index
         index += 1
     return max(limit - 1, 0)
+
+
+def _decode_double_quoted(inner: str) -> str:
+    """Decode double-quote escapes. A backslash bash keeps stays in the word."""
+    out: list[str] = []
+    index = 0
+    limit = len(inner)
+    while index < limit:
+        if inner[index] == "\\" and index + 1 < limit:
+            nxt = inner[index + 1]
+            if nxt in "$`\"\\":
+                out.append(nxt)
+                index += 2
+                continue
+            if nxt == "\n":
+                index += 2
+                continue
+        out.append(inner[index])
+        index += 1
+    return "".join(out)
 
 
 def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
@@ -700,7 +748,9 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                     if command[end] == '"':
                         break
                     end += 1
-                inner = command[index + 2 : end if end < limit else limit].replace("\\", "")
+                inner = _decode_double_quoted(
+                    command[index + 2 : end if end < limit else limit]
+                )
                 buf.append(inner)
                 glob_buf.extend(_glob_escape(item) for item in inner)
                 quoted_any = True
@@ -823,6 +873,24 @@ def _split_shell_commands(run_text: str) -> list[tuple[str, bool, bool, bool]]:
             quote = char
             current.append(char)
             index += 1
+            continue
+        if char == "$" and index + 1 < len(run_text) and run_text[index + 1] == "'":
+            current.append("$'")
+            index += 2
+            ansi_at = index - 1
+            while index < len(run_text):
+                if index <= ansi_at:
+                    raise AssertionError("shell split did not advance")
+                ansi_at = index
+                if run_text[index] == "\\" and index + 1 < len(run_text):
+                    current.append(run_text[index : index + 2])
+                    index += 2
+                    continue
+                current.append(run_text[index])
+                if run_text[index] == "'":
+                    index += 1
+                    break
+                index += 1
             continue
         if char == "\\" and index + 1 < len(run_text) and run_text[index + 1] == "\n":
             index += 2
@@ -1011,17 +1079,19 @@ def _directory_outcomes(
     pattern = globs[1] if len(globs) > 1 else None
     env = dict(state.env)
     if len(words) > 1:
-        expanded = _unwrap_echo_literal(
-            _expand_assigned_word(words[1], env, state.positionals)
-        )
-        expanded = _expand_tilde_word(
-            expanded,
-            home=env.get("HOME", ""),
-            oldpwd=state.oldpwd,
-            oldpwd_set=state.oldpwd_set,
-            cwd=state.cwd,
-        )
+        original = words[1]
         word_quoted = quoted[1] if len(quoted) > 1 else False
+        if not word_quoted and _known_tilde(original):
+            original = _expand_tilde_word(
+                original,
+                home=env.get("HOME", ""),
+                oldpwd=state.oldpwd,
+                oldpwd_set=state.oldpwd_set,
+                cwd=state.cwd,
+            )
+        expanded = _unwrap_echo_literal(
+            _expand_assigned_word(original, env, state.positionals)
+        )
         if expanded != words[1]:
             words[1] = expanded
             if word_quoted or not _has_glob(expanded):
@@ -1399,11 +1469,15 @@ def _run_paths(run_text: str, cwd: str) -> list[str]:
     left in place. A leading NAME=value is skipped. An assignment-only command
     expands a workspace prefix and a stored parameter in the value, then stores
     it when no unexpanded $name and no backtick remain. A single-quoted dollar
-    is stored escaped. A later copy word that is $name, ${name},
+    is stored escaped.     A later copy word that is $name, ${name},
     $n, or ${n} uses that value, including a one-character name and more text
-    in the same word.
+    in the same word. An unquoted expansion splits on space, tab, and newline,
+    including a function argument. A quoted expansion stays one field. An
+    unquoted operand is pathname-expanded after that split, including a
+    function argument. A quoted operand stays literal. set stores operands
+    that do not start with - or +.
     echo, or echo -n, of one literal path is reduced when $(...) or backticks
-    are the whole word. The assignment scan raises if its index does not advance.
+    are the whole word, including an assignment value. The assignment scan raises if its index does not advance.
     """
     paths: list[str] = []
     for state in _shell_states(run_text, cwd):
@@ -1515,14 +1589,34 @@ def _stored_env(
     env: tuple[tuple[str, str], ...],
     assignments: list[tuple[str, str, bool]],
     positionals: tuple[str, ...] = (),
+    quoted: list[bool] | None = None,
+    *,
+    oldpwd: str = "",
+    oldpwd_set: bool = False,
+    cwd: str = "",
 ) -> tuple[tuple[str, str], ...]:
     """Store assignment values. ``+=`` appends to the stored value.
 
-    An unexpanded ``$name`` or a backtick is not stored. A single-quoted
-    dollar is kept escaped so a later ordinary word does not expand it.
+    An unquoted ``~``, ``~-``, or ``~+`` expands when the value is stored. A
+    quoted assignment keeps that tilde. ``echo`` or ``echo -n`` of one literal
+    path is reduced before the recordable check. An unexpanded ``$name`` or a
+    backtick is not stored. A single-quoted dollar is kept escaped so a later
+    ordinary word does not expand it.
     """
     updated = dict(env)
-    for name, value, append in assignments:
+    flags = list(quoted or [])
+    if len(flags) < len(assignments):
+        flags.extend([False] * (len(assignments) - len(flags)))
+    for index, (name, value, append) in enumerate(assignments):
+        if not flags[index] and _known_tilde(value):
+            value = _expand_tilde_word(
+                value,
+                home=updated.get("HOME", ""),
+                oldpwd=oldpwd,
+                oldpwd_set=oldpwd_set,
+                cwd=cwd,
+            )
+        value = _unwrap_echo_literal(value)
         expanded = _expand_assignment_value(value, updated, positionals)
         if append:
             expanded = updated.get(name, "") + expanded
@@ -1533,23 +1627,69 @@ def _stored_env(
     return tuple(sorted(updated.items()))
 
 
-def _record_copy(state: _ShellState, rest: list[str]) -> None:
-    command_name = _command_basename(rest[0])
-    if command_name not in _COPY_COMMANDS:
-        return
+def _split_ifs_fields(text: str) -> list[str]:
+    """Split an unquoted expansion on space, tab, and newline."""
+    if text == "":
+        return []
+    return [part for part in re.split(r"[ \t\n]+", text) if part]
+
+
+def _pathname_expand_field(field: str, cwd: str) -> list[str]:
+    """Expand one unquoted field. No match leaves the field literal."""
+    if not _has_glob(field) or field.endswith("/*"):
+        return [field]
+    logical = _resolve_shell_operand(field, cwd)
+    if not logical or logical.startswith("/"):
+        return [field]
+    matches = sorted(path.relative_to(ROOT).as_posix() for path in ROOT.glob(logical))
+    if not matches:
+        return [field]
+    return matches
+
+
+def _operand_fields(word: str, is_quoted: bool, state: _ShellState) -> list[str]:
+    """Fields of one command operand after expansion.
+
+    Tilde expansion applies to an unquoted operand, not to a value that came
+    from a parameter. An unquoted expansion then splits and pathname-expands.
+    A quoted operand stays one literal field.
+    """
     env = dict(state.env)
-    for word in rest[1:]:
-        expanded = _expand_tilde_word(
-            _expand_assigned_word(word, env, state.positionals),
+    if not is_quoted and _known_tilde(word):
+        word = _expand_tilde_word(
+            word,
             home=env.get("HOME", ""),
             oldpwd=state.oldpwd,
             oldpwd_set=state.oldpwd_set,
             cwd=state.cwd,
         )
-        path_word = _path_from_copy_word(command_name, expanded)
-        if path_word is None:
+    expanded = _unwrap_echo_literal(
+        _expand_assigned_word(word, env, state.positionals)
+    )
+    if is_quoted:
+        return [expanded]
+    produced: list[str] = []
+    for field in _split_ifs_fields(expanded):
+        produced.extend(_pathname_expand_field(field, state.cwd))
+    return produced
+
+
+def _record_copy(
+    state: _ShellState, rest: list[str], quoted: list[bool] | None = None
+) -> None:
+    command_name = _command_basename(rest[0])
+    if command_name not in _COPY_COMMANDS:
+        return
+    flags = list(quoted or [])
+    for index, word in enumerate(rest):
+        if index == 0:
             continue
-        state.paths.append(_resolve_run_path(path_word, state.cwd))
+        is_quoted = flags[index] if index < len(flags) else False
+        for field in _operand_fields(word, is_quoted, state):
+            path_word = _path_from_copy_word(command_name, field)
+            if path_word is None:
+                continue
+            state.paths.append(_resolve_shell_operand(path_word, state.cwd))
 
 
 def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
@@ -1581,11 +1721,14 @@ def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
 
 
 def _positional_words(words: list[str]) -> list[str] | None:
-    """Words after ``set --``. None when this command does not assign them.
+    """Operands ``set`` stores. None when this command does not assign them.
 
-    A leading assignment is skipped. ``command``, ``builtin``, and ``eval``
-    are skipped the same way ``_next_errexit`` skips them, including when an
-    assignment stands in front of ``builtin``.
+    ``set --`` returns every following word, including an empty list. Other
+    operands are the words that do not start with ``-`` or ``+``. An option
+    alone leaves the parameters unchanged. A leading assignment is skipped.
+    ``command``, ``builtin``, and ``eval`` are skipped the same way
+    ``_next_errexit`` skips them, including when an assignment stands in front
+    of ``builtin``.
     """
     index = 0
     limit = len(words)
@@ -1607,10 +1750,30 @@ def _positional_words(words: list[str]) -> list[str] | None:
         break
     if index >= limit or words[index] != "set":
         return None
-    rest = words[index + 1 :]
-    if "--" not in rest:
+    index += 1
+    operands: list[str] = []
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("errexit scan did not advance")
+        previous = index
+        arg = words[index]
+        if arg == "--":
+            return words[index + 1 :]
+        if arg in ("+o", "-o"):
+            nxt = words[index + 1] if index + 1 < limit else ""
+            if nxt and nxt[0] not in "+-":
+                index += 2
+                continue
+            index += 1
+            continue
+        if arg[:1] in "+-":
+            index += 1
+            continue
+        operands.append(arg)
+        index += 1
+    if not operands:
         return None
-    return rest[rest.index("--") + 1 :]
+    return operands
 
 
 def _apply_errexit(
@@ -1658,7 +1821,15 @@ def _apply_assignment(
     produced: list[_ShellState] = []
     for state in states:
         new_env = (
-            _stored_env(state.env, assignments, state.positionals)
+            _stored_env(
+                state.env,
+                assignments,
+                state.positionals,
+                quoted[: len(assignments)],
+                oldpwd=state.oldpwd,
+                oldpwd_set=state.oldpwd_set,
+                cwd=state.cwd,
+            )
             if carry
             else state.env
         )
@@ -2129,17 +2300,22 @@ def _apply_command(
     rest_globs = body_globs[index:]
     if rest and rest[0] in functions and not (rest_quoted and rest_quoted[0]):
         arg_words = rest[1:]
+        arg_quoted = rest_quoted[1:]
         body_text = functions[rest[0]]
 
         def _call(
             state: _ShellState,
             args: list[str] = arg_words,
+            arg_flags: list[bool] = arg_quoted,
             inner: str = body_text,
         ) -> list[_ShellState]:
-            env = dict(state.env)
-            bound_args = tuple(
-                _expand_parameters(word, env, state.positionals) for word in args
-            )
+            bound_args_list: list[str] = []
+            for arg_index, word in enumerate(args):
+                is_quoted = (
+                    arg_flags[arg_index] if arg_index < len(arg_flags) else False
+                )
+                bound_args_list.extend(_operand_fields(word, is_quoted, state))
+            bound_args = tuple(bound_args_list)
             bound = _clone_state(state, positionals=bound_args)
             result = _interpret([bound], inner, functions, depth + 1)
             return [
@@ -2229,7 +2405,7 @@ def _apply_command(
         )
     if _directory_update(rest, "", []) is None:
         for state in states:
-            _record_copy(state, rest)
+            _record_copy(state, rest, rest_quoted)
         return _apply_errexit(states, body, body_quoted, uncertain), compound
     if not carry:
         return _apply_errexit(states, body, body_quoted, uncertain), compound
@@ -2240,7 +2416,15 @@ def _apply_command(
         if assignments:
             lookup = _clone_state(
                 state,
-                env=_stored_env(state.env, assignments, state.positionals),
+                env=_stored_env(
+                    state.env,
+                    assignments,
+                    state.positionals,
+                    body_quoted[: len(assignments)],
+                    oldpwd=state.oldpwd,
+                    oldpwd_set=state.oldpwd_set,
+                    cwd=state.cwd,
+                ),
             )
         outcomes = _directory_outcomes(rest, rest_quoted, rest_globs, lookup)
         if outcomes is None:
@@ -3368,13 +3552,18 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     the parameter in the word. A single-quoted assignment value is not
     expanded, and a workspace prefix inside that value is not stripped. A
     $GITHUB_WORKSPACE, ${GITHUB_WORKSPACE}, or GITHUB_WORKSPACE prefix is
-    resolved from the workspace root. cd with no operand uses HOME when HOME
-    is set. ~, ~-, and ~+ expand as a cd operand or a path prefix, including
-    a slash after the tilde. pushd +N rotates the directory stack. A run
+    resolved from the workspace root.     cd with no operand uses HOME when HOME
+    is set. ~, ~-, and ~+ expand when an unquoted assignment is stored, and
+    on an unquoted cd operand or an unquoted copy operand, including a slash
+    after the tilde. A quoted tilde stays literal. A tilde that came from a
+    parameter stays literal. pushd +N rotates the directory stack. A run
     block that contains an unmodeled construct is rejected. The constructs
     are found on parsed command words after quote removal, ANSI-C $'...'
     decoding, locale $"..." quotes, and empty-quote joins. Those quote forms
-    are also decoded on operand words before the path is resolved. Compound
+    are also decoded on operand words before the path is resolved. Locale
+    quotes use double-quote escapes and keep a backslash bash keeps. A decoded
+    ANSI-C backslash stays in the path word, and a quoted trailing space or
+    tab stays on that word. Compound
     keywords if, then, else, elif, fi, do, done, for, while, until, case,
     esac, in, !, {, and } are not commands. They are: a command name that is
     not a plain literal (command-word); eval; trap; alias; source (. or
@@ -3433,9 +3622,15 @@ def assert_docs_no_archive_benchmark_dashboard_copy(
     parameter, parse that value again, so a modeled copy on an exempt step
     is still reported.
     A later copy word that is $name, ${name}, $n, or ${n} uses it, including
-    a one-character name and more text in the same word. cp and mv contribute a
+    a one-character name and more text in the same word. An unquoted expansion
+    splits on space, tab, and newline, including a function argument. A quoted
+    expansion stays one field. An unquoted operand is pathname-expanded after
+    that split, including a function argument. A quoted operand stays literal.
+    set stores operands that do not start with - or +. set -- still ends
+    options. cp and mv contribute a
     --target-directory= or --target= value. echo, or echo -n, of one literal
-    path is reduced when $(...) or backticks are the whole word. The check
+    path is reduced when $(...) or backticks are the whole word, including an
+    assignment value before the recordable check. The check
     reads one step at a time.
 
     Untested classes: a copy split across multiple steps; a copy performed by a
@@ -7428,6 +7623,198 @@ jobs:
         for script in scripts:
             with self.subTest(script=script.split("\n", 1)[0]):
                 self._assert_bash_copy(script, writes=True)
+
+    def _assert_modeled_bash(self, script: str, *, writes: bool) -> None:
+        """The run is modeled, and the checker agrees with bash -e."""
+        self.assertEqual(_unmodeled_constructs(script), (), script)
+        self._assert_bash_copy(script, writes=writes)
+
+    def test_unquoted_field_split_matches_bash(self) -> None:
+        """An unquoted stored value splits on space, tab, and newline."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        scripts = (
+            f"A={archive}\nA+=$' {book}'\ncp -r $A",
+            f'pair="{archive} {book}"\ncp -r $pair',
+            f"pair=$'{archive}\\t{book}'\ncp -r $pair",
+            f"pair=$'{archive}\\n{book}'\ncp -r $pair",
+            'publish() { cp -r "$1" "$2"; }\n'
+            f'pair="{archive} {book}"\npublish $pair',
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_modeled_bash(script, writes=True)
+
+    def test_tilde_expands_when_assigned_matches_bash(self) -> None:
+        """An unquoted tilde expands when it is stored, not at a later use."""
+        book = "docs/book/dashboard/benchmark_dashboard"
+        scripts = (
+            "HOME=docs\n"
+            "A=~/archive/benchmark_dashboard\n"
+            "HOME=/nope\n"
+            f'cp -r "$A" {book}',
+            "HOME=docs\n"
+            "A=~/archive\n"
+            "HOME=/nope\n"
+            'cd "$A"\n'
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            "cd docs/archive\n"
+            "A=~+/benchmark_dashboard\n"
+            "cd ..\n"
+            f'cp -r "$A" book/dashboard/benchmark_dashboard',
+            "cd docs/archive\n"
+            "cd ../book\n"
+            "A=~-\n"
+            "cd dashboard\n"
+            'cd "$A"\n'
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_modeled_bash(script, writes=True)
+
+    def test_quoted_tilde_stays_literal_matches_bash(self) -> None:
+        """A quoted tilde, including one stored and used later, stays literal."""
+        book = "docs/book/dashboard/benchmark_dashboard"
+        scripts = (
+            "HOME=docs\n"
+            f"cp -r '~/archive/benchmark_dashboard' {book}",
+            "HOME=docs\n"
+            f'cp -r "~/archive/benchmark_dashboard" {book}',
+            "HOME=docs\n"
+            "A='~/archive/benchmark_dashboard'\n"
+            f"cp -r $A {book}",
+            "HOME=docs\n"
+            'A="~/archive/benchmark_dashboard"\n'
+            f"cp -r $A {book}",
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_modeled_bash(script, writes=False)
+
+    def test_locale_quote_keeps_backslash_matches_bash(self) -> None:
+        """A locale quote keeps a backslash that bash keeps."""
+        self._assert_modeled_bash(
+            r'cp -r $"docs/archive/benchmark_d\ashboard" '
+            r'$"docs/book/d\ashboard/benchmark_dashboard"',
+            writes=False,
+        )
+
+    def test_set_positionals_match_bash(self) -> None:
+        """set stores operands that do not start with - or +."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        scripts = (
+            f"set {archive} {book}\ncp -r \"$1\" \"$2\"",
+            f"set -e {archive} {book}\ncp -r \"$1\" \"$2\"",
+            f"set +e {archive} {book}\ncp -r \"$1\" \"$2\"",
+            f"builtin set {archive} {book}\ncp -r \"$1\" \"$2\"",
+            f"set $'{archive}' $'{book}'\ncp -r \"$1\" \"$2\"",
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_modeled_bash(script, writes=True)
+
+    def test_pathname_expansion_matches_bash(self) -> None:
+        """An unquoted stored pattern pathname-expands. A quoted one does not."""
+        dest = "docs/book/dashboard/"
+        patterns = (
+            "docs/archive/benchmark_dashboar?",
+            "docs/archive/benchmark_dashboar[d]",
+            "docs/archive/b*",
+        )
+        for pattern in patterns:
+            script = f"A='{pattern}'\ncp -r $A {dest}"
+            with self.subTest(script=pattern):
+                self._assert_modeled_bash(script, writes=True)
+        self._assert_modeled_bash(
+            "A=$'docs/archive/benchmark_dashboar?'\ncp -r $A " + dest,
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            'publish() { cp -r "$1" docs/book/dashboard/; }\n'
+            "A='docs/archive/benchmark_dashboar?'\n"
+            "publish $A",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            "A='docs/archive/benchmark_dashboar?'\n"
+            'cp -r "$A" docs/book/dashboard/',
+            writes=False,
+        )
+
+    def test_echo_assignment_matches_bash(self) -> None:
+        """echo of one literal path is reduced in an assignment."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        scripts = (
+            f"A=$(echo {archive})\nB=$(echo {book})\ncp -r \"$A\" \"$B\"",
+            f"A=$(echo -n {archive})\nB=$(echo -n {book})\ncp -r \"$A\" \"$B\"",
+            f"A=`echo {archive}`\nB=`echo {book}`\ncp -r \"$A\" \"$B\"",
+            "A=$(echo docs/archive)\n"
+            'cd "$A"\n'
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_modeled_bash(script, writes=True)
+
+    def test_ansi_c_and_trailing_whitespace_match_bash(self) -> None:
+        """A kept backslash or a quoted trailing space or tab is not the archive path."""
+        book = "docs/book/dashboard/benchmark_dashboard"
+        scripts = (
+            "cp -r $'docs/archive\\\\benchmark_dashboard' " + book,
+            f'cp -r "docs/archive/benchmark_dashboard " {book}',
+            "cp -r $'docs/archive/benchmark_dashboard\\t' " + book,
+        )
+        for script in scripts:
+            with self.subTest(script=script.split("\n", 1)[0]):
+                self._assert_modeled_bash(script, writes=False)
+
+    def test_shell_decoder_and_set_operands(self) -> None:
+        """Pin locale-quote escapes, shell paths, and set operands."""
+        self.assertEqual(_decode_double_quoted(r"a\$b"), "a$b")
+        self.assertEqual(_decode_double_quoted(r"a\`b"), "a`b")
+        self.assertEqual(_decode_double_quoted('a\\"b'), 'a"b')
+        self.assertEqual(_decode_double_quoted(r"a\\b"), "a\\b")
+        self.assertEqual(_decode_double_quoted("a\\\nb"), "ab")
+        self.assertEqual(_decode_double_quoted(r"a\nb"), "a\\nb")
+        self.assertEqual(_decode_double_quoted("a\\"), "a\\")
+        self.assertEqual(_decode_double_quoted(""), "")
+        self.assertEqual(
+            _resolve_shell_operand("docs/archive/benchmark_dashboard ", ""),
+            "docs/archive/benchmark_dashboard ",
+        )
+        self.assertEqual(
+            _resolve_shell_operand("docs/archive\\benchmark_dashboard", ""),
+            "docs/archive\\benchmark_dashboard",
+        )
+        self.assertEqual(_resolve_shell_operand("docs/book/*", ""), "docs/book")
+        self.assertEqual(_posix_shell_norm("docs/../archive/./x"), "archive/x")
+        self.assertEqual(_split_ifs_fields(""), [])
+        self.assertEqual(_split_ifs_fields("a  b\tc\nd"), ["a", "b", "c", "d"])
+        self.assertEqual(
+            _pathname_expand_field("docs/archive/benchmark_dashboar?", ""),
+            ["docs/archive/benchmark_dashboard"],
+        )
+        self.assertEqual(
+            _pathname_expand_field("docs/no-such-pattern-xyz?", ""),
+            ["docs/no-such-pattern-xyz?"],
+        )
+        self.assertEqual(_pathname_expand_field("docs/book/*", ""), ["docs/book/*"])
+        self.assertEqual(_positional_words(["set", "a", "b"]), ["a", "b"])
+        self.assertEqual(_positional_words(["set", "-e", "a", "b"]), ["a", "b"])
+        self.assertEqual(_positional_words(["set", "+e", "a"]), ["a"])
+        self.assertEqual(_positional_words(["set", "-o", "errexit", "a"]), ["a"])
+        self.assertEqual(_positional_words(["set", "+o", "nounset", "a"]), ["a"])
+        self.assertIsNone(_positional_words(["set", "-e"]))
+        self.assertEqual(_positional_words(["set", "--"]), [])
+        self.assertEqual(_positional_words(["set", "--", "-e"]), ["-e"])
+        self.assertEqual(_positional_words(["builtin", "set", "a"]), ["a"])
+        self.assertEqual(_positional_words(["set", "-e", "--", "a"]), ["a"])
+        self.assertEqual(_positional_words(["set", "-o", "-e", "a"]), ["a"])
+        self.assertEqual(_positional_words(["FOO=1", "set", "a"]), ["a"])
+        self.assertIsNone(_positional_words(["notset"]))
 
     def test_source_word_rejects_unreadable_script(self) -> None:
         """A sourced copy the interpreter cannot read is still rejected."""
