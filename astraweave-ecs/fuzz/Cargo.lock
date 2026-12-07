@@ -19,6 +19,7 @@ name = "astraweave-ecs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "astraweave-profiling",
  "rand",
  "serde",
  "serde_json",
@@ -31,6 +32,13 @@ version = "0.0.0"
 dependencies = [
  "astraweave-ecs",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "astraweave-profiling"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
