@@ -295,14 +295,14 @@ None in `aw-net-proto`, `astraweave-net`, or `astraweave-ipc`.
 `.github/workflows/security-audit.yml` runs on pushes and pull requests to `main` and `develop`, and on a Sunday cron. `contents: read`. Two jobs:
 
 - `cargo deny check` runs bans, sources, advisories, and licenses. `set -e` fails the job on the first error (`security-audit.yml:38-55`).
-- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:100-113`). Passing `cargo audit` still skips those six.
+- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:104-117`). Passing `cargo audit` still skips those six.
 
 `deny.toml`:
 
 - Licenses: an allow list that includes MIT, Apache-2.0, BSD, CC0-1.0, ISC, Zlib, MPL-2.0, Unicode, OFL-1.1, and several font/data licenses. Private workspace crates are ignored. Confidence 0.8.
 - Bans: `openssl` and `openssl-sys` are denied. `rand_core < 0.6` is denied. `multiple-versions` is `warn`. Wildcards are `allow`.
 - Sources: `unknown-git` is `deny`. `unknown-registry` is `warn` (`deny.toml:74-77`). The only allowed registry is crates.io. `allow-git` is empty.
-- Advisories: RustSec DB, 90-day staleness, `git-fetch-with-cli`. The `ignore` array is not empty. The file's first line still names the retired product title. Rename that comment when the file is next edited. Do not add an ID to make a check pass.
+- Advisories: RustSec DB, 90-day staleness, `git-fetch-with-cli`, and `yanked = "deny"`. The `ignore` array is not empty. The first line names AstraWeave. Do not add an ID to make a check pass.
 
 **SEC-SUPPLY-1.** Bans, sources, advisories, and licenses fail the job (`security-audit.yml:38-55`). `unknown-git` is `deny`. `unknown-registry` is `warn`.
 
