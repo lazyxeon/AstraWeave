@@ -710,6 +710,75 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("9bd3e599314f50810c9d98b8b68a617ff9d3cc20873968d90b29d121f6b226ff", script)
         self.assertIn('"$tool" cyclonedx --version', script)
 
+    def test_supply_chain_jobs_check_every_committed_lockfile(self) -> None:
+        workflow = (WORKFLOWS / "security-audit.yml").read_text(encoding="utf-8")
+        script_path = ROOT / "scripts" / "ci" / "check-committed-lockfiles.sh"
+        script = script_path.read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertIn("contents: read", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertIn(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            workflow,
+        )
+        self.assertIn("bash scripts/ci/check-committed-lockfiles.sh deny", workflow)
+        self.assertIn("bash scripts/ci/check-committed-lockfiles.sh audit", workflow)
+        for line in workflow.splitlines():
+            if "check-committed-lockfiles.sh" in line:
+                self.assertNotIn("${{", line)
+        self.assertIn("git ls-files -z -- '*Cargo.lock'", script)
+        self.assertIn("-D yanked", script)
+        self.assertIn('cargo audit --file "$lock"', script)
+        self.assertIn('"${lock_dir}/deny.toml"', script)
+        self.assertIn('--config "$config"', script)
+        committed = subprocess.check_output(
+            ["git", "ls-files", "*Cargo.lock"],
+            cwd=ROOT,
+            text=True,
+        ).split()
+        self.assertGreaterEqual(len(committed), 4)
+        self.assertIn("Cargo.lock", committed)
+        with tempfile.TemporaryDirectory() as fake_dir:
+            log_path = Path(fake_dir) / "args.log"
+            cargo = Path(fake_dir) / "cargo"
+            cargo.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CARGO_ARGS_LOG\"\nexit 0\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_dir}:{env.get('PATH', '')}"
+            env["CARGO_ARGS_LOG"] = str(log_path)
+            for mode in ("deny", "audit"):
+                log_path.write_text("", encoding="utf-8")
+                completed = subprocess.run(
+                    ["bash", str(script_path), mode],
+                    cwd=ROOT,
+                    env=env,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                recorded = log_path.read_text(encoding="utf-8")
+                for lock in committed:
+                    parent = str(Path(lock).parent)
+                    if parent == ".":
+                        manifest = "Cargo.toml"
+                        config = "deny.toml"
+                    else:
+                        manifest = f"{parent}/Cargo.toml"
+                        nested = ROOT / parent / "deny.toml"
+                        config = f"{parent}/deny.toml" if nested.is_file() else "deny.toml"
+                    if mode == "deny":
+                        self.assertIn(f"--manifest-path {manifest}", recorded)
+                        self.assertIn(f"--config {config}", recorded)
+                        self.assertIn("-D yanked", recorded)
+                    else:
+                        self.assertIn(f"--file {lock}", recorded)
+                invocations = [line for line in recorded.splitlines() if line.strip()]
+                self.assertEqual(len(invocations), len(committed))
+
     def test_sccache_pull_requests_are_read_only(self) -> None:
         action = (ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml").read_text(encoding="utf-8")
         self.assertIn("CARGO_INCREMENTAL=0", action)
