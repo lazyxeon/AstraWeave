@@ -95,6 +95,10 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # The maximum number of days that can pass before failing CI due to stale advisory db
 maximum-db-staleness = "P90D"
 
+# Yanked crates fail the check. The default is warn, which let pin-project-lite
+# 0.2.16 pass. https://github.com/lazyxeon/AstraWeave/issues/811
+yanked = "deny"
+
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
