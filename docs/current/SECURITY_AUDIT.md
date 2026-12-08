@@ -64,9 +64,9 @@ Severity is impact if the reachable caller is given a hostile file or socket, no
 
 ### What exists
 
-`aw-save` (`persistence/aw-save/src/lib.rs`) is the container. `#![forbid(unsafe_code)]`. On disk: magic `ASVS`, schema `u16`, codec byte, reserved byte, `data_len` `u32`, CRC32, then LZ4 of a postcard `SaveBundleV2`. Schema 2 is current. Schema 1 migrates in `read_awsv` (`persistence/aw-save/src/lib.rs:290-299`). Unknown versions return an error (`:109`, `:298`). Player ids are sanitized to ASCII alphanumerics, `-`, and `_` (`:342-351`), so a player id cannot walk out of the save root.
+`aw-save` (`persistence/aw-save/src/lib.rs`) is the container. `#![forbid(unsafe_code)]`. On disk: magic `ASVS`, schema `u16`, codec byte, reserved byte, `data_len` `u32`, CRC32, then LZ4 of a postcard `SaveBundleV2`. Schema 2 is current. Schema 1 migrates in `migrate_file_to_latest` (`persistence/aw-save/src/lib.rs:147-152`) and in `bundle_from_any` (`:349-351`), which `read_awsv` calls (`:337`). Unknown versions return an error (`:152`, `:353`). `sanitize` (`:459-468`) keeps ASCII alphanumerics, `-`, and `_`, so a player id cannot walk out of the save root.
 
-`astraweave-persistence-ecs` wraps that container. `#![forbid(unsafe_code)]`. `deserialize_ecs_world` (`astraweave-persistence-ecs/src/lib.rs:656`) postcard-decodes a `SerializedWorld` (`:663`) and spawns entities (`:670`). Empty blobs return `Ok` (`:657-659`). `PersistencePlugin` registers `auto_save_system` (`:66`, `:82-117`), which serializes the world and calls `save_game_with_replay` (`:107-109`), and `replay_system` (`:67`, `:138-187`), which applies due events through `apply_replay_event` (`:177`, `:190`). The plugin is not registered by a game `App` on `main`. Callers of the container include `tools/aw_save_cli`, `save_checkpoint` and `load_checkpoint` (`aravath_runtime/src/save.rs:149`, `:222`, reached from `aravath_runtime/src/main.rs:389` and `:397`), and `examples/save_integration/src/main.rs:95`. `CPersistenceManager` holds a `SaveManager` and its `save` method calls it (`astraweave-persistence-ecs/src/lib.rs:19`, `:351`).
+`astraweave-persistence-ecs` wraps that container. `#![forbid(unsafe_code)]`. `deserialize_ecs_world` (`astraweave-persistence-ecs/src/lib.rs:656`) postcard-decodes a `SerializedWorld` (`:663`) and spawns entities (`:670`). Empty blobs return `Ok` (`:657-659`). `PersistencePlugin` registers `auto_save_system` (`:66`, `:82-117`), which serializes the world and calls `save_game_with_replay` (`:107-109`), and `replay_system` (`:67`, `:138-187`), which applies due events through `apply_replay_event` (`:177`, `:190`). The plugin is not registered by a game `App` on `main`. Callers of the container include `tools/aw_save_cli`, `save_checkpoint` and `load_checkpoint` (`aravath_runtime/src/save.rs:149`, `:222`, reached from `aravath_runtime/src/main.rs:389` and `:397`), and `examples/save_integration/src/main.rs:95`. `CPersistenceManager` holds a `SaveManager` (`astraweave-persistence-ecs/src/lib.rs:19`). `save_game_with_replay` (`:305`) calls `save_manager.save` (`:351`). `save_game` (`:294`) calls `save_game_with_replay`.
 
 Combat vitals live in `astraweave-combat/src/save.rs`. `#![forbid(unsafe_code)]` on the crate. `combat_vitals` is a hex string: `u32` count, then 72-byte records (entity `u64` plus eight `i64`s). A bad hex digit, an odd length, or a body whose length is not `count * 72` returns `CombatError::BadSave` (`:83-95`, `:157-178`). Uppercase hex is rejected. There is no `unwrap` on this path. `read_combat_meta` also requires `combat_tables` to match the running table hash (`:125-132`). Callers on `main` are the crate's own tests. No game tick calls `decode_vitals` yet.
 
@@ -74,7 +74,7 @@ Combat vitals live in `astraweave-combat/src/save.rs`. `#![forbid(unsafe_code)]`
 
 ### PR #205 greybox checkpoint
 
-`aravath_runtime/src/save.rs` on `5048c630` writes a checkpoint through `SaveManager`. The edit log is capped before it is stored: 16_384 edits, coordinates inside ±2_048, 2 MiB of text, finite densities inside ±100, material id ≤ 16 (`aravath_runtime/src/save.rs:102-175`). The player record is capped at 256 bytes (`:76-78`). NaN and Inf are rejected, including hex `f32` bits. That layer does not panic on malformed text.
+`aravath_runtime/src/save.rs` writes a checkpoint through `SaveManager`. On main the edit log is capped before it is stored: 16_384 edits (`:305`, check `:488`), coordinates inside ±2_048 (`:307`, check `:501`), 2 MiB of text (`:308`, check `:483`), finite densities inside ±100 (`:504`), and material id ≤ 16 (`:507`). The player record is capped at 256 bytes (`:244`). NaN and Inf are rejected, including hex `f32` bits. That layer does not panic on malformed text.
 
 The scar blob beside it (`astraweave-veil/src/save_blob.rs:68-81`) postcard-decodes a `Vec` of cells, checks the version and a positive cell size (`:70-75`), and rejects more than 4,096 cells (`MAX_SCAR_CELLS` at `:19`, check at `:76`). `insert_into_meta` hex-encodes the blob into `SaveBundleV2.meta`. A hostile `.awsv` is expanded by `aw-save` before either of these parsers runs.
 
@@ -122,17 +122,17 @@ What it already does:
 
 - Fuel: `set_max_operations` default 50_000 (`sandbox.rs:50`, `:263`).
 - Structural caps: string 4_096, array 1_024, map 256, variables 256, functions 64, expr depth 64, call levels 64 (`:51-57`).
-- `set_max_modules(0)` and `disable_symbol` for `eval`, `import`, `export`, `print`, `debug` (`:271-276`).
+- `set_max_modules(0)` and `disable_symbol` for `eval`, `import`, `export`, `print`, `debug` (`:275-281`).
 - Manifest bytes, script bytes, script count, and mod count are capped (`:58-61`, `read_capped` at `:829`).
 - Script and weave paths from a manifest are relative components only (`:752-816`).
 - `timeout_ms` is 0 on the sim conversion (`:334-346`). The comment says the sim executor does not arm a wall clock. Keep that.
-- Host commands are an allowlist: `apply_damage`, `configure`, `despawn`, `move_to`, `play_sound`, `queue_weave`, `set_position`, `sim_roll`, `spawn_particle`, `spawn_prefab` (`:35-46`).
+- Host commands are an allowlist: `apply_damage`, `configure`, `despawn`, `move_to`, `play_sound`, `queue_weave`, `set_position`, `sim_roll`, `spawn_particle`, `spawn_prefab` (`:37-48`).
 - `queue_weave` (`astraweave-scripting/src/sim_mod.rs:254-279`) rejects a template id that does not fit in `u16`, a template the scratch does not know, and a full queue. Origins must fit in `i32`. The per-tick ceiling defaults to 64 (`sandbox.rs:65`).
 
 What it does not do:
 
-- `advertised_memory_bytes` (`sandbox.rs:162-167`) multiplies the structural caps. It is not a process limit and it is not enforced as one. That is SEC-MOD-3.
-- On the `7a58612f` snapshot, the old `script_system` took raw `PhysicsWorld` and `NavMesh` pointers and could load a path if a caller put one on `CScript`. #214 merged and superseded that snapshot. On main, `script_system` (`astraweave-scripting/src/lib.rs:194`) does not place those proxies in scope (`:193`). `script_system_rejects_physics_and_nav_proxies` is at `:1031`. `apply_script_reloads` (`:142-163`) does not read the disk.
+- `advertised_memory_bytes` (`sandbox.rs:167-172`) multiplies the structural caps. It is not a process limit and it is not enforced as one. That is SEC-MOD-3.
+- On `7a58612f`, `script_system` stores raw `PhysicsWorld` and `NavMesh` pointers (`astraweave-scripting/src/lib.rs:209-210`, `:216-217`) and pushes `PhysicsProxy` and `NavMeshProxy` (`:318-326`). It compiles `script.source` (`:272`) and uses `script_path` as a cache key (`:257`). On main, `script_system` (`:194`) does not place those proxies in scope (`:193`). `script_system_rejects_physics_and_nav_proxies` is at `:1031`. `apply_script_reloads` (`:142-163`) copies staged source and does not read the disk.
 
 **SEC-MOD-2.** On #214 and #252, `parse_template_toml` cast the id with `as u16` and only then rejected engine ids, so a value such as `65544` became 8. On main, `mod_queue.rs:231-234` rejects `raw_id < 0` or `raw_id > u16::MAX` before the cast. Radius (`:276-279`) and node `a` (`:286-289`) use the same check-then-cast. `parse_rejects_engine_ids_and_accepts_modifier_data` locks `65536` and `-1`. `65535` stays id `65535`.
 
@@ -199,17 +199,17 @@ Local models only. No cloud provider crate is a dependency of the engine. The cl
 
 `examples/llm_integration` builds `LocalHttpClient` from `LOCAL_LLM_URL` when that variable is set, and will attach an API key when one is set. The Ollama chat example reads `OLLAMA_URL`. Nothing in the engine binds a listen socket for the model. Ollama is a separate process. The engine is the client.
 
-`OLLAMA_MODEL` defaults differ by binary: `phi3:medium` (`astraweave-ai/src/orchestrator.rs:390`), `qwen3.5:4b` (`examples/ollama_probe/src/main.rs:4` and `examples/llm_integration/src/main.rs:132`, via `DEFAULT_QWEN_INSTRUCT_MODEL` at `astraweave-llm/src/qwen3_ollama.rs:50`), and `llama2` (`examples/llm_comprehensive_demo/src/main.rs:166`). That is configuration drift, not a network egress hole.
+`OLLAMA_MODEL` defaults differ by binary: `phi3:medium` (`astraweave-ai/src/orchestrator.rs:390`), `qwen3.5:4b` via `DEFAULT_OLLAMA_MODEL` (`examples/ollama_probe/src/main.rs:4`, read at `:12`), `qwen3.5:4b` via `DEFAULT_QWEN_INSTRUCT_MODEL` (`examples/llm_integration/src/main.rs:132`, constant at `astraweave-llm/src/qwen3_ollama.rs:50`), and `llama2` (`examples/llm_comprehensive_demo/src/main.rs:166`). That is configuration drift, not a network egress hole.
 
 **SEC-LLM-1.** `poc_local_http_client_rejects_non_loopback_url` (feature `ollama`) returns an error for `https://api.openai.com/v1`, including `with_api_key("sk-test")`, and for `allowing_remote_with_api_key` on a userinfo URL. The error text does not contain the key. `loopback_http_client_rejects_remote_redirects` covers a redirect to a remote host. `loopback_http_client_ignores_proxy_env` spawns `loopback_http_probe` with `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` and requests `http://localhost:{port}/`. The `forbid(unsafe_code)` library does not call `set_var` or `remove_var`.
 
 ### Can model text become a path, a shell command, a script, or a sim write?
 
-Searched the LLM, quest, dialogue, memory, and coordination crates for `Command::new` and `std::process`. `std::process::Command::new` appears in test harnesses that spawn the crate's own probe bins (`astraweave-llm/tests/loopback_http_proxy.rs:74`, `tests/ollama_chat_probe.rs:36`, `:144`, `:243`). Those commands take a mode and a URL, not model text. `process::exit` appears in `astraweave-llm/examples/batch_production_validation.rs:51`. No shell sink.
+Searched the LLM, quest, dialogue, memory, and coordination crates for `Command::new` and `std::process`. `std::process::Command::new` appears in test harnesses that spawn the crate's own probe bins (`astraweave-llm/tests/loopback_http_proxy.rs:74`, `tests/ollama_chat_probe.rs:36`, `:144`, `:243`). `ollama_chat_probe` at `:36` passes the mode only. `:144`, `:243`, and `loopback_http_proxy.rs:74` pass a mode and a URL. Those arguments are not model text. `process::exit` appears in `astraweave-llm/examples/batch_production_validation.rs:51`. No shell sink.
 
 | Path | Compiled? | What model text becomes |
 |---|---|---|
-| `plan_parser::parse_llm_response` | Yes | A `PlanIntent` whose steps must match `ToolRegistry`. Unknown acts fail the parse (`astraweave-llm/src/plan_parser.rs:615` area, test rejects `FlyToMoon`). `ToolGuard` denies names `ExecuteCode`, `DeleteFile`, `ModifyWorld` (`astraweave-llm/src/tool_guard.rs:118-120`). `ToolGuard` has no production caller outside tests. The in-engine net server calls `validate_and_execute` on a client plan, not on raw model text. |
+| `plan_parser::parse_llm_response` | Yes | A `PlanIntent` whose steps must match `ToolRegistry`. Unknown acts fail the parse (`astraweave-llm/src/plan_parser.rs:632`, `:669`, tests that include `FlyToMoon`). `ToolGuard` denies names `ExecuteCode`, `DeleteFile`, `ModifyWorld` (`astraweave-llm/src/tool_guard.rs:118-120`). `ToolGuard` has no production caller outside tests. The in-engine net server calls `validate_and_execute` on a client plan, not on raw model text. |
 | `QuestLlmSystem` / `LlmQuestGenerator` | Yes (`astraweave-quests`) | `parse_bounded_model_json` into `LlmQuest` (`astraweave-quests/src/llm_quests.rs:429`; also `:505` and `:542`). `validation_script: Option<String>` is stored (`:152`) and never evaluated. Callers are the crate's tests. |
 | `WorldEventGenerator` | Yes (`astraweave-coordination`) | JSON becomes a `WorldEvent`. `apply_world_state_changes` (`astraweave-coordination/src/world_events.rs:968-1000`) replaces `faction_relations` and `resource_levels` (`:976-988`) and inserts other keys as bool flags (`:991-995`). No production caller outside the crate's tests. The state object is the generator's own struct, not the ECS world. |
 | `astraweave-dialogue/src/llm_dialogue.rs` | Yes (`astraweave-dialogue/src/lib.rs:6`) | `generate_response` (`llm_dialogue.rs:1519`) calls `self.llm_client.complete(&prompt)` (`:1654`). `recorded_line` (`:551`) has no caller outside that file. [#225](https://github.com/lazyxeon/AstraWeave/issues/225) stays open. |
@@ -295,7 +295,7 @@ None in `aw-net-proto`, `astraweave-net`, or `astraweave-ipc`.
 `.github/workflows/security-audit.yml` runs on pushes and pull requests to `main` and `develop`, and on a Sunday cron. `contents: read`. Two jobs:
 
 - `cargo deny check` runs bans, sources, advisories, and licenses. `set -e` fails the job on the first error (`security-audit.yml:38-55`).
-- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:104-117`). Passing `cargo audit` still skips those six.
+- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:104-118`). Passing `cargo audit` still skips those six.
 
 `deny.toml`:
 
@@ -365,7 +365,7 @@ Each fix rejects input. None of them reorder fields, bump `SAVE_SCHEMA_VERSION`,
 
 ### Supply chain
 
-1. #217 and #219 are on `main` and closed. `security-audit.yml` runs bans, sources, advisories, and licenses with `set -e`, so a deny failure fails the job. On `a66304dc`, `unknown-git` is `deny` and `unknown-registry` is `warn`. Leave the unmaintained-crate ignore list.
+1. #217 merged as `a66304dc` and closed #219. `security-audit.yml` runs bans, sources, advisories, and licenses with `set -e`, so a deny failure fails the job. On `a66304dc`, `unknown-git` is `deny` and `unknown-registry` is `warn`. Leave the unmaintained-crate ignore list.
 2. Secret scanning and push protection are already enabled. Leave them on.
 
 ---
@@ -422,14 +422,14 @@ The 2026-10-15 survey treated this text as an unmerged draft and the PoCs as fai
 The pulls named below are closed. This list is the record of those outcomes:
 
 1. **Secret scanning and push protection are already enabled** (`:8`, `:369`). No further settings change is required for SEC-SUPPLY-2.
-2. **#217 / #219** merged as `a66304dc`. The openssl ban stayed. The lockfile no longer contains the package.
+2. **#217 merged** as `a66304dc` and closed #219. The openssl ban stayed. The lockfile no longer contains the package.
 3. **Parser caps are on main.** `aw-save` length cap, `decode_vitals` count cap, `decode_msg` LZ4 cap, `safe_under` on glTF URIs and `load_asset`, `ScriptLoader` path reject, loopback check on the LLM clients, and the `GameServer` 1 MiB message and frame cap (`astraweave-net/src/lib.rs:596-597`, `:951-956`).
 4. **#214 merged** (`d6b07fc8`, 2026-10-15). SEC-MOD-2's id check is on main (`mod_queue.rs:231-233`). `script_system` applies `ScriptReloadQueue` and does not read the disk (`astraweave-scripting/src/lib.rs:142-163`). `timeout_ms` is 0 (`astraweave-security/src/sandbox.rs:350`).
 5. **#252 merged** (`5cba174c`, 2026-10-16). SEC-WEAVE-1 is on main. There is no open rebase onto #214.
 6. **#205 merged** (`cdea968c`, 2026-10-16). The scar-cell cap is on main: `from_postcard` rejects more than 4,096 cells (`astraweave-veil/src/save_blob.rs:19`, `:76`). #275 (`cc2b6c20`), #263 (`e894d019`), and #244 (`a10780f4`) merged. #264 closed without merging.
-7. **#213 closed without merging** (2026-11-26). Do not register the orphan dialogue file. Do not let RAG text become a path.
+7. **#213 closed without merging** (2026-11-26). The dialogue file is registered on main (`astraweave-dialogue/src/lib.rs:6`). Do not let RAG text become a path.
 8. **#215 merged** (`d0452d3e`, 2026-10-16). Readers still have no path jail and no size cap. Readers include `zone_scatter.rs:713-756`, `regional_archetype_mask.rs:243-244` and `:250-251`, `biome_pack.rs:240` and `:376`, and `blueprint_zone.rs:324`.
-9. **#252's IPC cap is on main:** `ipc_ws_config` (`astraweave-ipc/src/lib.rs:18-28`). `run_ws_server` binds whatever address the caller passes.
+9. **The IPC cap is on main:** `ipc_ws_config` (`astraweave-ipc/src/lib.rs:18-28`, from #312). `run_ws_server` binds whatever address the caller passes.
 10. **Gameplay and rendering pulls are closed.** Merged: #243 (`1d3e41be`), #216 (`92727109`), #263 (`e894d019`), #244 (`a10780f4`), #275 (`cc2b6c20`). Closed without merging: #253 and #264. Dependabot: #199 (`455854ee`) and #204 (`8d76a0b2`) merged. #200, #201, #202, and #203 closed without merging.
 
 ---
