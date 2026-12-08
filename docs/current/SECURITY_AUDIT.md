@@ -66,7 +66,7 @@ Severity is impact if the reachable caller is given a hostile file or socket, no
 
 `aw-save` (`persistence/aw-save/src/lib.rs`) is the container. `#![forbid(unsafe_code)]`. On disk: magic `ASVS`, schema `u16`, codec byte, reserved byte, `data_len` `u32`, CRC32, then LZ4 of a postcard `SaveBundleV2`. Schema 2 is current. Schema 1 migrates in `read_awsv` (`persistence/aw-save/src/lib.rs:290-299`). Unknown versions return an error (`:109`, `:298`). Player ids are sanitized to ASCII alphanumerics, `-`, and `_` (`:342-351`), so a player id cannot walk out of the save root.
 
-`astraweave-persistence-ecs` wraps that container. `#![forbid(unsafe_code)]`. `deserialize_ecs_world` (`astraweave-persistence-ecs/src/lib.rs:448-505`) postcard-decodes a `SerializedWorld` and spawns entities. Empty blobs return `Ok` (`:449-451`). `PersistencePlugin` registers `auto_save_system`, which is still a TODO (`:74-76`), and `replay_system`, which advances a tick counter and does not apply events (`:80-105`). The plugin is not registered by a game `App` on `main`. The production caller of the container is `tools/aw_save_cli`.
+`astraweave-persistence-ecs` wraps that container. `#![forbid(unsafe_code)]`. `deserialize_ecs_world` (`astraweave-persistence-ecs/src/lib.rs:656`) postcard-decodes a `SerializedWorld` (`:663`) and spawns entities (`:670`). Empty blobs return `Ok` (`:657-659`). `PersistencePlugin` registers `auto_save_system` (`:66`, `:82-117`), which serializes the world and calls `save_game_with_replay` (`:107-109`), and `replay_system` (`:67`, `:138-187`), which applies due events through `apply_replay_event` (`:177`, `:190`). The plugin is not registered by a game `App` on `main`. The production caller of the container is `tools/aw_save_cli`.
 
 Combat vitals live in `astraweave-combat/src/save.rs`. `#![forbid(unsafe_code)]` on the crate. `combat_vitals` is a hex string: `u32` count, then 72-byte records (entity `u64` plus eight `i64`s). A bad hex digit, an odd length, or a body whose length is not `count * 72` returns `CombatError::BadSave` (`:83-95`, `:157-178`). Uppercase hex is rejected. There is no `unwrap` on this path. `read_combat_meta` also requires `combat_tables` to match the running table hash (`:125-132`). Callers on `main` are the crate's own tests. No game tick calls `decode_vitals` yet.
 
@@ -211,7 +211,7 @@ Searched the LLM, quest, dialogue, memory, and coordination crates for `Command:
 |---|---|---|
 | `plan_parser::parse_llm_response` | Yes | A `PlanIntent` whose steps must match `ToolRegistry`. Unknown acts fail the parse (`astraweave-llm/src/plan_parser.rs:615` area, test rejects `FlyToMoon`). `ToolGuard` denies names `ExecuteCode`, `DeleteFile`, `ModifyWorld` (`astraweave-llm/src/tool_guard.rs:118-120`). `ToolGuard` has no production caller outside tests. The in-engine net server calls `validate_and_execute` on a client plan, not on raw model text. |
 | `QuestLlmSystem` / `LlmQuestGenerator` | Yes (`astraweave-quests`) | `parse_bounded_model_json` into `LlmQuest` (`astraweave-quests/src/llm_quests.rs:429`; also `:505` and `:542`). `validation_script: Option<String>` is stored (`:152`) and never evaluated. Callers are the crate's tests. |
-| `WorldEventGenerator` | Yes (`astraweave-coordination`) | JSON becomes a `WorldEvent`. `apply_world_state_changes` (`world_events.rs:941-967`) replaces `faction_relations` and `resource_levels` and inserts other keys as bool flags. No production caller outside the crate's tests. The state object is the generator's own struct, not the ECS world. |
+| `WorldEventGenerator` | Yes (`astraweave-coordination`) | JSON becomes a `WorldEvent`. `apply_world_state_changes` (`astraweave-coordination/src/world_events.rs:968-1000`) replaces `faction_relations` and `resource_levels` (`:976-988`) and inserts other keys as bool flags (`:991-995`). No production caller outside the crate's tests. The state object is the generator's own struct, not the ECS world. |
 | `astraweave-dialogue/src/llm_dialogue.rs` | **No. Orphan file.** | Not declared from `astraweave-dialogue/src/lib.rs`. It imports `rand::thread_rng` (`llm_dialogue.rs:15`). Already tracked as deferred-failure [#225](https://github.com/lazyxeon/AstraWeave/issues/225). The compiled dialogue crate loads TOML through `toml_loader` and does not call a model. |
 | `load_persona_zip` | Yes | `load_persona_zip` is `astraweave-persona/src/lib.rs:56`. It opens a caller-supplied path (`:57`). Model text is not passed in. The zip member is selected by `by_name("persona_manifest.toml")`, so member names are not a traversal. The manifest is capped at 1 MiB (`MAX_PERSONA_MANIFEST_BYTES` at `:54`, with the zip budgets at `:52-53`). The size check is `:80-84` and the read is `take` at `:87-88`. Callers: `examples/persona_loader` and tests. |
 | PR #213 memory / RAG / persona | Not on `main` | `git grep` of `origin/pr213` under `astraweave-memory`, `astraweave-rag`, `astraweave-persona`, and `astraweave-npc` found no new `Command` or script eval. Persona still opens a path the caller passes. |
@@ -244,7 +244,7 @@ Pack Guard is `tools/xtask/src/fetch_assets.rs`. `is_safe_relative` (`:1473-1486
 
 `safe_under` (`astraweave-security/src/path.rs`) is the jail for `load_uri_bytes` and `decode_image_from_gltf` (base `std::env::current_dir()`), `load_asset` (the assets root), and `mesh_gltf` (the glTF file's parent), and for editor scene serialization, texture gen, and the demo builder. Do not write a third path checker. `is_safe_relative` stays the zip-member check; it does not look at the filesystem.
 
-Terrain RON and JSON readers (`astraweave-terrain/src/zone_scatter.rs` around the `read_to_string` + `serde_json::from_str` helpers, and `regional_archetype_mask.rs:243-244`) also take a caller path with no size cap. They are the same class of hole as cell RON. PR #215 is the terrain streamer and should pick up the same jail rather than grow a new one.
+Terrain RON and JSON readers (`astraweave-terrain/src/zone_scatter.rs:713-753` and `regional_archetype_mask.rs:243-244`) read a caller path with `read_to_string` and no `safe_under` and no size cap. #215 is merged. The gap is still open.
 
 ### Findings
 
@@ -318,7 +318,7 @@ GitHub secret scanning and push protection are enabled on this repository. No wo
 
 ### Fuzz targets that already exist
 
-`cargo-fuzz` targets already live under `astraweave-asset/fuzz`, `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz`. `.github/workflows/fuzz-nightly.yml` runs `fuzz_gltf_json` and `fuzz_cell_ron` from `astraweave-asset/fuzz` (`:31-34`). Pull-request CI runs none (`:6-9`). The targets under `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz` are outside that workflow. Those five directories do not cover `aw-save`, combat vitals, mod manifests, or weave TOML.
+`cargo-fuzz` targets live under `persistence/aw-save/fuzz`, `astraweave-combat/fuzz`, `astraweave-asset/fuzz`, `net/aw-net-proto/fuzz`, `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz`. `.github/workflows/fuzz-nightly.yml` runs five: `fuzz_awsv` (`persistence/aw-save/fuzz`, `:27-28`), `fuzz_vitals` (`astraweave-combat/fuzz`, `:29-30`), `fuzz_gltf_json` and `fuzz_cell_ron` (`astraweave-asset/fuzz`, `:31-34`), and `fuzz_decode_msg` (`net/aw-net-proto/fuzz`, `:35-36`). Pull-request CI runs none (`:6-9`). The targets under `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz` are outside that workflow. Nightly fuzzing does not cover mod manifests or weave TOML.
 
 ---
 
@@ -374,13 +374,13 @@ Each fix rejects input. None of them reorder fields, bump `SAVE_SCHEMA_VERSION`,
 
 PR CI does not run fuzzing today, and it should stay that way. `.github/workflows/fuzz-nightly.yml` runs `fuzz_awsv`, `fuzz_vitals`, `fuzz_gltf_json`, `fuzz_cell_ron`, and `fuzz_decode_msg` (`:27-36`) on `schedule` and `workflow_dispatch` (`:6-9`). Adding the remaining `fuzz/` crates to `pull_request` would add a non-deterministic, open-ended job to every review.
 
-Add `.github/workflows/fuzz-nightly.yml` only:
+`.github/workflows/fuzz-nightly.yml` is the checked-in nightly workflow:
 
-- Triggers: `schedule` (nightly) and `workflow_dispatch`. Not `pull_request`, not `push`.
-- One job, `ubuntu-latest`, `timeout-minutes: 30`.
-- Install `cargo-fuzz` once, cache it.
-- For each target, `cargo fuzz run <name> -- -max_total_time=120`. A crash fails the nightly job and should become an issue. It does not fail a feature PR.
-- Commit a tiny seed corpus (valid minimal files plus the PoC inputs from this audit). Do not commit a multi-megabyte corpus.
+- Triggers: `schedule` (`30 7 * * *`) and `workflow_dispatch` (`.github/workflows/fuzz-nightly.yml:6-9`).
+- The `fuzz` job is a five-row matrix on `ubuntu-latest` with `timeout-minutes: 25` (`:19-36`).
+- The job caches `cargo-fuzz` and installs 0.13.1 when the binary is missing (`:46-56`).
+- Each row runs `cargo +$AW_NIGHTLY fuzz run ${{ matrix.target }} -- -max_total_time=120` (`:63`). A crash fails that nightly job. It does not fail a pull request.
+- No `fuzz/` directory commits a seed corpus.
 
 Targets, in this order, each a thin wrapper that returns on `Err` and panics only on a caught panic or a timeout inside the parser:
 
@@ -417,7 +417,7 @@ The fixes above are reject-only on inputs that are not in the replay fixtures.
 
 ## Merge order
 
-This pull request is the review draft. It does not merge. The failing PoCs are the evidence. Do not delete them to make CI green. Land the caps, and the same tests go green.
+The 2026-10-15 survey treated this text as an unmerged draft and the PoCs as failing evidence. The caps are on main. The PoCs are green regression tests. Do not delete them.
 
 Open feature PRs that touch the same files, and the order to use:
 
@@ -427,8 +427,8 @@ Open feature PRs that touch the same files, and the order to use:
 4. **PR #214 before any new sandbox work.** Fix SEC-MOD-2 (id cast) and keep the old `script_system` from reading the disk, on that branch. It already has the fuel limit, the allowlist, and `timeout_ms = 0`.
 5. **PR #252 rebases onto #214** if both are still open, because both carry `astraweave-weaving/src/mod_queue.rs`. Fix SEC-WEAVE-1 (origin range) once, on the branch that owns `push_ice` after the rebase. Do not fork `parse_template_toml`.
 6. **PR #205 rebases onto step 3** so the greybox checkpoint inherits the container cap. Its edit-log parser is already bounded. The scar-cell cap is on main: `from_postcard` rejects more than 4,096 cells (`astraweave-veil/src/save_blob.rs:19`, `:76`). Child branches of #205 (#275, #264, #263, #244) rebase after #205 does.
-7. **PR #213 rebases onto step 3** so the memory work inherits the loopback check. Do not register the orphan dialogue file. Do not let RAG text become a path.
-8. **PR #215 (terrain streamer)** uses the cell-path jail from step 3 instead of a new one.
+7. **#213 was closed without merging.** There is no rebase onto step 3. Do not register the orphan dialogue file. Do not let RAG text become a path.
+8. **#215 (terrain streamer) is merged.** The readers still have no path jail and no size cap (`astraweave-terrain/src/zone_scatter.rs:713-753`, `load_from_files` at `regional_archetype_mask.rs:238`, reads `:243-244`). That gap stays open on main.
 9. **PR #252's IPC edit** picks up the 1 MiB cap from step 3. On main that cap is `ipc_ws_config` (`astraweave-ipc/src/lib.rs:18-28`). `run_ws_server` binds whatever address the caller passes.
 10. Gameplay and rendering drafts (#243, #216, #253, #275, #263, #264, #244) do not need to wait, except where they sit on #205 or edit `aw-save` / `mod_queue.rs` / `astraweave-llm/src/lib.rs`. Those rebase. Dependabot bumps (#199–#204) stay separate from the security PR.
 
@@ -442,7 +442,7 @@ Not opened by this change. Label `deferred-failure`. Owner is `@lazyxeon` (repos
 
 | ID | Title to open | Owner | Plan | Already tracked? |
 |---|---|---|---|---|
-| SEC-SAVE-3 | Scar-field cell cap is on main | `@lazyxeon` | `from_postcard` rejects `wire.cells.len() > MAX_SCAR_CELLS` (4,096, `astraweave-veil/src/save_blob.rs:19`, check `:76`). | Landed on main |
+| SEC-ASSET-3 | Terrain readers have no path jail or size cap | `@lazyxeon` | Jail `zone_scatter` JSON loads (`astraweave-terrain/src/zone_scatter.rs:713-753`) and `load_from_files` (`regional_archetype_mask.rs:238`, reads `:243-244`) with `safe_under` and a size cap. | #215 is merged. The readers are still open. |
 | SEC-MOD-1 | Script path read and raw host pointers | `@lazyxeon` | On #214, keep fuel and `timeout_ms = 0`. Stop the old `script_system` from reading `script_path`. Leave `PhysicsProxy` off the mod tick. | The tick does not read `script_path` off disk (`apply_script_reloads`, `astraweave-scripting/src/lib.rs:142-163`). That apply is not a path jail. The live `Entity::from_raw` sites are `lib.rs:455`, `:476`, and `:503`. |
 | SEC-LLM-2 | Quest and world-event JSON | `@lazyxeon` | Keep both off the tick. Model text is capped at 64 KiB before parsing (`parse_bounded_model_json`, `astraweave-llm/src/lib.rs:905-909`). Do not eval `validation_script`. World-event floats have no range check. | The 64 KiB cap is on main |
 | SEC-LLM-3 | Full prompts are logged; sanitizer prefixes `SAFE:` | `@lazyxeon` | Delete the prompt dump. Leave the sanitizer dormant or make it actually reject. The default domain list is `"localhost"` only (`astraweave-security/src/lib.rs:334-336`). | S0-2 |
