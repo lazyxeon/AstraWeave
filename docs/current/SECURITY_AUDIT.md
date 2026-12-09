@@ -2,7 +2,7 @@
 
 > **2026-10-16 survey:** This survey is pinned to `f1109340`. #205, #214, #217, #244, #252, #275, #312, #316, #318, #325, #327, #329, and #331 are on main at `84d3888a`. Sentences below that say those pulls are not on main, or that `llm_dialogue.rs` is an undeclared orphan with `thread_rng`, are the survey, not the current tree.
 
-> **Current as of 2026-10-21** (`main` @ `49d289eb` for the #388 and #397 sentences in this banner. The survey body was checked at `556a305c` unless a sentence names a later commit or [PR #758](https://github.com/lazyxeon/AstraWeave/pull/758)). #325 cleared the patched supply-chain advisories. #365 resolved RUSTSEC-2026-0370, 0371, and 0372 with no ignore. `eframe` is built without AccessKit. Editor file dialogs are `rfd` 0.17. The editor `kittest` feature is gone. #368 covers the six clicks with synthetic `RawInput`. #366 step 2, `egui_kittest`, waits on upstream AccessKit and zbus 6. The ignored leftovers are #305, #309, #310, and #321–#323. #308 no longer has an ignore: `wayland-scanner` 0.31.11 uses `quick-xml` 0.41.0. #306 no longer has an ignore: `mikktspace` uses its `glam` backend, so `nalgebra` 0.26 is gone. #320 no longer has an ignore: postcard is `default-features = false` plus `alloc`, so `atomic-polyfill` is gone. #320 is closed. The fix is #387. `rustls-webpki` is 0.103.16 and `webpki-roots` is 1.0.10. RUSTSEC-2026-0381 and RUSTSEC-2026-0382 are fixed with no ignore. #311 no longer has an ignore: `aw_trace_sync` parses trace front-matter with `yaml_serde`. #307 no longer has an ignore: `indicatif` 0.18 replaces `number_prefix`. #353 vendors `third_party/candle-core` (crates.io 0.8.4) pinned to `zip` 9.7.0 ([PR #758](https://github.com/lazyxeon/AstraWeave/pull/758)). `zip` 1.1.4 is not in `Cargo.lock`. There is no audit ignore for RUSTSEC-2026-0367, 0368, or 0369. [PR #758](https://github.com/lazyxeon/AstraWeave/pull/758) pins `url` 2.5.9 and `form_urlencoded` 1.2.3, which that `url` release requires, moves `quinn-udp` to 0.5.16, and removes `chrono`. [#756](https://github.com/lazyxeon/AstraWeave/issues/756) tracks the `main` audit failure: privilege escalation, RUSTSEC-2026-0548 (`zip`); denial of service, RUSTSEC-2026-0538 (`quinn-udp`); unmaintained, RUSTSEC-2026-0543 (`chrono`). `url` 2.5.9 also fixes stack overflow, RUSTSEC-2026-0592, a later advisory. No ignore was added. #324 is closed. The fix is #353. #217 closed #219 and #256: `openssl` is not in `Cargo.lock`, and `deny.toml` still bans it. #327 dropped `net` from the workspace `tokio` features. #326 is closed. `dig_sphere` applies a sphere `Subtract` brush (#329). The greybox golden is `b6a9d5a2c5da28a6` (#330). `gravity.rs` is deleted. #336 and #253 are closed. Greybox startup runs `run_aravath_slice` once (#275, #343). Each sword hit reuses that `sword_hp`. A checkpoint stores the demolition command log. #331 declares `llm_dialogue` and removes `thread_rng`. `recorded_line` is a pure helper with no non-test caller yet. `AIArbiter`, `GoapPlanner`, and `GravityManager` stay off the tick. #257 and #258 are closed. The fix is #382. #225 and #259 stay open. #253 is closed. The local field is required case `local_sim`. #340 closed #273 and #338. #333 closed #218. #254, #242, #314, #304, and #274 stay open. Profile `ci-pr` still excludes GPU render passes, lavapipe fluid smokes, and `test_qwen3_variants`. #388 (`43b1b48f`) closed #295. SEC-WEAVE-1 is on main: `queue_weave` returns `OutsideIsland` outside ±2048 cells and does not saturate. `meters_to_cell` returns `None` before the cast when the metre value is non-finite or `m * 1000` is below `i32::MIN as f32` or at or above `i32::MAX as f32`. `compile_legacy` drops those origins and a non-finite or non-positive-square wind delta. `push_ice` `debug_assert`s the island bound and still emits the sheet. In-range weaving replay bytes stay on `NullField`. #397 (`49d289eb`) closed #260. GitHub linked the issue to that pull. The mod host rejects an origin outside ±2048 before the cast is stored. A failed `run_one` drops that call's casts. An earlier script for the same agent that already returned `Ok` stays applied.
+> **Current as of 2026-10-21** (`main` @ `49d289eb` for the #388 and #397 sentences in this banner. The survey body was checked at `556a305c` unless a sentence names a later commit or [PR #758](https://github.com/lazyxeon/AstraWeave/pull/758)). #325 cleared the patched supply-chain advisories. #365 resolved RUSTSEC-2026-0370, 0371, and 0372 with no ignore. `eframe` is built without AccessKit. Editor file dialogs are `rfd` 0.17. The editor `kittest` feature is gone. #368 covers the six clicks with synthetic `RawInput`. #366 step 2, `egui_kittest`, waits on upstream AccessKit and zbus 6. The ignored leftovers are #305, #309, #310, and #321–#323. #308 no longer has an ignore: `wayland-scanner` 0.31.11 uses `quick-xml` 0.41.0. #306 no longer has an ignore: `mikktspace` uses its `glam` backend, so `nalgebra` 0.26 is gone. #320 no longer has an ignore: postcard is `default-features = false` plus `alloc`, so `atomic-polyfill` is gone. #320 is closed. The fix is #387. `rustls-webpki` is 0.103.16 and `webpki-roots` is 1.0.10. RUSTSEC-2026-0381 and RUSTSEC-2026-0382 are fixed with no ignore. #311 no longer has an ignore: `aw_trace_sync` parses trace front-matter with `yaml_serde`. #307 no longer has an ignore: `indicatif` 0.18 replaces `number_prefix`. #353 vendors `third_party/candle-core` (crates.io 0.8.4) pinned to `zip` 9.7.0 ([PR #758](https://github.com/lazyxeon/AstraWeave/pull/758)). `zip` 1.1.4 is not in the root `Cargo.lock`, `tools/parse_probe/Cargo.lock`, `crates/astraweave-blend/fuzz/Cargo.lock`, or `astraweave-ecs/fuzz/Cargo.lock`. There is no audit ignore for RUSTSEC-2026-0367, 0368, or 0369. [PR #758](https://github.com/lazyxeon/AstraWeave/pull/758) pins `url` 2.5.9 and `form_urlencoded` 1.2.3, which that `url` release requires, moves `quinn-udp` to 0.5.16, and removes `chrono`. [#756](https://github.com/lazyxeon/AstraWeave/issues/756) tracked the `main` audit failure and closed on 2026-11-26: privilege escalation, RUSTSEC-2026-0548 (`zip`); denial of service, RUSTSEC-2026-0538 (`quinn-udp`); unmaintained, RUSTSEC-2026-0543 (`chrono`). `url` 2.5.9 also fixes stack overflow, RUSTSEC-2026-0592, a later advisory. No ignore was added. #324 is closed. The fix is #353. #217 closed #219 and #256: `openssl` is not in the root `Cargo.lock`, `tools/parse_probe/Cargo.lock`, `crates/astraweave-blend/fuzz/Cargo.lock`, or `astraweave-ecs/fuzz/Cargo.lock`, and `deny.toml` still bans it. #327 dropped `net` from the workspace `tokio` features. #326 is closed. `dig_sphere` applies a sphere `Subtract` brush (#329). The greybox golden is `b6a9d5a2c5da28a6` (#330). `gravity.rs` is deleted. #336 and #253 are closed. Greybox startup runs `run_aravath_slice` once (#275, #343). Each sword hit reuses that `sword_hp`. A checkpoint stores the demolition command log. #331 declares `llm_dialogue` and removes `thread_rng`. `recorded_line` is a pure helper with no non-test caller yet. `AIArbiter`, `GoapPlanner`, and `GravityManager` stay off the tick. #257 and #258 are closed. The fix is #382. #225 and #259 stay open. #253 is closed. The local field is required case `local_sim`. #340 closed #273 and #338. #333 closed #218. #254, #242, and #314 stay open. #304 closed on 2026-11-03. #274 closed on 2026-11-06. Profile `ci-pr` still excludes GPU render passes, lavapipe fluid smokes, and `test_qwen3_variants`. #388 (`43b1b48f`) closed #295. SEC-WEAVE-1 is on main: `queue_weave` returns `OutsideIsland` outside ±2048 cells and does not saturate. `meters_to_cell` returns `None` before the cast when the metre value is non-finite or `m * 1000` is below `i32::MIN as f32` or at or above `i32::MAX as f32`. `compile_legacy` drops those origins and a non-finite or non-positive-square wind delta. `push_ice` `debug_assert`s the island bound and still emits the sheet. In-range weaving replay bytes stay on `NullField`. #397 (`49d289eb`) closed #260. GitHub linked the issue to that pull. The mod host rejects an origin outside ±2048 before the cast is stored. A failed `run_one` drops that call's casts. An earlier script for the same agent that already returned `Ok` stays applied.
 **Status:** Caps from this audit that already had a failing proof on `main` are landed. PR-side items stay on their branches.
 **Date:** 2026-10-15
 **Secret scanning:** GitHub secret scanning and push protection are enabled on this repository. No further settings change is required for SEC-SUPPLY-2.
@@ -43,17 +43,17 @@ Severity is impact if the reachable caller is given a hostile file or socket, no
 |---|---|---|---|---|---|
 | SEC-NET-1 | Critical | Closed on main | `aw-net-server` default config | Yes, `spawn_server` | Binds `127.0.0.1:8788` and `:8789` (`net/aw-net-server/src/lib.rs:196-197`). Release `spawn_server` refuses `PUBLISHED_DEV_KEY` (`:342-347`). `ServerConfig::default` still holds `dev_default()` on every build (`:202`). `db_path` is `:201`. `admin_token` is `:204`. `--ws-listen` and `--http-listen` can opt into non-loopback (`net/aw-net-server/src/main.rs:78-88`) |
 | SEC-NET-2 | High | Closed on main | `astraweave-net` `GameServer` | Yes, examples | `actor_id` is ignored (`astraweave-net/src/lib.rs:817`, `:851`). `hello_token_accepted` applies (`:920-936`). `handle_conn` accepts with `engine_ws_config()` (`:596-597`): message and frame are 1 MiB (`MAX_ENGINE_WS_MESSAGE` at `:951`, `:955-956`) |
-| SEC-SAVE-1 | High | Closed on main | `aw-save` `read_any_version` | Yes, `aw_save_cli` | `data_len` above 4 MiB is rejected before allocation (`persistence/aw-save/src/lib.rs:367-371`). LZ4 output above 16 MiB is rejected before decompress (`:446-456`) |
+| SEC-SAVE-1 | High | Closed on main | `aw-save` `read_any_version` | Yes. Callers include `aw_save_cli`, Aravath checkpoints, and `examples/save_integration` | `data_len` above 4 MiB is rejected before allocation (`persistence/aw-save/src/lib.rs:367-371`). LZ4 output above 16 MiB is rejected before decompress (`:446-456`) |
 | SEC-NET-3 | High | Closed on main | `aw-net-proto` `decode_msg` | Yes, matchmaking server | An LZ4-declared output above 4 MiB is rejected in `decompress_lz4_capped` (`net/aw-net-proto/src/lib.rs:268`; cap at `:10`). The `Codec::PostcardLz4` arm is `:296-300` |
 | SEC-ASSET-1 | High | Closed on main | glTF URI + cell `load_asset` | Yes, editor and scene streaming | `../` is rejected by `safe_under` before the read (`astraweave-asset/src/lib.rs:837-838`, `cell_loader.rs:224-225`) |
 | SEC-MOD-1 | High | Open | `astraweave-scripting` `script_system` | Examples only | The tick does not read `script_path` off disk (`astraweave-scripting/src/lib.rs:142-163`). The live `Entity::from_raw` sites are `lib.rs:455`, `:476`, and `:503` |
 | SEC-LLM-1 | High | Closed on main | `LocalHttpClient` / Ollama constructors | Example + any `OLLAMA_URL` | A loopback URL is not enough: proxy env and redirects can still send the prompt. `loopback_http_client` closes that. `allowing_remote` is the explicit default-client opt-in |
 | SEC-ASSET-2 | Medium | Closed on main | Pack Guard zip + `image` decode | `xtask` and glTF image path | `unpack_zip` caps entries at 10_000 and declared uncompressed bytes at 512 MiB (`tools/xtask/src/fetch_assets.rs:1624-1625`, `:1630-1635`, `:1647-1651`). `load_persona_zip` uses the same budgets (`astraweave-persona/src/lib.rs:52-53`). Image decode is 64 MiB and a 4096 edge (`astraweave-asset/src/image_limits.rs:10-12`) |
 | SEC-SAVE-2 | Medium | Closed on main | `decode_vitals` | Public API, tests only | More than 4,096 records are rejected (`astraweave-combat/src/save.rs:95`; cap at `:14`) |
-| SEC-LLM-2 | Medium | Open | Quest + world-event JSON | Compiled, no production caller | Model JSON is applied to in-memory world flags with no size cap |
+| SEC-LLM-2 | Medium | Open | Quest + world-event JSON | Compiled, no production caller | Model JSON is capped at 64 KiB before parsing (`parse_bounded_model_json`, `astraweave-llm/src/lib.rs:905-909`) |
 | SEC-LLM-3 | Medium | Open | `sanitize_llm_prompt`, prompt logs | Dormant sanitizer; logs are live | S0-2 and S0-3 still match the code |
 | SEC-SUPPLY-1 | Medium | Closed on main | `security-audit.yml` | CI | `set -e` runs bans, sources, advisories, and licenses (`.github/workflows/security-audit.yml:38-55`). A deny failure fails the job. `cargo audit` still ignores the six IDs in `.cargo/audit.toml` |
-| SEC-SAVE-3 | Medium | Not on main | Scar blob on PR #205 | Not on `main` | Postcard cell list has no count cap |
+| SEC-SAVE-3 | Medium | Closed on main | Scar blob `from_postcard` | Yes, `load_checkpoint` | `wire.cells` longer than 4,096 is rejected (`MAX_SCAR_CELLS` at `astraweave-veil/src/save_blob.rs:19`, check at `:76`). `load_checkpoint` calls `read_from_meta` (`aravath_runtime/src/save.rs:260`) |
 | SEC-MOD-2 | Medium | Closed on main | `parse_template_toml` | Yes | Ids outside `u16` are rejected before `as u16` |
 | SEC-WEAVE-1 | Medium | Closed (#388, #295) | `queue_weave` on main | Yes | Origins outside ±2048 cells return `OutsideIsland`. The conversion is not saturated |
 | SEC-MOD-3 | Low | Not on main | PR #214 fuel vs RSS | Not on `main` | Operation budget is real; memory cap is arithmetic, not a process limit |
@@ -64,9 +64,9 @@ Severity is impact if the reachable caller is given a hostile file or socket, no
 
 ### What exists
 
-`aw-save` (`persistence/aw-save/src/lib.rs`) is the container. `#![forbid(unsafe_code)]`. On disk: magic `ASVS`, schema `u16`, codec byte, reserved byte, `data_len` `u32`, CRC32, then LZ4 of a postcard `SaveBundleV2`. Schema 2 is current. Schema 1 migrates in `read_awsv` (`persistence/aw-save/src/lib.rs:290-299`). Unknown versions return an error (`:109`, `:298`). Player ids are sanitized to ASCII alphanumerics, `-`, and `_` (`:342-351`), so a player id cannot walk out of the save root.
+`aw-save` (`persistence/aw-save/src/lib.rs`) is the container. `#![forbid(unsafe_code)]`. On disk: magic `ASVS`, schema `u16`, codec byte, reserved byte, `data_len` `u32`, CRC32, then LZ4 of a postcard `SaveBundleV2`. Schema 2 is current. Schema 1 migrates in `migrate_file_to_latest` (`persistence/aw-save/src/lib.rs:147-152`) and in `bundle_from_any` (`:349-351`), which `read_awsv` calls (`:337`). Unknown versions return an error (`:152`, `:353`). `sanitize` (`:459-468`) keeps ASCII alphanumerics, `-`, and `_`, so a player id cannot walk out of the save root.
 
-`astraweave-persistence-ecs` wraps that container. `#![forbid(unsafe_code)]`. `deserialize_ecs_world` (`astraweave-persistence-ecs/src/lib.rs:448-505`) postcard-decodes a `SerializedWorld` and spawns entities. Empty blobs return `Ok` (`:449-451`). `PersistencePlugin` registers `auto_save_system`, which is still a TODO (`:74-76`), and `replay_system`, which advances a tick counter and does not apply events (`:80-105`). The plugin is not registered by a game `App` on `main`. The production caller of the container is `tools/aw_save_cli`.
+`astraweave-persistence-ecs` wraps that container. `#![forbid(unsafe_code)]`. `deserialize_ecs_world` (`astraweave-persistence-ecs/src/lib.rs:656`) postcard-decodes a `SerializedWorld` (`:663`) and spawns entities (`:670`). Empty blobs return `Ok` (`:657-659`). `PersistencePlugin` registers `auto_save_system` (`:66`, `:82-117`), which serializes the world and calls `save_game_with_replay` (`:107-109`), and `replay_system` (`:67`, `:138-187`), which applies due events through `apply_replay_event` (`:177`, `:190`). The plugin is not registered by a game `App` on `main`. Callers of the container include `tools/aw_save_cli`, `save_checkpoint` and `load_checkpoint` (`aravath_runtime/src/save.rs:149`, `:222`, reached from `aravath_runtime/src/main.rs:389` and `:397`), and `examples/save_integration/src/main.rs:95`. `CPersistenceManager` holds a `SaveManager` (`astraweave-persistence-ecs/src/lib.rs:19`). `save_game_with_replay` (`:305`) calls `save_manager.save` (`:351`). `save_game` (`:294`) calls `save_game_with_replay`.
 
 Combat vitals live in `astraweave-combat/src/save.rs`. `#![forbid(unsafe_code)]` on the crate. `combat_vitals` is a hex string: `u32` count, then 72-byte records (entity `u64` plus eight `i64`s). A bad hex digit, an odd length, or a body whose length is not `count * 72` returns `CombatError::BadSave` (`:83-95`, `:157-178`). Uppercase hex is rejected. There is no `unwrap` on this path. `read_combat_meta` also requires `combat_tables` to match the running table hash (`:125-132`). Callers on `main` are the crate's own tests. No game tick calls `decode_vitals` yet.
 
@@ -74,9 +74,9 @@ Combat vitals live in `astraweave-combat/src/save.rs`. `#![forbid(unsafe_code)]`
 
 ### PR #205 greybox checkpoint
 
-`aravath_runtime/src/save.rs` on `5048c630` writes a checkpoint through `SaveManager`. The edit log is capped before it is stored: 16_384 edits, coordinates inside ±2_048, 2 MiB of text, finite densities inside ±100, material id ≤ 16 (`aravath_runtime/src/save.rs:102-175`). The player record is capped at 256 bytes (`:76-78`). NaN and Inf are rejected, including hex `f32` bits. That layer does not panic on malformed text.
+`aravath_runtime/src/save.rs` writes a checkpoint through `SaveManager`. `save_checkpoint` (`:148`) stores the edit log with `encode_edits` (`:151`, `:462-477`) and does not apply the edit-log caps. Those caps run when `load_checkpoint` (`:221`) calls `decode_edits` (`:227`, `:479`): 16_384 edits (`MAX_EDITS` at `:305`, check `:488`), coordinates inside ±2_048 (`MAX_EDIT_COORD` at `:307`, check `:501`), 2 MiB of text (`MAX_EDIT_TEXT` at `:308`, check `:483`), finite densities inside ±100 (`:504`), and material id ≤ 16 (`:507`). The player record is capped at 256 bytes on that load (`:244`). NaN and Inf are rejected on that load, including eight-digit hex `f32` bits (`decode_f32` at `:317-319`, density check at `:504`, `finite_limited` at `:330`). That layer does not panic on malformed text.
 
-The scar blob beside it (`astraweave-veil/src/save_blob.rs:65-80` on the same commit) postcard-decodes a `Vec` of cells with a version check and a positive cell size, and no cell-count cap. `insert_into_meta` hex-encodes the blob into `SaveBundleV2.meta`. A hostile `.awsv` is expanded by `aw-save` before either of these parsers runs.
+The scar blob beside it (`astraweave-veil/src/save_blob.rs:68-81`) postcard-decodes a `Vec` of cells, checks the version and a positive cell size (`:70-75`), and rejects more than 4,096 cells (`MAX_SCAR_CELLS` at `:19`, check at `:76`). `insert_into_meta` hex-encodes the blob into `SaveBundleV2.meta`. A hostile `.awsv` is expanded by `aw-save` before either of these parsers runs.
 
 ### Findings
 
@@ -88,9 +88,9 @@ PoC `poc_awsv_rejects_oversized_declared_payload` rejects an 8 MiB `data_len` at
 
 PoC `poc_vitals_rejects_more_than_4096_records` is green.
 
-**SEC-SAVE-3 (PR #205 only).** Scar `from_postcard` has no cap on `wire.cells`. Fix it on that branch. Do not copy the parser onto `main`.
+**SEC-SAVE-3.** `from_postcard` rejects a cell list longer than `MAX_SCAR_CELLS` (4,096 at `astraweave-veil/src/save_blob.rs:19`, check at `:76`). `load_checkpoint` reaches that check through `read_from_meta` (`aravath_runtime/src/save.rs:260`).
 
-`file_name().unwrap()` in `write_or_update_index` and `scan_dir_for_meta` (`persistence/aw-save/src/lib.rs:217`, `:243`) runs on directory entries, not on the hostile payload. `format_description::parse(...).unwrap()` in `save` (`:57-59`) is a constant format string. Neither is the bomb.
+`file_name().unwrap()` in `write_or_update_index` and `scan_dir_for_meta` (`persistence/aw-save/src/lib.rs:262-264`, `:290`) runs on directory entries, not on the hostile payload. `format_description::parse_borrowed::<1>(...)` in `save` (`:96-101`) uses `.unwrap_or_else` onto a second `parse_borrowed(...).unwrap()`. The format string is constant. Neither is the bomb.
 
 ### Unsafe on this path
 
@@ -112,7 +112,7 @@ There is no wall-clock timeout on `script_system`. There is no process RSS cap. 
 
 The host API registers `log`, `spawn_prefab`, `despawn`, `set_position`, `apply_damage`, `play_sound`, `spawn_particle`, `raycast`, and `find_path`. `play_sound` queues `ScriptCommand::PlaySound` (`astraweave-scripting/src/api.rs:51-54`). That function does not open the path. Prefab names outside `"enemy_grunt"` and `"crate"` still spawn an entity (`astraweave-scripting/src/lib.rs:111-123`). `queue_weave` is on main (`astraweave-weaving/src/mod_queue.rs:215`).
 
-`astraweave-security::execute_script_sandboxed` (`astraweave-security/src/lib.rs:372-405`) compiles and evals whatever source it is given. `allowed_functions` is never read. `max_memory_bytes` is stored and never passed to Rhai. The timeout is `tokio::time::timeout`, which is a wall clock and must not move onto a sim tick. `SecurityPlugin` is built only from tests. This is S0-3, still accurate. `astraweave-scripting` declares a dependency on `astraweave-security` and does not call it.
+`astraweave-security::execute_script_sandboxed` (`astraweave-security/src/lib.rs:372-405`) compiles and evals whatever source it is given. `allowed_functions` is never read. `max_memory_bytes` is stored and never passed to Rhai. The timeout is `tokio::time::timeout`, which is a wall clock and must not move onto a sim tick. `SecurityPlugin` is built only from tests. This is S0-3, still accurate. `astraweave-scripting` calls `astraweave-security` (`lib.rs:22-23`, `:232`, `:253`, `loader.rs:20`, `sim_mod.rs:12-16`, `api.rs:1`). It does not call `execute_script_sandboxed` or `SecurityPlugin`.
 
 ### PR #214
 
@@ -122,17 +122,17 @@ What it already does:
 
 - Fuel: `set_max_operations` default 50_000 (`sandbox.rs:50`, `:263`).
 - Structural caps: string 4_096, array 1_024, map 256, variables 256, functions 64, expr depth 64, call levels 64 (`:51-57`).
-- `set_max_modules(0)` and `disable_symbol` for `eval`, `import`, `export`, `print`, `debug` (`:271-276`).
+- `set_max_modules(0)` and `disable_symbol` for `eval`, `import`, `export`, `print`, `debug` (`:275-281`).
 - Manifest bytes, script bytes, script count, and mod count are capped (`:58-61`, `read_capped` at `:829`).
 - Script and weave paths from a manifest are relative components only (`:752-816`).
 - `timeout_ms` is 0 on the sim conversion (`:334-346`). The comment says the sim executor does not arm a wall clock. Keep that.
-- Host commands are an allowlist: `apply_damage`, `configure`, `despawn`, `move_to`, `play_sound`, `queue_weave`, `set_position`, `sim_roll`, `spawn_particle`, `spawn_prefab` (`:35-46`).
+- Host commands are an allowlist: `apply_damage`, `configure`, `despawn`, `move_to`, `play_sound`, `queue_weave`, `set_position`, `sim_roll`, `spawn_particle`, `spawn_prefab` (`:37-48`).
 - `queue_weave` (`astraweave-scripting/src/sim_mod.rs:254-279`) rejects a template id that does not fit in `u16`, a template the scratch does not know, and a full queue. Origins must fit in `i32`. The per-tick ceiling defaults to 64 (`sandbox.rs:65`).
 
 What it does not do:
 
-- `advertised_memory_bytes` (`sandbox.rs:162-167`) multiplies the structural caps. It is not a process limit and it is not enforced as one. That is SEC-MOD-3.
-- The old `script_system` is still in `astraweave-scripting/src/lib.rs` on that branch, still taking raw `PhysicsWorld` and `NavMesh` pointers and still able to load a path if a caller puts one on `CScript`. The new tick comment says reloads come from `ScriptReloadQueue` and do not stat the filesystem. Both systems exist. The old one is the escape.
+- `advertised_memory_bytes` (`sandbox.rs:167-172`) multiplies the structural caps. It is not a process limit and it is not enforced as one. That is SEC-MOD-3.
+- On `7a58612f`, `script_system` stores raw `PhysicsWorld` and `NavMesh` pointers (`astraweave-scripting/src/lib.rs:209-210`, `:216-217`) and pushes `PhysicsProxy` and `NavMeshProxy` (`:318-326`). It compiles `script.source` (`:272`) and uses `script_path` as a cache key (`:257`). On main, `script_system` (`:194`) does not place those proxies in scope (`:193`). `script_system_rejects_physics_and_nav_proxies` is at `:1031`. `apply_script_reloads` (`:142-163`) copies staged source and does not read the disk.
 
 **SEC-MOD-2.** On #214 and #252, `parse_template_toml` cast the id with `as u16` and only then rejected engine ids, so a value such as `65544` became 8. On main, `mod_queue.rs:231-234` rejects `raw_id < 0` or `raw_id > u16::MAX` before the cast. Radius (`:276-279`) and node `a` (`:286-289`) use the same check-then-cast. `parse_rejects_engine_ids_and_accepts_modifier_data` locks `65536` and `-1`. `65535` stays id `65535`.
 
@@ -199,26 +199,26 @@ Local models only. No cloud provider crate is a dependency of the engine. The cl
 
 `examples/llm_integration` builds `LocalHttpClient` from `LOCAL_LLM_URL` when that variable is set, and will attach an API key when one is set. The Ollama chat example reads `OLLAMA_URL`. Nothing in the engine binds a listen socket for the model. Ollama is a separate process. The engine is the client.
 
-`OLLAMA_MODEL` defaults differ by binary (`phi3:medium` in one path, `qwen3` names in others). That is configuration drift, not a network egress hole.
+`OLLAMA_MODEL` defaults differ by binary: `phi3:medium` (`astraweave-ai/src/orchestrator.rs:390`), `qwen3.5:4b` via `DEFAULT_OLLAMA_MODEL` (`examples/ollama_probe/src/main.rs:4`, read at `:12`), `qwen3.5:4b` via `DEFAULT_QWEN_INSTRUCT_MODEL` (`examples/llm_integration/src/main.rs:132`, constant at `astraweave-llm/src/qwen3_ollama.rs:50`), and `llama2` (`examples/llm_comprehensive_demo/src/main.rs:166`). That is configuration drift, not a network egress hole.
 
 **SEC-LLM-1.** `poc_local_http_client_rejects_non_loopback_url` (feature `ollama`) returns an error for `https://api.openai.com/v1`, including `with_api_key("sk-test")`, and for `allowing_remote_with_api_key` on a userinfo URL. The error text does not contain the key. `loopback_http_client_rejects_remote_redirects` covers a redirect to a remote host. `loopback_http_client_ignores_proxy_env` spawns `loopback_http_probe` with `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` and requests `http://localhost:{port}/`. The `forbid(unsafe_code)` library does not call `set_var` or `remove_var`.
 
 ### Can model text become a path, a shell command, a script, or a sim write?
 
-Searched the LLM, quest, dialogue, memory, and coordination crates for `Command::new` and `std::process`. The only hits are `process::exit` in examples and disabled bins. No shell sink.
+Searched the LLM, quest, dialogue, memory, and coordination crates for `Command::new` and `std::process`. `std::process::Command::new` appears in test harnesses that spawn the crate's own probe bins (`astraweave-llm/tests/loopback_http_proxy.rs:74` and `tests/ollama_chat_probe.rs:36`, `:144`, `:243`, `:313`, `:436`, `:493`, `:570`, `:627`, `:705`, `:848`, `:905`, `:954`). `ollama_chat_probe` at `:36` passes the mode only. The other calls pass a mode and a URL. Those arguments are not model text. `std::process::id` names a temp directory in `astraweave-dialogue/src/toml_loader.rs:325` and `:395`. `process::exit` appears in `astraweave-llm/examples/batch_production_validation.rs:51`. `std::process::ExitCode` is imported in `astraweave-llm/src/bin/ollama_chat_probe.rs:10` and `astraweave-llm/src/bin/loopback_http_probe.rs:11`. Quest, memory, and coordination have no `Command::new` and no `std::process`. No shell sink.
 
 | Path | Compiled? | What model text becomes |
 |---|---|---|
-| `plan_parser::parse_llm_response` | Yes | A `PlanIntent` whose steps must match `ToolRegistry`. Unknown acts fail the parse (`astraweave-llm/src/plan_parser.rs:615` area, test rejects `FlyToMoon`). `ToolGuard` denies names `ExecuteCode`, `DeleteFile`, `ModifyWorld` (`astraweave-llm/src/tool_guard.rs:118-120`). `ToolGuard` has no production caller outside tests. The in-engine net server calls `validate_and_execute` on a client plan, not on raw model text. |
-| `QuestLlmSystem` / `LlmQuestGenerator` | Yes (`astraweave-quests`) | `serde_json::from_str` into `LlmQuest` (`llm_quests.rs:429`). `validation_script: Option<String>` is stored (`:152`) and never evaluated. Callers are the crate's tests. |
-| `WorldEventGenerator` | Yes (`astraweave-coordination`) | JSON becomes a `WorldEvent`. `apply_world_state_changes` (`world_events.rs:941-967`) replaces `faction_relations` and `resource_levels` and inserts other keys as bool flags. No production caller outside the crate's tests. The state object is the generator's own struct, not the ECS world. |
-| `astraweave-dialogue/src/llm_dialogue.rs` | **No. Orphan file.** | Not declared from `astraweave-dialogue/src/lib.rs`. It imports `rand::thread_rng` (`llm_dialogue.rs:15`). Already tracked as deferred-failure [#225](https://github.com/lazyxeon/AstraWeave/issues/225). The compiled dialogue crate loads TOML through `toml_loader` and does not call a model. |
+| `plan_parser::parse_llm_response` | Yes | A `PlanIntent` whose steps must match `ToolRegistry`. Unknown acts fail the parse (`test_hallucination_detection` at `astraweave-llm/src/plan_parser.rs:669-674` calls `parse_llm_response` on a `FlyToMoon` step). `ToolGuard` denies names `ExecuteCode`, `DeleteFile`, `ModifyWorld` (`astraweave-llm/src/tool_guard.rs:118-120`). `ToolGuard` has no production caller outside tests. The in-engine net server calls `validate_and_execute` on a client plan, not on raw model text. |
+| `QuestLlmSystem` / `LlmQuestGenerator` | Yes (`astraweave-quests`) | `parse_bounded_model_json` into `LlmQuest` (`astraweave-quests/src/llm_quests.rs:429`; also `:505` and `:542`). `validation_script: Option<String>` is stored (`:152`) and never evaluated. Callers are the crate's tests. |
+| `WorldEventGenerator` | Yes (`astraweave-coordination`) | JSON becomes a `WorldEvent`. `apply_world_state_changes` (`astraweave-coordination/src/world_events.rs:968-1000`) replaces `faction_relations` and `resource_levels` (`:976-988`) and inserts other keys as bool flags (`:991-995`). No production caller outside the crate's tests. The state object is the generator's own struct, not the ECS world. |
+| `astraweave-dialogue/src/llm_dialogue.rs` | Yes (`astraweave-dialogue/src/lib.rs:6`) | `generate_response` (`llm_dialogue.rs:1519`) calls `self.llm_client.complete(&prompt)` (`:1654`). `recorded_line` (`:551`) has no caller outside that file. [#225](https://github.com/lazyxeon/AstraWeave/issues/225) stays open. |
 | `load_persona_zip` | Yes | `load_persona_zip` is `astraweave-persona/src/lib.rs:56`. It opens a caller-supplied path (`:57`). Model text is not passed in. The zip member is selected by `by_name("persona_manifest.toml")`, so member names are not a traversal. The manifest is capped at 1 MiB (`MAX_PERSONA_MANIFEST_BYTES` at `:54`, with the zip budgets at `:52-53`). The size check is `:80-84` and the read is `take` at `:87-88`. Callers: `examples/persona_loader` and tests. |
 | PR #213 memory / RAG / persona | Not on `main` | `git grep` of `origin/pr213` under `astraweave-memory`, `astraweave-rag`, `astraweave-persona`, and `astraweave-npc` found no new `Command` or script eval. Persona still opens a path the caller passes. |
 
-**SEC-LLM-2.** If a later PR wires `QuestLlmSystem` or `WorldEventGenerator` into the tick, model JSON becomes state with no byte cap and, for world events, no range check on the floats. `validation_script` must stay data. Do not pass it to Rhai. Quest ids are assigned with `Uuid::new_v4()` and `generated_at` is set to `0` (`llm_quests.rs:433-434`). That field is a `u64`. The generator is dormant. Do not add a wall clock to the deterministic tick as part of the security fix.
+**SEC-LLM-2.** If a later PR wires `QuestLlmSystem` or `WorldEventGenerator` into the tick, model JSON becomes state after a 64 KiB cap. The quest parsers (`astraweave-quests/src/llm_quests.rs:429`, `:505`, `:542`) and the world-event parsers (`astraweave-coordination/src/world_events.rs:593`, `:854`, `:946`) call `parse_bounded_model_json`, which rejects text above 64 KiB (`MAX_MODEL_JSON_BYTES` at `astraweave-llm/src/lib.rs:9`, check at `:905-909`). World-event floats have no range check. `validation_script` must stay data. Do not pass it to Rhai. Quest ids are assigned with `Uuid::new_v4()` and `generated_at` is set to `0` (`llm_quests.rs:433-434`). That field is a `u64`. The generator is dormant. Do not add a wall clock to the deterministic tick as part of the security fix.
 
-**SEC-LLM-3.** `OllamaClient::complete` prints the full prompt and the URL (`astraweave-llm/src/lib.rs:175-184`). That is S0-2, still live. `sanitize_llm_prompt` prefixes `"SAFE: "` and returns the original text (`astraweave-security/src/lib.rs:358-364`). `LLMValidator.allowed_domains` includes `openai.com` and `anthropic.com` (`:163-166`). The validator has no production caller. Delete those domains when the validator is touched so a future caller cannot treat them as policy.
+**SEC-LLM-3.** `OllamaClient::complete` (`astraweave-llm/src/lib.rs:1368-1406`) sends the prompt in the generate body and returns `parsed.response`. `OllamaChatClient::complete_with_optional_format` (`:1577`) prints attempt counts, URLs, statuses, and timings (`:1638`, `:1672`, `:1705`, `:1716`, `:1761`), and the prompt stays in the request body. Full prompts are printed by `Hermes2ProOllama::complete_formatted` (`astraweave-llm/src/hermes2pro_ollama.rs:457`, called from `complete` at `:498`) and `Phi3Ollama::complete_formatted` (`astraweave-llm/src/phi3_ollama.rs:309`, called from `complete` at `:350`). Those two functions also print the full response (`hermes2pro_ollama.rs:482`, `phi3_ollama.rs:334`). `parse_llm_response` prints a 150-character preview on every call (`astraweave-llm/src/plan_parser.rs:74-79`) and up to 500 characters when every stage fails (`:165-166`). `fallback_system.rs:486` (`try_full_llm`) and `:542` (`try_simplified_llm`) call it, above the test module at `:859`. `try_object_extraction` prints up to 200 characters of model text (`plan_parser.rs:295-303`, `:306-312`). That is S0-2, still live. `test_batch_prompt_builder` prints a constructed batch prompt (`astraweave-llm/src/batch_executor.rs:564`). `sanitize_llm_prompt` prefixes `"SAFE: "` and returns the original text (`astraweave-security/src/lib.rs:358-364`). `LLMValidator.allowed_domains` is `default_allowed_llm_domains()`, which returns `"localhost"` only (`astraweave-security/src/lib.rs:334-336`), assigned at `:164`. The validator has no production caller.
 
 ### Unsafe on this path
 
@@ -244,7 +244,7 @@ Pack Guard is `tools/xtask/src/fetch_assets.rs`. `is_safe_relative` (`:1473-1486
 
 `safe_under` (`astraweave-security/src/path.rs`) is the jail for `load_uri_bytes` and `decode_image_from_gltf` (base `std::env::current_dir()`), `load_asset` (the assets root), and `mesh_gltf` (the glTF file's parent), and for editor scene serialization, texture gen, and the demo builder. Do not write a third path checker. `is_safe_relative` stays the zip-member check; it does not look at the filesystem.
 
-Terrain RON and JSON readers (`astraweave-terrain/src/zone_scatter.rs` around the `read_to_string` + `serde_json::from_str` helpers, and `regional_archetype_mask.rs:243-244`) also take a caller path with no size cap. They are the same class of hole as cell RON. PR #215 is the terrain streamer and should pick up the same jail rather than grow a new one.
+Terrain readers include `astraweave-terrain/src/zone_scatter.rs:713-756` (`load_scene_footprint` parses at `:754`), `regional_archetype_mask.rs:243-244` plus `fs::read` of `id.bin` and `falloff.bin` at `:250-251` before the length check at `:252-253`, `BiomePack::from_manifest` (`biome_pack.rs:240`), `BiomePack::load` (`:376`), and `ZoneRegistry::load` (`blueprint_zone.rs:324`). `astraweave-terrain` has no `safe_under` call and no size cap on these reads. The editor calls them from `tools/aw_editor/src/main.rs:7259`, `:7362`, `:7757`, `:7851`, `terrain_integration.rs:254`, and `panels/regional_archetype_panel.rs:317` (`load_mask_from`). #215 is merged. The gap is still open.
 
 ### Findings
 
@@ -295,14 +295,14 @@ None in `aw-net-proto`, `astraweave-net`, or `astraweave-ipc`.
 `.github/workflows/security-audit.yml` runs on pushes and pull requests to `main` and `develop`, and on a Sunday cron. `contents: read`. Two jobs:
 
 - `cargo deny check` runs bans, sources, advisories, and licenses. `set -e` fails the job on the first error (`security-audit.yml:38-55`).
-- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:100-113`). Passing `cargo audit` still skips those six.
+- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:104-118`). Passing `cargo audit` still skips those six.
 
 `deny.toml`:
 
 - Licenses: an allow list that includes MIT, Apache-2.0, BSD, CC0-1.0, ISC, Zlib, MPL-2.0, Unicode, OFL-1.1, and several font/data licenses. Private workspace crates are ignored. Confidence 0.8.
 - Bans: `openssl` and `openssl-sys` are denied. `rand_core < 0.6` is denied. `multiple-versions` is `warn`. Wildcards are `allow`.
 - Sources: `unknown-git` is `deny`. `unknown-registry` is `warn` (`deny.toml:74-77`). The only allowed registry is crates.io. `allow-git` is empty.
-- Advisories: RustSec DB, 90-day staleness, `git-fetch-with-cli`. The `ignore` array is not empty. The file's first line still names the retired product title. Rename that comment when the file is next edited. Do not add an ID to make a check pass.
+- Advisories: RustSec DB, 90-day staleness, `git-fetch-with-cli`, and `yanked = "deny"`. The `ignore` array is not empty. The first line names AstraWeave. Do not add an ID to make a check pass.
 
 **SEC-SUPPLY-1.** Bans, sources, advisories, and licenses fail the job (`security-audit.yml:38-55`). `unknown-git` is `deny`. `unknown-registry` is `warn`.
 
@@ -318,7 +318,7 @@ GitHub secret scanning and push protection are enabled on this repository. No wo
 
 ### Fuzz targets that already exist
 
-`cargo-fuzz` targets already live under `astraweave-asset/fuzz`, `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz`. No workflow invokes them. They do not cover `aw-save`, combat vitals, mod manifests, or weave TOML.
+`cargo-fuzz` targets live under `persistence/aw-save/fuzz`, `astraweave-combat/fuzz`, `astraweave-asset/fuzz`, `net/aw-net-proto/fuzz`, `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz`. `.github/workflows/fuzz-nightly.yml` runs five: `fuzz_awsv` (`persistence/aw-save/fuzz`, `:27-28`), `fuzz_vitals` (`astraweave-combat/fuzz`, `:29-30`), `fuzz_gltf_json` and `fuzz_cell_ron` (`astraweave-asset/fuzz`, `:31-34`), and `fuzz_decode_msg` (`net/aw-net-proto/fuzz`, `:35-36`). Pull-request CI runs none (`:6-9`). The targets under `astraweave-llm/fuzz`, `astraweave-net/fuzz`, `astraweave-ecs/fuzz`, and `crates/astraweave-blend/fuzz` are outside that workflow. Nightly fuzzing does not cover mod manifests or weave TOML.
 
 ---
 
@@ -330,22 +330,22 @@ Each fix rejects input. None of them reorder fields, bump `SAVE_SCHEMA_VERSION`,
 
 1. In `read_any_version`, reject `data_len` above a constant (proposal: 16 MiB compressed) before the `vec![0u8; len]`. Reject the LZ4 uncompressed prefix above the same order of magnitude (proposal: 64 MiB) by reading the `u32` and returning `Err` before `decompress_size_prepended`. Keep CRC and the schema match as they are. On main the compressed cap is 4 MiB and the uncompressed cap is 16 MiB (`persistence/aw-save/src/lib.rs:367-371`, `:446-456`).
 2. In `decode_vitals`, reject `len > 4_096` after the stride check and before `Vec::with_capacity`. 4_096 is above every vitals fixture in `astraweave-combat` (the tests use one record). If a later demo save is larger, raise the constant above that save. Do not lower it onto a fixture. On main that reject is `astraweave-combat/src/save.rs:95`.
-3. On PR #205, cap `wire.cells` in `from_postcard` the same way. Leave the edit-log caps already in `aravath_runtime/src/save.rs` alone.
+3. On main `from_postcard` rejects a cell list longer than `MAX_SCAR_CELLS` (4,096 at `astraweave-veil/src/save_blob.rs:19`, check at `:76`). Leave the edit-log caps already in `aravath_runtime/src/save.rs` alone.
 4. Point text sidecars (`index.json`, dialogue TOML, cell RON) at `parse_*_limited` or the same numbers. Do not write a new JSON limiter.
 
 ### Mods and weaves
 
-1. Do the sandbox work on PR #214. Do not add a third Rhai engine on `main`.
+1. The sandbox from #214 is on main (`d6b07fc8`). Do not add a third Rhai engine on `main`.
 2. Change `parse_template_toml` so the id is range-checked as `i64` before the `u16` cast: `1..=7` stays reserved, `8..=u16::MAX` is a mod id, anything else errors. In-range ids keep today's bytes. On main that check is `mod_queue.rs:231-234`.
 3. Reject `queue_weave` origins outside the island (the greybox checkpoint uses ±2_048; use that or the terrain streamer's chunk bounds, one constant). `push_ice` then only multiplies values that cannot overflow `i32`. Do not saturate. On main `enqueue` returns `OutsideIsland` outside ±2048.
 4. Keep `timeout_ms = 0` and the operation budget. Document `advertised_memory_bytes` as a structural ceiling, not an RSS cap. A process RSS cap is a tool-side `setrlimit` around the editor, not a sim tick.
-5. Stop `script_system` on `main` from reading `script_path` off disk. Reloads go through the queued, hashed swap #214 already describes. Until #214 merges, `ScriptLoader::load` should refuse `..`, absolute paths, and prefixes using `safe_under` or `is_safe_relative`. On main `validate_loader_path` rejects those paths (`astraweave-scripting/src/loader.rs:57-78`) and `script_system` applies `ScriptReloadQueue` without reading the filesystem (`astraweave-scripting/src/lib.rs:142-163`). That apply is not a path jail.
+5. `script_system` on main does not read `script_path` off disk. Reloads go through `ScriptReloadQueue`. `ScriptLoader::load` refuses `..`, absolute paths, and prefixes. On main `validate_loader_path` rejects those paths (`astraweave-scripting/src/loader.rs:57-78`) and `script_system` applies `ScriptReloadQueue` without reading the filesystem (`astraweave-scripting/src/lib.rs:142-163`). That apply is not a path jail.
 
 ### LLM
 
 1. Add one helper, `require_loopback_http_url`, and call it from `Qwen3Ollama::new`, `OllamaChatClient::new`, `Phi3Ollama::new`, `Hermes2ProOllama::new`, and `LocalHttpClient::new`. Allow `127.0.0.1`, `localhost`, and `[::1]` only. Reject `https://api.openai.com` and any other host. Apply the same check to `OLLAMA_URL` at the example boundary. On main the helpers are `require_kept_model_url` and `loopback_http_client`. `allowing_remote` is the explicit opt-in.
 2. Remove the bearer-key constructor from the path that the example uses, or make `with_api_key` return an error. No cloud provider.
-3. Leave `validation_script` unread by Rhai. Bound the JSON `complete()` return (proposal: 64 KiB) before `serde_json::from_str` in the quest and world-event parsers when those parsers are wired. They are not wired today; the cap can land with the wiring PR, not before.
+3. Leave `validation_script` unread by Rhai. On main the quest and world-event parsers call `parse_bounded_model_json`, which rejects text above 64 KiB before `serde_json::from_str` (`astraweave-llm/src/lib.rs:9`, `:905-909`). The parsers are not wired into the tick.
 4. Stop logging full prompts (S0-2) in the same change as the URL check. That does not affect replay hashes. It does affect stderr.
 5. #331 registers `llm_dialogue` and removes `thread_rng`. `recorded_line` is a pure helper intended as the sim boundary. It does not draw, and it is not wired in yet. `generate_response` stays off the tick. #225 stays open as that record.
 
@@ -365,22 +365,22 @@ Each fix rejects input. None of them reorder fields, bump `SAVE_SCHEMA_VERSION`,
 
 ### Supply chain
 
-1. #217 and #219 are on `main` and closed. `security-audit.yml` runs bans, sources, advisories, and licenses with `set -e`, so a deny failure fails the job. On `a66304dc`, `unknown-git` is `deny` and `unknown-registry` is `warn`. Leave the unmaintained-crate ignore list.
+1. #217 merged as `a66304dc` and closed #219. `security-audit.yml` runs bans, sources, advisories, and licenses with `set -e`, so a deny failure fails the job. On `a66304dc`, `unknown-git` is `deny` and `unknown-registry` is `warn`. Leave the unmaintained-crate ignore list.
 2. Secret scanning and push protection are already enabled. Leave them on.
 
 ---
 
 ## Fuzzing plan
 
-PR CI does not run fuzzing today, and it should stay that way. The existing `fuzz/` crates are not referenced by any workflow. Adding them to `pull_request` would add a non-deterministic, open-ended job to every review.
+PR CI does not run fuzzing today, and it should stay that way. `.github/workflows/fuzz-nightly.yml` runs `fuzz_awsv`, `fuzz_vitals`, `fuzz_gltf_json`, `fuzz_cell_ron`, and `fuzz_decode_msg` (`:27-36`) on `schedule` and `workflow_dispatch` (`:6-9`). Adding the remaining `fuzz/` crates to `pull_request` would add a non-deterministic, open-ended job to every review.
 
-Add `.github/workflows/fuzz-nightly.yml` only:
+`.github/workflows/fuzz-nightly.yml` is the checked-in nightly workflow:
 
-- Triggers: `schedule` (nightly) and `workflow_dispatch`. Not `pull_request`, not `push`.
-- One job, `ubuntu-latest`, `timeout-minutes: 30`.
-- Install `cargo-fuzz` once, cache it.
-- For each target, `cargo fuzz run <name> -- -max_total_time=120`. A crash fails the nightly job and should become an issue. It does not fail a feature PR.
-- Commit a tiny seed corpus (valid minimal files plus the PoC inputs from this audit). Do not commit a multi-megabyte corpus.
+- Triggers: `schedule` (`30 7 * * *`) and `workflow_dispatch` (`.github/workflows/fuzz-nightly.yml:6-9`).
+- The `fuzz` job is a five-row matrix on `ubuntu-latest` with `timeout-minutes: 25` (`:19-36`).
+- The job caches `cargo-fuzz` and installs 0.13.1 when the binary is missing (`:46-56`).
+- Each row runs `cargo +$AW_NIGHTLY fuzz run ${{ matrix.target }} -- -max_total_time=120` (`:63`). A crash fails that nightly job. It does not fail a pull request.
+- No `fuzz/` directory commits a seed corpus.
 
 Targets, in this order, each a thin wrapper that returns on `Err` and panics only on a caught panic or a timeout inside the parser:
 
@@ -390,8 +390,8 @@ Targets, in this order, each a thin wrapper that returns on `Err` and panics onl
 | `fuzz_vitals` | `astraweave-combat` | `decode_vitals` | With the vitals cap, on `main` |
 | `fuzz_gltf_json` | `astraweave-asset` | `load_first_mesh_and_material` | With the URI jail, on `main` |
 | `fuzz_cell_ron` | `astraweave-asset` | `load_cell_from_ron_sync` on bytes written to a temp file | With the cell cap, on `main` |
-| `fuzz_mod_manifest` | `astraweave-security` | `parse_manifest_str` | Only after #214, on that branch's sandbox |
-| `fuzz_weave_toml` | `astraweave-weaving` | `parse_template_toml` | Only after #214/#252, one target, one parser |
+| `fuzz_mod_manifest` | `astraweave-security` | `parse_manifest_str` | Not written yet. `parse_manifest_str` is on main (`astraweave-security/src/sandbox.rs:636`) |
+| `fuzz_weave_toml` | `astraweave-weaving` | `parse_template_toml` | Not written yet. `parse_template_toml` is on main (`astraweave-weaving/src/mod_queue.rs:228`) |
 
 `fuzz_awsv` and `fuzz_vitals` are the first two. The save cap and the vitals cap are on main. Do not fuzz `script_system`: it needs a `World` and a filesystem. Fuzz the manifest parser, which is pure.
 
@@ -410,27 +410,27 @@ The fixes above are reject-only on inputs that are not in the replay fixtures.
 - Template ids that already fit in `u16` and are greater than 7 parse to the same id. The truncation bug is a reject of ids that do not fit, which never had a stable hash.
 - Operation fuel is a counter. It is deterministic. Do not add `tokio::time::timeout` or `Instant` to the mod tick. #214 already sets `timeout_ms` to 0 for this reason. Keep it.
 - The LLM URL check and the prompt-log removal sit outside the tick. They do not hash.
-- `Uuid::new_v4()` and `OffsetDateTime::now_utc()` inside `SaveManager::save` already make two saves of the same world differ on disk. That is pre-existing and outside the sim hash. Do not "fix" it in the security PR by introducing a new clock. A deterministic save name is a separate change and needs its own replay note.
+- `SaveManager::save` (`persistence/aw-save/src/lib.rs:92-113`) names the file from `bundle.created_at` and `bundle.save_id` (`:103-107`). It calls neither `Uuid::new_v4` nor `OffsetDateTime::now_utc`. `sim_save_id` (`:43`) and `sim_timestamp` (`:67`) are the deterministic fillers. Aravath uses both (`aravath_runtime/src/save.rs:199-200`). `astraweave-persistence-ecs` uses both (`src/lib.rs:337-338`). Callers that fill the bundle with `new_v4` and `now_utc` include `tools/aw_save_cli` (`src/main.rs:71-72`), `examples/save_integration` (`src/main.rs:179-180`), `persistence/aw-save/README.md:42-43`, `benches/save_benchmarks.rs:121-122`, and `tests/integration_test.rs:18-19`. Those callers get differing files. That difference is outside the sim hash. Do not add a new clock in the security change.
 - After the fix PR, re-run the existing determinism replay workflow on the fixtures it already hashes. This audit does not change those fixtures, so this PR itself has nothing to rehash.
 
 ---
 
 ## Merge order
 
-This pull request is the review draft. It does not merge. The failing PoCs are the evidence. Do not delete them to make CI green. Land the caps, and the same tests go green.
+The 2026-10-15 survey treated this text as an unmerged draft and the PoCs as failing evidence. The caps are on main. The PoCs are green regression tests. Do not delete them.
 
-Open feature PRs that touch the same files, and the order to use:
+The pulls named below are closed. This list is the record of those outcomes:
 
-1. **Review this draft.** Open the issues in the table below. The user turns on secret scanning and push protection.
-2. **PR #217 / issue #219** merged as `a66304dc`. The openssl ban stayed. The lockfile no longer contains the package. A later security change can edit `deny.toml` without fighting that branch.
-3. **Small `main` PR: parsers that exist today.** `aw-save` length cap, `decode_vitals` count cap, `decode_msg` LZ4 cap, `safe_under` on glTF URIs and `load_asset`, `ScriptLoader` path reject, loopback check on the LLM clients, `GameServer` message cap. No sandbox rewrite. Re-run replay fixtures. Those caps are on main, including the `GameServer` 1 MiB message and frame cap (`astraweave-net/src/lib.rs:596-597`, `:951-956`).
-4. **PR #214 before any new sandbox work.** Fix SEC-MOD-2 (id cast) and keep the old `script_system` from reading the disk, on that branch. It already has the fuel limit, the allowlist, and `timeout_ms = 0`.
-5. **PR #252 rebases onto #214** if both are still open, because both carry `astraweave-weaving/src/mod_queue.rs`. Fix SEC-WEAVE-1 (origin range) once, on the branch that owns `push_ice` after the rebase. Do not fork `parse_template_toml`.
-6. **PR #205 rebases onto step 3** so the greybox checkpoint inherits the container cap. Its edit-log parser is already bounded. Add the scar-cell cap (SEC-SAVE-3) on #205, not on `main`. Child branches of #205 (#275, #264, #263, #244) rebase after #205 does.
-7. **PR #213 rebases onto step 3** so the memory work inherits the loopback check. Do not register the orphan dialogue file. Do not let RAG text become a path.
-8. **PR #215 (terrain streamer)** uses the cell-path jail from step 3 instead of a new one.
-9. **PR #252's IPC edit** picks up the 1 MiB cap from step 3. On main that cap is `ipc_ws_config` (`astraweave-ipc/src/lib.rs:18-28`). `run_ws_server` binds whatever address the caller passes.
-10. Gameplay and rendering drafts (#243, #216, #253, #275, #263, #264, #244) do not need to wait, except where they sit on #205 or edit `aw-save` / `mod_queue.rs` / `astraweave-llm/src/lib.rs`. Those rebase. Dependabot bumps (#199–#204) stay separate from the security PR.
+1. **Secret scanning and push protection are already enabled** (`:8`, `:369`). No further settings change is required for SEC-SUPPLY-2.
+2. **#217 merged** as `a66304dc` and closed #219. The openssl ban stayed. The root `Cargo.lock` and the nested lockfiles `tools/parse_probe/Cargo.lock`, `crates/astraweave-blend/fuzz/Cargo.lock`, and `astraweave-ecs/fuzz/Cargo.lock` contain no `openssl` or `openssl-sys` package.
+3. **Parser caps are on main.** `aw-save` length cap, `decode_vitals` count cap, `decode_msg` LZ4 cap, `safe_under` on glTF URIs and `load_asset`, `ScriptLoader` path reject, loopback check on the LLM clients, and the `GameServer` 1 MiB message and frame cap (`astraweave-net/src/lib.rs:596-597`, `:951-956`).
+4. **#214 merged** (`d6b07fc8`, 2026-10-15). SEC-MOD-2's id check is on main (`mod_queue.rs:231-233`). `script_system` applies `ScriptReloadQueue` and does not read the disk (`astraweave-scripting/src/lib.rs:142-163`). `timeout_ms` is 0 (`astraweave-security/src/sandbox.rs:350`).
+5. **#252 merged** (`5cba174c`, 2026-10-16). SEC-WEAVE-1 is on main. There is no open rebase onto #214.
+6. **#205 merged** (`cdea968c`, 2026-10-16). The scar-cell cap is on main: `from_postcard` rejects more than 4,096 cells (`astraweave-veil/src/save_blob.rs:19`, `:76`). #275 (`cc2b6c20`), #263 (`e894d019`), and #244 (`a10780f4`) merged. #264 closed without merging.
+7. **#213 closed without merging** (2026-11-26). The dialogue file is registered on main (`astraweave-dialogue/src/lib.rs:6`). Do not let RAG text become a path.
+8. **#215 merged** (`d0452d3e`, 2026-10-16). Readers still have no path jail and no size cap. Readers include `zone_scatter.rs:713-756`, `regional_archetype_mask.rs:243-244` and `:250-251`, `biome_pack.rs:240` and `:376`, and `blueprint_zone.rs:324`.
+9. **The IPC cap is on main:** `ipc_ws_config` (`astraweave-ipc/src/lib.rs:18-28`, from #312). `run_ws_server` binds whatever address the caller passes.
+10. **Gameplay and rendering pulls are closed.** Merged: #243 (`1d3e41be`), #216 (`92727109`), #263 (`e894d019`), #244 (`a10780f4`), #275 (`cc2b6c20`). Closed without merging: #253 and #264. Dependabot: #199 (`455854ee`) and #204 (`8d76a0b2`) merged. #200, #201, #202, and #203 closed without merging.
 
 ---
 
@@ -442,12 +442,12 @@ Not opened by this change. Label `deferred-failure`. Owner is `@lazyxeon` (repos
 
 | ID | Title to open | Owner | Plan | Already tracked? |
 |---|---|---|---|---|
-| SEC-SAVE-3 | Cap scar-field cells on PR #205 | `@lazyxeon` | Cap `wire.cells` in `from_postcard` on the greybox branch. Do not copy the parser to `main`. | No |
-| SEC-MOD-1 | Script path read and raw host pointers | `@lazyxeon` | On #214, keep fuel and `timeout_ms = 0`. Stop the old `script_system` from reading `script_path`. Leave `PhysicsProxy` off the mod tick. | The tick does not read `script_path` off disk (`apply_script_reloads`, `astraweave-scripting/src/lib.rs:142-163`). That apply is not a path jail. The live `Entity::from_raw` sites are `lib.rs:455`, `:476`, and `:503`. |
-| SEC-LLM-2 | Quest and world-event JSON is an unbounded in-memory write | `@lazyxeon` | Keep both off the tick. When wiring, cap the model string at 64 KiB and do not eval `validation_script`. | No |
-| SEC-LLM-3 | Full prompts are logged; sanitizer prefixes `SAFE:` | `@lazyxeon` | Delete the prompt dump. Leave the sanitizer dormant or make it actually reject. Drop `openai.com` and `anthropic.com` from the default domain list. | S0-2 |
+| SEC-ASSET-3 | Terrain readers have no path jail or size cap | `@lazyxeon` | Jail the readers that include `zone_scatter.rs:713-756`, `load_from_files` (`regional_archetype_mask.rs:238`, RON `:243-244`, `fs::read` `:250-251` before the length check `:252-253`), `biome_pack.rs:240` and `:376`, and `blueprint_zone.rs:324`. Editor callers include `tools/aw_editor/src/main.rs:7259`, `:7362`, `:7757`, `:7851`, `terrain_integration.rs:254`, and `panels/regional_archetype_panel.rs:317`. | #215 is merged. The readers are still open. |
+| SEC-MOD-1 | Script path read and raw host pointers | `@lazyxeon` | On main, keep fuel and `timeout_ms = 0` (`astraweave-security/src/sandbox.rs:350`). `script_system` does not read `script_path` off disk. Leave `PhysicsProxy` off the mod tick. | #214 merged (`d6b07fc8`). The tick does not read `script_path` off disk (`apply_script_reloads`, `astraweave-scripting/src/lib.rs:142-163`). That apply is not a path jail. The live `Entity::from_raw` sites are `lib.rs:455`, `:476`, and `:503`. |
+| SEC-LLM-2 | Quest and world-event JSON | `@lazyxeon` | Keep both off the tick. Model text is capped at 64 KiB before parsing (`parse_bounded_model_json`, `astraweave-llm/src/lib.rs:905-909`). Do not eval `validation_script`. World-event floats have no range check. | The 64 KiB cap is on main |
+| SEC-LLM-3 | Full prompts are logged; sanitizer prefixes `SAFE:` | `@lazyxeon` | Delete the prompt dump. Leave the sanitizer dormant or make it actually reject. The default domain list is `"localhost"` only (`astraweave-security/src/lib.rs:334-336`). | S0-2 |
 
-The six PoCs in this pull request no longer fail on purpose. They are the regression net for SEC-SAVE-1, SEC-SAVE-2, SEC-NET-3, SEC-ASSET-1, SEC-MOD-4, and SEC-LLM-1. Deleting them is not the fix.
+The seven PoC tests cover six IDs (glTF and cell are both SEC-ASSET-1). They no longer fail on purpose. They are the regression net for SEC-SAVE-1, SEC-SAVE-2, SEC-NET-3, SEC-ASSET-1, SEC-MOD-4, and SEC-LLM-1. Deleting them is not the fix.
 
 ---
 
@@ -476,4 +476,4 @@ Observed on 2026-10-15:
 | `poc_script_loader_rejects_parent_segments` | Historical. On 2026-10-15 this was `Failed to read script file: ../secret.rhai: No such file or directory (os error 2)`. |
 | `poc_local_http_client_rejects_non_loopback_url` | Historical. On 2026-10-15 this was `model client stored a non-loopback endpoint: https://api.openai.com`. |
 
-No other test in those crates was run as a suite. Pre-existing red CI already tracked elsewhere (#218 audio, #220 clippy, #242 terrain goldens, #254 nextest, #219 cargo-deny) was not re-run and is not claimed fixed.
+No other test in those crates was run as a suite. #218 (audio) is closed; #333 closed it. #219 (cargo-deny) is closed; #217 closed it. Pre-existing red CI still open elsewhere (#220 clippy, #242 terrain goldens, #254 nextest) was not re-run and is not claimed fixed.
