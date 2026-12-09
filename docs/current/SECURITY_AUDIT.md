@@ -52,7 +52,7 @@ Severity is impact if the reachable caller is given a hostile file or socket, no
 | SEC-SAVE-2 | Medium | Closed on main | `decode_vitals` | Public API, tests only | More than 4,096 records are rejected (`astraweave-combat/src/save.rs:95`; cap at `:14`) |
 | SEC-LLM-2 | Medium | Open | Quest + world-event JSON | Compiled, no production caller | Model JSON is capped at 64 KiB before parsing (`parse_bounded_model_json`, `astraweave-llm/src/lib.rs:905-909`) |
 | SEC-LLM-3 | Medium | Open | `sanitize_llm_prompt`, prompt logs | Dormant sanitizer; logs are live | S0-2 and S0-3 still match the code |
-| SEC-SUPPLY-1 | Medium | Closed on main | `security-audit.yml` | CI | `set -e` runs bans, sources, advisories, and licenses (`.github/workflows/security-audit.yml:38-55`). A deny failure fails the job. `cargo audit` still ignores the six IDs in `.cargo/audit.toml` |
+| SEC-SUPPLY-1 | Medium | Closed on main | `security-audit.yml` | CI | The deny job calls `scripts/ci/check-committed-lockfiles.sh deny` (`.github/workflows/security-audit.yml:38`). The audit job calls it with `audit` (`:56`). The script lists every tracked `Cargo.lock` (`scripts/ci/check-committed-lockfiles.sh:23`) and exits 1 when that list is empty (`:30-32`). Deny mode exits 1 before any deny run if `git ls-files` finds a tracked `*deny.exceptions.toml` (`:40`, `:50`). A missing manifest or a failing lock sets the status to 1 and the loop still visits every lock (`:62-65`, `:69-76`, `:81`). `cargo audit --file` is not passed `--ignore` (`:74`) |
 | SEC-SAVE-3 | Medium | Closed on main | Scar blob `from_postcard` | Yes, `load_checkpoint` | `wire.cells` longer than 4,096 is rejected (`MAX_SCAR_CELLS` at `astraweave-veil/src/save_blob.rs:19`, check at `:76`). `load_checkpoint` calls `read_from_meta` (`aravath_runtime/src/save.rs:260`) |
 | SEC-MOD-2 | Medium | Closed on main | `parse_template_toml` | Yes | Ids outside `u16` are rejected before `as u16` |
 | SEC-WEAVE-1 | Medium | Closed (#388, #295) | `queue_weave` on main | Yes | Origins outside ±2048 cells return `OutsideIsland`. The conversion is not saturated |
@@ -294,8 +294,11 @@ None in `aw-net-proto`, `astraweave-net`, or `astraweave-ipc`.
 
 `.github/workflows/security-audit.yml` runs on pushes and pull requests to `main` and `develop`, and on a Sunday cron. `contents: read`. Two jobs:
 
-- `cargo deny check` runs bans, sources, advisories, and licenses. `set -e` fails the job on the first error (`security-audit.yml:38-55`).
-- `cargo audit` is `run: cargo audit` (`security-audit.yml:72`). The workflow step has no `--ignore`. cargo-audit 0.22.2 still reads `.cargo/audit.toml` and ignores six IDs: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:104-118`). Passing `cargo audit` still skips those six.
+- The deny job runs `bash scripts/ci/check-committed-lockfiles.sh deny` (`.github/workflows/security-audit.yml:38`). The audit job runs `bash scripts/ci/check-committed-lockfiles.sh audit` (`:56`).
+- `scripts/ci/check-committed-lockfiles.sh` uses `set -euo pipefail` (`:7`) and lists locks with `git ls-files -z -- '*Cargo.lock'` (`:23`). An empty list exits 1 (`:30-32`). In deny mode, `git ls-files -z -- '*deny.exceptions.toml'` (`:40`) exits 1 before any `cargo deny` run when a file is tracked (`:45-50`).
+- Each lock's manifest is the `Cargo.toml` in that lock's directory, or `Cargo.toml` at the repo root (`:56-61`). A missing manifest sets the status to 1 and the loop continues (`:62-65`).
+- Deny mode runs `cargo deny --locked --manifest-path "$manifest" --config "${root}/deny.toml" check advisories bans sources licenses -D yanked` (`:69-70`). `${root}` is the repository root (`:18`). A failing command sets the status to 1 and the loop continues (`:71`). Audit mode runs `cargo audit --file "$lock"` (`:74`) with no `--ignore`, and a failure does the same (`:75`). The script exits with that status (`:81`).
+- CI installs cargo-audit 0.22.2 (`.github/scripts/install-prebuilt-cargo-tool.sh:24`). That release reads `.cargo/audit.toml`. The ignore list is `RUSTSEC-2025-0141`, `RUSTSEC-2026-0249`, `RUSTSEC-2026-0192`, `RUSTSEC-2025-0057`, `RUSTSEC-2024-0384`, and `RUSTSEC-2024-0436` (`.cargo/audit.toml:23-39`). The same six are the `deny.toml` ignore array (`deny.toml:104-118`). Passing `cargo audit` still skips those six.
 
 `deny.toml`:
 
@@ -304,7 +307,7 @@ None in `aw-net-proto`, `astraweave-net`, or `astraweave-ipc`.
 - Sources: `unknown-git` is `deny`. `unknown-registry` is `warn` (`deny.toml:74-77`). The only allowed registry is crates.io. `allow-git` is empty.
 - Advisories: RustSec DB, 90-day staleness, `git-fetch-with-cli`, and `yanked = "deny"`. The `ignore` array is not empty. The first line names AstraWeave. Do not add an ID to make a check pass.
 
-**SEC-SUPPLY-1.** Bans, sources, advisories, and licenses fail the job (`security-audit.yml:38-55`). `unknown-git` is `deny`. `unknown-registry` is `warn`.
+**SEC-SUPPLY-1.** The deny job calls `scripts/ci/check-committed-lockfiles.sh deny` (`.github/workflows/security-audit.yml:38`). The audit job calls it with `audit` (`.github/workflows/security-audit.yml:56`). Deny mode checks `advisories`, `bans`, `sources`, and `licenses` with `-D yanked` and `--config "${root}/deny.toml"` (`scripts/ci/check-committed-lockfiles.sh:69-70`). `root` is the repository root (`:18`). The script exits 1 for zero locks (`scripts/ci/check-committed-lockfiles.sh:30-32`), for a tracked `*deny.exceptions.toml` in deny mode (`:40`, `:50`), and for a missing manifest or any failing lock after the loop has visited every lock (`:62-65`, `:81`). `unknown-git` is `deny`. `unknown-registry` is `warn` (`deny.toml:74-77`).
 
 **Closed by #217:** [#219](https://github.com/lazyxeon/AstraWeave/issues/219) and [#256](https://github.com/lazyxeon/AstraWeave/issues/256). `cargo deny check bans` was failing while `native-tls` pulled `openssl`. On `a66304dc`, reqwest, the websocket client, and `hf-hub` use rustls, `ort` does not enable `download-binaries`, and `Cargo.lock` has no `openssl` package. `deny.toml` still bans `openssl` and `openssl-sys`. This audit does not change those bans.
 
@@ -365,7 +368,7 @@ Each fix rejects input. None of them reorder fields, bump `SAVE_SCHEMA_VERSION`,
 
 ### Supply chain
 
-1. #217 merged as `a66304dc` and closed #219. `security-audit.yml` runs bans, sources, advisories, and licenses with `set -e`, so a deny failure fails the job. On `a66304dc`, `unknown-git` is `deny` and `unknown-registry` is `warn`. Leave the unmaintained-crate ignore list.
+1. #217 merged as `a66304dc` and closed #219. The jobs call `scripts/ci/check-committed-lockfiles.sh` (`.github/workflows/security-audit.yml:38`, `:56`). A failing lock fails the job after every lock is visited (`scripts/ci/check-committed-lockfiles.sh:68-81`). On `a66304dc`, `unknown-git` is `deny` and `unknown-registry` is `warn`. Leave the unmaintained-crate ignore list.
 2. Secret scanning and push protection are already enabled. Leave them on.
 
 ---
