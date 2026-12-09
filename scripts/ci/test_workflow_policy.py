@@ -447,8 +447,14 @@ _GITHUB_WORKSPACE_EXPR = re.compile(
     r"\$\{\{\s*github\.workspace\s*\}\}",
     re.IGNORECASE,
 )
-_ECHO_LITERAL = re.compile(r"\$\(\s*echo\s+(?:-n\s+)?(.+?)\s*\)\Z")
-_ECHO_BACKTICK = re.compile(r"`\s*echo\s+(?:-n\s+)?(.+?)\s*`\Z")
+_ECHO_LITERAL = re.compile(r"\$\(\s*echo\s+(?:-[ne]+\s+)?(.+?)\s*\)\Z", re.DOTALL)
+_ECHO_BACKTICK = re.compile(r"`\s*echo\s+(?:-[ne]+\s+)?(.+?)\s*`\Z", re.DOTALL)
+_PRINTF_LITERAL = re.compile(
+    r"\$\(\s*printf\s+(%s|'%s'|\"%s\")\s+('(?:[^']*)'|\"(?:[^\"]*)\"|\S+)\s*\)\Z"
+)
+_PRINTF_BACKTICK = re.compile(
+    r"`\s*printf\s+(%s|'%s'|\"%s\")\s+('(?:[^']*)'|\"(?:[^\"]*)\"|\S+)\s*`"
+)
 _ECHO_METACHARACTERS = frozenset("$`;&|<>(){}\\")
 _TARGET_DIRECTORY_PREFIXES = ("--target-directory=", "--target=")
 _ASSIGNMENT_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
@@ -528,7 +534,7 @@ def _strip_workspace(token: str) -> str:
 
 
 def _echo_inner(word: str) -> str | None:
-    """Inner text of echo or echo -n when $(...) or backticks are the whole word."""
+    """Inner text of echo or printf when $(...) or backticks are the whole word."""
     match = _ECHO_LITERAL.fullmatch(word)
     if match is None:
         match = _ECHO_BACKTICK.fullmatch(word)
@@ -537,18 +543,96 @@ def _echo_inner(word: str) -> str | None:
     return match.group(1).strip()
 
 
+def _echo_words(text: str) -> list[str] | None:
+    """Literal words of an echo or printf body. None when one word is not literal."""
+    words: list[str] = []
+    index = 0
+    limit = len(text)
+    while index < limit and text[index].isspace():
+        index += 1
+    while index < limit:
+        char = text[index]
+        if char in "'\"":
+            end = text.find(char, index + 1)
+            if end < 0:
+                return None
+            content = text[index + 1 : end]
+            if any(item in _ECHO_METACHARACTERS for item in content):
+                return None
+            words.append(content)
+            index = end + 1
+        else:
+            end = index
+            while end < limit and not text[end].isspace():
+                end += 1
+            token = text[index:end]
+            if any(item in _ECHO_METACHARACTERS for item in token):
+                return None
+            words.append(token)
+            index = end
+        while index < limit and text[index].isspace():
+            index += 1
+    return words
+
+
+def _echo_e_text(text: str) -> str:
+    """Interpret the escapes ``echo -e`` applies to a literal word."""
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "\\" or index + 1 >= len(text):
+            out.append(text[index])
+            index += 1
+            continue
+        nxt = text[index + 1]
+        mapped = {"n": "\n", "t": "\t", "\\": "\\", "a": "\a", "b": "\b", "f": "\f", "r": "\r", "v": "\v"}.get(nxt)
+        if mapped is None:
+            out.append(text[index])
+            index += 1
+            continue
+        out.append(mapped)
+        index += 2
+    return "".join(out)
+
+
+def _strip_echo_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] in "'\"" and token[-1] == token[0]:
+        return token[1:-1]
+    return token
+
+
 def _unwrap_echo_literal(word: str) -> str:
-    """Reduce echo of one literal path. Leave every other substitution unchanged."""
+    """Reduce echo or printf of literal words. Leave every other substitution.
+
+    ``echo`` and ``echo -n`` of several literal words join on a space, so a
+    later unquoted use field-splits them. ``echo -e`` interprets its escapes.
+    ``printf %s`` of one literal word is that word. A metacharacter, an
+    unclosed quote, or any other printf format stays as the substitution.
+    """
+    printf = _PRINTF_LITERAL.fullmatch(word)
+    if printf is None:
+        printf = _PRINTF_BACKTICK.fullmatch(word)
+    if printf is not None:
+        return _strip_echo_quotes(printf.group(2))
     inner = _echo_inner(word)
     if inner is None:
         return word
-    if len(inner) >= 2 and inner[0] in "'\"" and inner[-1] == inner[0]:
-        inner = inner[1:-1]
-    if inner == "" or any(char.isspace() for char in inner):
+    parts = _echo_words(inner)
+    if parts is None:
+        chunk = inner
+        if len(chunk) >= 2 and chunk[0] in "'\"" and chunk[-1] == chunk[0]:
+            chunk = chunk[1:-1]
+        if chunk == "" or any(char.isspace() for char in chunk):
+            return word
+        if any(char in _ECHO_METACHARACTERS for char in chunk):
+            return word
+        return chunk
+    if not parts or all(part == "" for part in parts):
         return word
-    if any(char in _ECHO_METACHARACTERS for char in inner):
-        return word
-    return inner
+    text = " ".join(parts)
+    if re.search(r"\becho\s+-[ne]*e", word):
+        text = " ".join(_echo_e_text(part) for part in parts)
+    return text
 
 
 def _resolve_run_path(token: str, cwd: str) -> str:
@@ -664,7 +748,14 @@ def _decode_double_quoted(inner: str) -> str:
     while index < limit:
         if inner[index] == "\\" and index + 1 < limit:
             nxt = inner[index + 1]
-            if nxt in "$`\"\\":
+            # Keep \$ and \` escaped so a later parameter scan does not expand
+            # a dollar bash already treated as literal inside the quotes.
+            if nxt in "$`":
+                out.append("\\")
+                out.append(nxt)
+                index += 2
+                continue
+            if nxt in "\"\\":
                 out.append(nxt)
                 index += 2
                 continue
@@ -676,13 +767,16 @@ def _decode_double_quoted(inner: str) -> str:
     return "".join(out)
 
 
-def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
+def _shell_words(command: str) -> list[tuple[str, bool, str | None, bool]]:
     """Words of one command.
 
     The bool is true when any character was quoted. The third value is a glob
     pattern when an unquoted ``*``, ``?``, or ``[`` remains, and None otherwise.
-    A quoted metacharacter stays literal. ``$(...)`` and backticks stay one word.
-    A quoted ``if``, ``elif``, ``then``, ``else``, or ``fi`` is not a reserved word.
+    The fourth value is true when an unquoted ``~/``, ``~-/``, or ``~+/`` prefix
+    starts the word, including when the rest of the word is quoted. A quote
+    before that slash leaves the tilde literal. ``$(...)`` and backticks stay
+    one word. A quoted ``if``, ``elif``, ``then``, ``else``, or ``fi`` is not
+    a reserved word.
     """
     words: list[tuple[str, bool, str | None]] = []
     index = 0
@@ -705,7 +799,9 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
             break
         buf: list[str] = []
         glob_buf: list[str] = []
+        leading: list[str] = []
         quoted_any = False
+        opened_quote = False
         unquoted_glob = False
         quote: str | None = None
         word_at = index
@@ -734,6 +830,7 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                     buf.append(decoded)
                     glob_buf.extend(_glob_escape(item) for item in decoded)
                     quoted_any = True
+                    opened_quote = True
                     index = end + 1
                     continue
                 end = index + 2
@@ -754,10 +851,12 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                 buf.append(inner)
                 glob_buf.extend(_glob_escape(item) for item in inner)
                 quoted_any = True
+                opened_quote = True
                 index = end + 1 if end < limit else limit
                 continue
             if char in "'\"":
                 quote = char
+                opened_quote = True
                 index += 1
                 continue
             if char.isspace():
@@ -767,6 +866,7 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                 chunk = command[index : end + 1]
                 buf.append(chunk)
                 glob_buf.extend(_glob_escape(item) for item in chunk)
+                opened_quote = True
                 index = end + 1
                 continue
             if char == "`":
@@ -774,18 +874,44 @@ def _shell_words(command: str) -> list[tuple[str, bool, str | None]]:
                 chunk = command[index : end + 1]
                 buf.append(chunk)
                 glob_buf.extend(_glob_escape(item) for item in chunk)
+                opened_quote = True
                 index = end + 1
                 continue
             buf.append(char)
             glob_buf.append(char)
+            if not opened_quote:
+                leading.append(char)
             if char in "*?[":
                 unquoted_glob = True
             index += 1
         if not buf and not quoted_any:
             continue
         pattern = "".join(glob_buf) if unquoted_glob else None
-        words.append(("".join(buf), quoted_any, pattern))
+        words.append(
+            (
+                "".join(buf),
+                quoted_any,
+                pattern,
+                _tilde_prefix_open("".join(leading), opened_quote),
+            )
+        )
     return words
+
+
+def _tilde_prefix_open(leading: str, opened_quote: bool) -> bool:
+    """True when an unquoted tilde prefix should expand.
+
+    ``~/"path"`` and ``A=~/"path"`` expand. ``~"/path"`` and ``"~/path"`` stay
+    literal. A bare ``~``, ``~-``, or ``~+`` expands only when a quote does
+    not follow it. The check looks at the text after ``name=`` when the word
+    is an assignment.
+    """
+    body = leading.split("=", 1)[1] if "=" in leading else leading
+    if body.startswith(("~/", "~-/", "~+/")):
+        return True
+    if opened_quote:
+        return False
+    return body in ("~", "~-", "~+")
 
 
 def _redirect_operator_end(text: str, index: int, current: str) -> int:
@@ -1002,12 +1128,12 @@ def _directory_update(words: list[str], current: str, stack: list[str]) -> str |
         return current
     if command == "cd":
         if len(words) > 1:
-            return _resolve_run_path(words[1], current)
+            return _resolve_shell_operand(words[1], current)
         return current
     if command == "pushd":
         if len(words) > 1 and not words[1].startswith("-"):
             stack.append(current)
-            return _resolve_run_path(words[1], current)
+            return _resolve_shell_operand(words[1], current)
         return current
     return None
 
@@ -1016,16 +1142,31 @@ def _has_glob(word: str) -> bool:
     return any(char in word for char in "*?[")
 
 
-def _glob_directories(word: str, current: str) -> list[str]:
+def _glob_directories(word: str, current: str, state: _ShellState | None = None) -> list[str]:
     """Directories under the repo that match one cd or pushd word."""
-    logical = _resolve_run_path(word, current)
+    if word.startswith("/") or (state is not None and state.noglob):
+        return []
+    logical = _resolve_shell_operand(word, current)
     if not logical or logical.startswith("/"):
         return []
+    extglob = state.extglob if state is not None else False
+    nocase = state.nocaseglob if state is not None else False
     found: list[str] = []
-    for path in sorted(ROOT.glob(logical)):
-        if path.is_dir():
-            found.append(path.relative_to(ROOT).as_posix())
+    for rel in _glob_repo(logical, extglob=extglob, nocase=nocase):
+        if (ROOT / rel).is_dir():
+            found.append(rel)
     return found
+
+
+def _copy_dest_ready(path: str) -> bool:
+    """True when a multi-source ``cp`` can write into ``path``.
+
+    The built book is not in the source tree. ``docs/book/dashboard`` is still
+    the directory the pages publishers and the bash comparison harness use.
+    """
+    if path == BOOK_DASHBOARD_DIR:
+        return True
+    return _repo_dir(path)
 
 
 def _repo_dir(logical: str) -> bool:
@@ -1065,6 +1206,7 @@ def _directory_outcomes(
     quoted: list[bool],
     globs: list[str | None],
     state: _ShellState,
+    tilde: list[bool] | None = None,
 ) -> list[tuple[str, tuple[str, ...]]] | None:
     """Directories one cd, pushd, or popd can leave in place.
 
@@ -1081,7 +1223,8 @@ def _directory_outcomes(
     if len(words) > 1:
         original = words[1]
         word_quoted = quoted[1] if len(quoted) > 1 else False
-        if not word_quoted and _known_tilde(original):
+        tilde_open = (tilde or [False])[1] if tilde and len(tilde) > 1 else False
+        if tilde_open or (not word_quoted and _known_tilde(original)):
             original = _expand_tilde_word(
                 original,
                 home=env.get("HOME", ""),
@@ -1094,10 +1237,19 @@ def _directory_outcomes(
         )
         if expanded != words[1]:
             words[1] = expanded
-            if word_quoted or not _has_glob(expanded):
+            if word_quoted or not (
+                _has_glob(expanded) or (state.extglob and _has_extglob(expanded))
+            ):
                 pattern = None
             else:
                 pattern = expanded
+        elif (
+            not word_quoted
+            and state.extglob
+            and _has_extglob(words[1])
+            and not pattern
+        ):
+            pattern = words[1]
     word = words[1] if len(words) > 1 else ""
     command = words[0] if words else ""
     if command == "cd" and not word and env.get("HOME", ""):
@@ -1121,7 +1273,7 @@ def _directory_outcomes(
         and pattern
         and not (command == "pushd" and word.startswith("-"))
     ):
-        matches = _glob_directories(pattern, state.cwd)
+        matches = _glob_directories(pattern, state.cwd, state)
         if len(matches) > 1:
             return None
         if len(matches) == 1:
@@ -1503,6 +1655,11 @@ class _ShellState:
         stopped: bool = False,
         oldpwd_set: bool = False,
         unmodeled: str = "",
+        noglob: bool = False,
+        extglob: bool = False,
+        nocaseglob: bool = False,
+        path_globs: list[bool] | None = None,
+        path_live: list[bool] | None = None,
     ) -> None:
         self.cwd = cwd
         self.stack = stack
@@ -1517,6 +1674,11 @@ class _ShellState:
         self.stopped = stopped
         self.oldpwd_set = oldpwd_set
         self.unmodeled = unmodeled
+        self.noglob = noglob
+        self.extglob = extglob
+        self.nocaseglob = nocaseglob
+        self.path_globs = list(path_globs) if path_globs is not None else [False] * len(paths)
+        self.path_live = list(path_live) if path_live is not None else [True] * len(self.paths)
 
 
 def _clone_state(
@@ -1536,6 +1698,11 @@ def _clone_state(
     stopped: bool | None = None,
     oldpwd_set: bool | None = None,
     unmodeled: str | None = None,
+    noglob: bool | None = None,
+    extglob: bool | None = None,
+    nocaseglob: bool | None = None,
+    path_globs: list[bool] | None = None,
+    path_live: list[bool] | None = None,
 ) -> _ShellState:
     return _ShellState(
         state.cwd if cwd is None else cwd,
@@ -1551,6 +1718,11 @@ def _clone_state(
         state.stopped if stopped is None else stopped,
         state.oldpwd_set if oldpwd_set is None else oldpwd_set,
         state.unmodeled if unmodeled is None else unmodeled,
+        state.noglob if noglob is None else noglob,
+        state.extglob if extglob is None else extglob,
+        state.nocaseglob if nocaseglob is None else nocaseglob,
+        list(state.path_globs) if path_globs is None else list(path_globs),
+        list(state.path_live) if path_live is None else list(path_live),
     )
 
 
@@ -1594,21 +1766,27 @@ def _stored_env(
     oldpwd: str = "",
     oldpwd_set: bool = False,
     cwd: str = "",
+    tilde: list[bool] | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Store assignment values. ``+=`` appends to the stored value.
 
     An unquoted ``~``, ``~-``, or ``~+`` expands when the value is stored. A
-    quoted assignment keeps that tilde. ``echo`` or ``echo -n`` of one literal
+    partially quoted ``~/`` prefix expands too. A quoted assignment keeps that
+    tilde. ``echo``, ``echo -n``, ``echo -e``, and ``printf %s`` of literal
+    words are reduced. Several echo words join on a space. ``echo`` or ``echo -n`` of one literal
     path is reduced before the recordable check. An unexpanded ``$name`` or a
     backtick is not stored. A single-quoted dollar is kept escaped so a later
     ordinary word does not expand it.
     """
     updated = dict(env)
     flags = list(quoted or [])
+    tilde_flags = list(tilde or [])
     if len(flags) < len(assignments):
         flags.extend([False] * (len(assignments) - len(flags)))
+    if len(tilde_flags) < len(assignments):
+        tilde_flags.extend([False] * (len(assignments) - len(tilde_flags)))
     for index, (name, value, append) in enumerate(assignments):
-        if not flags[index] and _known_tilde(value):
+        if tilde_flags[index] or (not flags[index] and _known_tilde(value)):
             value = _expand_tilde_word(
                 value,
                 home=updated.get("HOME", ""),
@@ -1634,28 +1812,195 @@ def _split_ifs_fields(text: str) -> list[str]:
     return [part for part in re.split(r"[ \t\n]+", text) if part]
 
 
-def _pathname_expand_field(field: str, cwd: str) -> list[str]:
-    """Expand one unquoted field. No match leaves the field literal."""
-    if not _has_glob(field) or field.endswith("/*"):
-        return [field]
+def _component_regex(part: str, *, extglob: bool, nocase: bool) -> re.Pattern[str]:
+    """One pathname component, including POSIX classes and optional extglob."""
+    classes = {
+        "[:alpha:]": "A-Za-z",
+        "[:alnum:]": "A-Za-z0-9",
+        "[:digit:]": "0-9",
+        "[:lower:]": "a-z",
+        "[:upper:]": "A-Z",
+        "[:word:]": "A-Za-z0-9_",
+        "[:space:]": r" \t\r\n\f\v",
+        "[:blank:]": r" \t",
+    }
+    out: list[str] = []
+    index = 0
+    limit = len(part)
+    while index < limit:
+        char = part[index]
+        if extglob and char in "*+?@!" and index + 1 < limit and part[index + 1] == "(":
+            close = part.find(")", index + 2)
+            if close > index:
+                body = part[index + 2 : close]
+                options = "|".join(
+                    _component_regex(piece, extglob=True, nocase=nocase).pattern
+                    for piece in body.split("|")
+                )
+                if char == "*":
+                    out.append(f"(?:{options})*")
+                elif char == "+":
+                    out.append(f"(?:{options})+")
+                elif char == "?":
+                    out.append(f"(?:{options})?")
+                elif char == "@":
+                    out.append(f"(?:{options})")
+                else:
+                    out.append(f"(?!{options})[^/]*")
+                index = close + 1
+                continue
+        if char == "*":
+            out.append("[^/]*")
+            index += 1
+            continue
+        if char == "?":
+            out.append("[^/]")
+            index += 1
+            continue
+        if char == "[":
+            end = index + 1
+            if end < limit and part[end] in "!^":
+                end += 1
+            if end < limit and part[end] == "]":
+                end += 1
+            while end < limit:
+                if part.startswith("[:", end):
+                    stop = part.find(":]", end)
+                    if stop < 0:
+                        break
+                    end = stop + 2
+                    continue
+                if part[end] == "]":
+                    break
+                end += 1
+            if end < limit and part[end] == "]":
+                body = part[index + 1 : end]
+                negate = body[:1] in "!^"
+                if negate:
+                    body = body[1:]
+                translated: list[str] = []
+                cursor = 0
+                while cursor < len(body):
+                    if body.startswith("[:", cursor):
+                        stop = body.find(":]", cursor)
+                        if stop > cursor:
+                            key = body[cursor : stop + 2]
+                            translated.append(classes.get(key, ""))
+                            cursor = stop + 2
+                            continue
+                    translated.append(re.escape(body[cursor]))
+                    cursor += 1
+                piece = "".join(translated)
+                out.append(f"[{'^' if negate else ''}{piece}]")
+                index = end + 1
+                continue
+        out.append(re.escape(char))
+        index += 1
+    flags = re.IGNORECASE if nocase else 0
+    return re.compile("".join(out), flags)
+
+
+def _glob_repo(logical: str, *, extglob: bool, nocase: bool) -> list[str]:
+    """Repo-relative matches of one pathname pattern. ``*`` does not cross ``/``."""
+    parts = [part for part in logical.split("/") if part not in ("", ".")]
+    found: list[str] = []
+
+    def walk(base: Path, remaining: list[str], prefix: str) -> None:
+        if not remaining:
+            return
+        part = remaining[0]
+        rest = remaining[1:]
+        if any(char in part for char in "*?[") or (extglob and "(" in part):
+            if not base.is_dir():
+                return
+            matcher = _component_regex(part, extglob=extglob, nocase=nocase)
+            names = sorted(child.name for child in base.iterdir())
+            for name in names:
+                if matcher.fullmatch(name) is None:
+                    continue
+                nxt = f"{prefix}/{name}" if prefix else name
+                child = base / name
+                if rest:
+                    if child.is_dir():
+                        walk(child, rest, nxt)
+                elif child.exists():
+                    found.append(nxt)
+            return
+        child = base / part
+        nxt = f"{prefix}/{part}" if prefix else part
+        if rest:
+            if child.is_dir():
+                walk(child, rest, nxt)
+            return
+        if child.exists():
+            found.append(nxt)
+
+    walk(ROOT, parts, "")
+    return found
+
+
+def _relative_to_cwd(match: str, cwd: str) -> str:
+    """Path of ``match`` as bash would print it from ``cwd``."""
+    cwd_norm = _posix_shell_norm(cwd)
+    if not cwd_norm:
+        return match
+    prefix = cwd_norm + "/"
+    if match.startswith(prefix):
+        return match[len(prefix) :]
+    cwd_parts = cwd_norm.split("/")
+    match_parts = match.split("/")
+    common = 0
+    while (
+        common < len(cwd_parts)
+        and common < len(match_parts)
+        and cwd_parts[common] == match_parts[common]
+    ):
+        common += 1
+    ups = [".."] * (len(cwd_parts) - common)
+    return "/".join(ups + match_parts[common:])
+
+
+def _pathname_expand_field(field: str, cwd: str, state: _ShellState | None = None) -> list[tuple[str, bool]]:
+    """Expand one unquoted field. No match leaves the field literal.
+
+    Each item is the field and whether pathname expansion produced it. An
+    absolute pattern is not searched in the workspace. ``noglob`` leaves the
+    field literal. The returned field is relative to ``cwd``.
+    """
+    noglob = state.noglob if state is not None else False
+    if noglob or not _has_glob(field) or field.endswith("/*") or field.startswith("/"):
+        return [(field, False)]
     logical = _resolve_shell_operand(field, cwd)
-    if not logical or logical.startswith("/"):
-        return [field]
-    matches = sorted(path.relative_to(ROOT).as_posix() for path in ROOT.glob(logical))
+    if not logical or logical.startswith("/") or "\\" in field:
+        return [(field, False)]
+    extglob = state.extglob if state is not None else False
+    nocase = state.nocaseglob if state is not None else False
+    matches = _glob_repo(logical, extglob=extglob, nocase=nocase)
     if not matches:
-        return [field]
-    return matches
+        return [(field, False)]
+    return [(_relative_to_cwd(match, cwd), True) for match in matches]
 
 
-def _operand_fields(word: str, is_quoted: bool, state: _ShellState) -> list[str]:
-    """Fields of one command operand after expansion.
+def _has_extglob(word: str) -> bool:
+    return any(mark in word for mark in ("@(", "*(", "+(", "?(", "!("))
 
-    Tilde expansion applies to an unquoted operand, not to a value that came
-    from a parameter. An unquoted expansion then splits and pathname-expands.
-    A quoted operand stays one literal field.
+
+def _operand_meta(
+    word: str,
+    is_quoted: bool,
+    state: _ShellState,
+    *,
+    tilde_open: bool = False,
+) -> list[tuple[str, bool]]:
+    """Fields of one operand, and whether pathname expansion produced each one.
+
+    Tilde expansion applies to an unquoted operand and to a partially quoted
+    ``~/`` prefix. It does not apply to a value that came from a parameter.
+    An unquoted expansion then splits and pathname-expands. A quoted operand
+    stays one literal field.
     """
     env = dict(state.env)
-    if not is_quoted and _known_tilde(word):
+    if tilde_open or (not is_quoted and _known_tilde(word)):
         word = _expand_tilde_word(
             word,
             home=env.get("HOME", ""),
@@ -1667,29 +2012,71 @@ def _operand_fields(word: str, is_quoted: bool, state: _ShellState) -> list[str]
         _expand_assigned_word(word, env, state.positionals)
     )
     if is_quoted:
-        return [expanded]
-    produced: list[str] = []
+        return [(expanded, False)]
+    produced: list[tuple[str, bool]] = []
     for field in _split_ifs_fields(expanded):
-        produced.extend(_pathname_expand_field(field, state.cwd))
+        if state.extglob and _has_extglob(field) and not _has_glob(field):
+            logical = _resolve_shell_operand(field, state.cwd)
+            matches = _glob_repo(logical, extglob=True, nocase=state.nocaseglob)
+            if matches and not state.noglob and not field.startswith("/"):
+                produced.extend(
+                    (_relative_to_cwd(match, state.cwd), True) for match in matches
+                )
+                continue
+        produced.extend(_pathname_expand_field(field, state.cwd, state))
     return produced
 
 
+def _operand_fields(
+    word: str,
+    is_quoted: bool,
+    state: _ShellState,
+    *,
+    tilde_open: bool = False,
+) -> list[str]:
+    """Fields of one command operand after expansion."""
+    return [
+        field
+        for field, _from_glob in _operand_meta(
+            word, is_quoted, state, tilde_open=tilde_open
+        )
+    ]
+
+
 def _record_copy(
-    state: _ShellState, rest: list[str], quoted: list[bool] | None = None
+    state: _ShellState,
+    rest: list[str],
+    quoted: list[bool] | None = None,
+    tilde: list[bool] | None = None,
 ) -> None:
     command_name = _command_basename(rest[0])
     if command_name not in _COPY_COMMANDS:
         return
     flags = list(quoted or [])
+    tilde_flags = list(tilde or [])
+    recorded: list[tuple[str, bool]] = []
     for index, word in enumerate(rest):
         if index == 0:
             continue
         is_quoted = flags[index] if index < len(flags) else False
-        for field in _operand_fields(word, is_quoted, state):
+        tilde_open = tilde_flags[index] if index < len(tilde_flags) else False
+        for field, from_glob in _operand_meta(
+            word, is_quoted, state, tilde_open=tilde_open
+        ):
             path_word = _path_from_copy_word(command_name, field)
             if path_word is None:
                 continue
-            state.paths.append(_resolve_shell_operand(path_word, state.cwd))
+            recorded.append((_resolve_shell_operand(path_word, state.cwd), from_glob))
+    # cp uses the last operand as the destination. Three or more sources fail
+    # unless that destination is an existing directory. The book dashboard is
+    # that directory in the pages tree even when the built book is not checked in.
+    live = True
+    if len(recorded) >= 3 and not _copy_dest_ready(recorded[-1][0]):
+        live = False
+    for path, from_glob in recorded:
+        state.paths.append(path)
+        state.path_globs.append(from_glob)
+        state.path_live.append(live)
 
 
 def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
@@ -1710,6 +2097,11 @@ def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
             state.stopped,
             state.oldpwd_set,
             state.unmodeled,
+            state.noglob,
+            state.extglob,
+            state.nocaseglob,
+            tuple(state.path_globs),
+            tuple(state.path_live),
         )
         if key in seen:
             continue
@@ -1720,16 +2112,8 @@ def _dedupe_states(states: list[_ShellState]) -> list[_ShellState]:
     return kept
 
 
-def _positional_words(words: list[str]) -> list[str] | None:
-    """Operands ``set`` stores. None when this command does not assign them.
-
-    ``set --`` returns every following word, including an empty list. Other
-    operands are the words that do not start with ``-`` or ``+``. An option
-    alone leaves the parameters unchanged. A leading assignment is skipped.
-    ``command``, ``builtin``, and ``eval`` are skipped the same way
-    ``_next_errexit`` skips them, including when an assignment stands in front
-    of ``builtin``.
-    """
+def _positional_spans(words: list[str]) -> list[int] | None:
+    """Indexes of the operands ``set`` stores. None when it assigns nothing."""
     index = 0
     limit = len(words)
     previous = -1
@@ -1751,14 +2135,14 @@ def _positional_words(words: list[str]) -> list[str] | None:
     if index >= limit or words[index] != "set":
         return None
     index += 1
-    operands: list[str] = []
+    spans: list[int] = []
     while index < limit:
         if index <= previous:
             raise AssertionError("errexit scan did not advance")
         previous = index
         arg = words[index]
         if arg == "--":
-            return words[index + 1 :]
+            return list(range(index + 1, limit))
         if arg in ("+o", "-o"):
             nxt = words[index + 1] if index + 1 < limit else ""
             if nxt and nxt[0] not in "+-":
@@ -1766,14 +2150,90 @@ def _positional_words(words: list[str]) -> list[str] | None:
                 continue
             index += 1
             continue
-        if arg[:1] in "+-":
+        if arg[:1] in "+-" and arg not in ("-",):
+            index += 1
+            if "o" in arg[1:] and index < limit and words[index][:1] not in "+-":
+                index += 1
+            continue
+        spans.append(index)
+        index += 1
+    if not spans:
+        return None
+    return spans
+
+
+def _positional_words(words: list[str]) -> list[str] | None:
+    """Operands ``set`` stores. None when this command does not assign them.
+
+    ``set --`` returns every following word, including an empty list. Other
+    operands are the words that do not start with ``-`` or ``+``. An option
+    alone leaves the parameters unchanged. A leading assignment is skipped.
+    ``command``, ``builtin``, and ``eval`` are skipped the same way
+    ``_next_errexit`` skips them, including when an assignment stands in front
+    of ``builtin``. A clustered ``o`` consumes the next word, so
+    ``set -euo pipefail ARCHIVE`` stores ``ARCHIVE`` and not ``pipefail``.
+    """
+    spans = _positional_spans(words)
+    if spans is None:
+        return None
+    return [words[item] for item in spans]
+
+
+def _next_noglob(words: list[str], enabled: bool) -> bool:
+    """Noglob after ``set``. ``-f``, ``+f``, ``-o noglob``, and ``+o noglob`` apply.
+
+    A clustered ``o`` consumes the following option name, so ``set -euo pipefail``
+    does not treat ``pipefail`` as ``-o``'s name and does not leave it as ``$1``.
+    """
+    index = 0
+    limit = len(words)
+    previous = -1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("noglob scan did not advance")
+        previous = index
+        if _ASSIGNMENT_WORD.match(words[index]):
             index += 1
             continue
-        operands.append(arg)
+        if (
+            words[index] in ("builtin", "command", "eval")
+            and index + 1 < limit
+            and not words[index + 1].startswith("-")
+        ):
+            index += 1
+            continue
+        break
+    if index >= limit or words[index] != "set":
+        return enabled
+    index += 1
+    while index < limit:
+        if index <= previous:
+            raise AssertionError("noglob scan did not advance")
+        previous = index
+        arg = words[index]
+        if arg == "--":
+            break
+        if arg in ("+o", "-o"):
+            nxt = words[index + 1] if index + 1 < limit else ""
+            if nxt and nxt[0] not in "+-":
+                if nxt == "noglob":
+                    enabled = arg == "-o"
+                index += 2
+                continue
+            index += 1
+            continue
+        if len(arg) >= 2 and arg[0] in "+-" and arg[1:].isalpha():
+            letters = arg[1:]
+            if "f" in letters:
+                enabled = arg[0] == "-"
+            index += 1
+            if "o" in letters and index < limit and words[index][:1] not in "+-":
+                if words[index] == "noglob":
+                    enabled = arg[0] == "-"
+                index += 1
+            continue
         index += 1
-    if not operands:
-        return None
-    return operands
+    return enabled
 
 
 def _apply_errexit(
@@ -1781,6 +2241,7 @@ def _apply_errexit(
     words: list[str],
     quoted: list[bool],
     uncertain: bool,
+    tilde: list[bool] | None = None,
 ) -> list[_ShellState]:
     """Apply set to each state. An uncertain set keeps the earlier flag too.
 
@@ -1788,24 +2249,41 @@ def _apply_errexit(
     parameters. An uncertain set keeps the earlier parameters too.
     """
     produced: list[_ShellState] = []
-    positional = _positional_words(words)
+    spans = _positional_spans(words)
+    tilde_flags = list(tilde or [])
     for state in states:
         new_flag = _next_errexit(words, quoted, state.errexit)
+        new_noglob = _next_noglob(words, state.noglob)
         new_pos = state.positionals
-        if positional is not None:
-            env = dict(state.env)
-            new_pos = tuple(
-                _expand_parameters(word, env, state.positionals) for word in positional
-            )
-        changed = new_flag != state.errexit or new_pos != state.positionals
+        if spans is not None:
+            fields: list[str] = []
+            for located in spans:
+                word = words[located]
+                is_quoted = quoted[located] if located < len(quoted) else False
+                tilde_open = tilde_flags[located] if located < len(tilde_flags) else False
+                fields.extend(
+                    _operand_fields(word, is_quoted, state, tilde_open=tilde_open)
+                )
+            new_pos = tuple(fields)
+        changed = (
+            new_flag != state.errexit
+            or new_pos != state.positionals
+            or new_noglob != state.noglob
+        )
         if uncertain and changed:
             produced.append(_clone_state(state))
             produced.append(
-                _clone_state(state, errexit=new_flag, positionals=new_pos)
+                _clone_state(
+                    state,
+                    errexit=new_flag,
+                    positionals=new_pos,
+                    noglob=new_noglob,
+                )
             )
         else:
             state.errexit = new_flag
             state.positionals = new_pos
+            state.noglob = new_noglob
             produced.append(state)
     return _dedupe_states(produced)
 
@@ -1817,6 +2295,7 @@ def _apply_assignment(
     assignments: list[tuple[str, str, bool]],
     carry: bool,
     uncertain: bool,
+    tilde: list[bool] | None = None,
 ) -> list[_ShellState]:
     produced: list[_ShellState] = []
     for state in states:
@@ -1829,6 +2308,7 @@ def _apply_assignment(
                 oldpwd=state.oldpwd,
                 oldpwd_set=state.oldpwd_set,
                 cwd=state.cwd,
+                tilde=(tilde or [])[: len(assignments)],
             )
             if carry
             else state.env
@@ -2028,12 +2508,15 @@ def _strip_trailing_redirects(
     words: list[str],
     quoted: list[bool],
     globs: list[str | None],
-) -> tuple[list[str], list[bool], list[str | None]]:
+    tilde: list[bool] | None = None,
+) -> tuple[list[str], list[bool], list[str | None], list[bool]]:
     words = list(words)
     quoted = list(quoted)
     globs = list(globs)
+    tilde_flags = list(tilde or [])
     _pad_to_length(quoted, len(words), False, "quoted pad")
     _pad_to_length(globs, len(words), None, "glob pad")
+    _pad_to_length(tilde_flags, len(words), False, "tilde pad")
 
     def _operator(word: str) -> bool:
         return bool(
@@ -2053,6 +2536,7 @@ def _strip_trailing_redirects(
             words.pop()
             quoted.pop()
             globs.pop()
+            tilde_flags.pop()
             continue
         if (
             len(words) >= 2
@@ -2063,9 +2547,10 @@ def _strip_trailing_redirects(
             del words[-2:]
             del quoted[-2:]
             del globs[-2:]
+            del tilde_flags[-2:]
             continue
         break
-    return words, quoted, globs
+    return words, quoted, globs, tilde_flags
 
 
 def _alias_binding(words: list[str]) -> tuple[str, str] | None:
@@ -2086,7 +2571,7 @@ def _expand_one_alias(command: str, state: _ShellState) -> str:
     value = dict(state.aliases).get(words[0][0])
     if value is None:
         return command
-    tail = " ".join(text for text, _quoted, _glob in words[1:])
+    tail = " ".join(text for text, _quoted, _glob, _tilde in words[1:])
     return value if not tail else f"{value} {tail}"
 
 
@@ -2131,6 +2616,47 @@ def _read_shopt(args: list[str], errexit: bool, expand: bool) -> tuple[bool, boo
         elif mode_unset:
             expand = False
     return errexit, expand
+
+
+def _read_shopt_globs(args: list[str], extglob: bool, nocase: bool) -> tuple[bool, bool]:
+    """Apply ``shopt -s/-u extglob`` and ``nocaseglob``. ``-o`` names are ignored."""
+    mode_set = False
+    mode_unset = False
+    names: list[str] = []
+    index = 0
+    previous = -1
+    while index < len(args):
+        if index <= previous:
+            raise AssertionError("shopt scan did not advance")
+        previous = index
+        arg = args[index]
+        if arg == "--":
+            names.extend(args[index + 1 :])
+            break
+        if arg.startswith("-") and arg not in ("-",) and not arg.startswith("--"):
+            flags = arg[1:]
+            if "s" in flags:
+                mode_set = True
+            if "u" in flags:
+                mode_unset = True
+            index += 1
+            continue
+        names.append(arg)
+        index += 1
+    if mode_set and mode_unset:
+        return extglob, nocase
+    for name, current in (("extglob", extglob), ("nocaseglob", nocase)):
+        if name not in names:
+            continue
+        if mode_set:
+            current = True
+        elif mode_unset:
+            current = False
+        if name == "extglob":
+            extglob = current
+        else:
+            nocase = current
+    return extglob, nocase
 
 
 def _keep_and_run(
@@ -2268,18 +2794,20 @@ def _apply_command(
                 )
             return _dedupe_states(produced), compound
     triples = _shell_words(command)
-    raw = [text for text, _quoted, _glob in triples]
-    raw_quoted = [is_quoted for _text, is_quoted, _glob in triples]
-    raw_globs = [glob for _text, _quoted, glob in triples]
+    raw = [text for text, _quoted, _glob, _tilde in triples]
+    raw_quoted = [is_quoted for _text, is_quoted, _glob, _tilde in triples]
+    raw_globs = [glob for _text, _quoted, glob, _tilde in triples]
+    raw_tilde = [tilde for _text, _quoted, _glob, tilde in triples]
     body = _command_body(raw, raw_quoted)
     compound = _opening_depth(raw, body, compound, raw_quoted)
     uncertain = compound > 0 or follows
     if not body:
         return states, compound
-    body, body_quoted, body_globs = _strip_trailing_redirects(
+    body, body_quoted, body_globs, body_tilde = _strip_trailing_redirects(
         body,
         raw_quoted[len(raw) - len(body) :],
         raw_globs[len(raw) - len(body) :],
+        raw_tilde[len(raw) - len(body) :],
     )
     if not body:
         return states, compound
@@ -2298,15 +2826,18 @@ def _apply_command(
     rest = body[index:]
     rest_quoted = body_quoted[index:]
     rest_globs = body_globs[index:]
+    rest_tilde = body_tilde[index:]
     if rest and rest[0] in functions and not (rest_quoted and rest_quoted[0]):
         arg_words = rest[1:]
         arg_quoted = rest_quoted[1:]
+        arg_tilde = rest_tilde[1:]
         body_text = functions[rest[0]]
 
         def _call(
             state: _ShellState,
             args: list[str] = arg_words,
             arg_flags: list[bool] = arg_quoted,
+            arg_tildes: list[bool] = arg_tilde,
             inner: str = body_text,
         ) -> list[_ShellState]:
             bound_args_list: list[str] = []
@@ -2314,7 +2845,12 @@ def _apply_command(
                 is_quoted = (
                     arg_flags[arg_index] if arg_index < len(arg_flags) else False
                 )
-                bound_args_list.extend(_operand_fields(word, is_quoted, state))
+                tilde_open = (
+                    arg_tildes[arg_index] if arg_index < len(arg_tildes) else False
+                )
+                bound_args_list.extend(
+                    _operand_fields(word, is_quoted, state, tilde_open=tilde_open)
+                )
             bound_args = tuple(bound_args_list)
             bound = _clone_state(state, positionals=bound_args)
             result = _interpret([bound], inner, functions, depth + 1)
@@ -2395,20 +2931,51 @@ def _apply_command(
 
         def _shopt(state: _ShellState, shopt_args: list[str] = args) -> list[_ShellState]:
             errexit, expand = _read_shopt(shopt_args, state.errexit, state.expand_aliases)
-            return [_clone_state(state, errexit=errexit, expand_aliases=expand)]
+            extglob, nocase = _read_shopt_globs(
+                shopt_args, state.extglob, state.nocaseglob
+            )
+            return [
+                _clone_state(
+                    state,
+                    errexit=errexit,
+                    expand_aliases=expand,
+                    extglob=extglob,
+                    nocaseglob=nocase,
+                )
+            ]
 
         return _keep_and_run(states, uncertain, follows, _shopt), compound
+    if rest and rest[0] == "shift":
+        shift_arg = rest[1] if len(rest) > 1 else "1"
+
+        def _shift(state: _ShellState, count_word: str = shift_arg) -> list[_ShellState]:
+            if count_word.isdigit():
+                count = int(count_word)
+            else:
+                count = -1
+            if count < 0 or count > len(state.positionals):
+                cloned = _clone_state(state)
+                if state.errexit and not uncertain:
+                    cloned.stopped = True
+                return [cloned]
+            return [
+                _clone_state(state, positionals=state.positionals[count:])
+            ]
+
+        return _keep_and_run(states, uncertain, follows, _shift), compound
     if not rest:
         return (
-            _apply_assignment(states, body, body_quoted, assignments, carry, uncertain),
+            _apply_assignment(
+                states, body, body_quoted, assignments, carry, uncertain, body_tilde
+            ),
             compound,
         )
     if _directory_update(rest, "", []) is None:
         for state in states:
-            _record_copy(state, rest, rest_quoted)
-        return _apply_errexit(states, body, body_quoted, uncertain), compound
+            _record_copy(state, rest, rest_quoted, rest_tilde)
+        return _apply_errexit(states, body, body_quoted, uncertain, rest_tilde), compound
     if not carry:
-        return _apply_errexit(states, body, body_quoted, uncertain), compound
+        return _apply_errexit(states, body, body_quoted, uncertain, rest_tilde), compound
     produced: list[_ShellState] = []
     for state in states:
         keep_old = uncertain or may_fail or not state.errexit
@@ -2424,9 +2991,10 @@ def _apply_command(
                     oldpwd=state.oldpwd,
                     oldpwd_set=state.oldpwd_set,
                     cwd=state.cwd,
+                    tilde=body_tilde[: len(assignments)],
                 ),
             )
-        outcomes = _directory_outcomes(rest, rest_quoted, rest_globs, lookup)
+        outcomes = _directory_outcomes(rest, rest_quoted, rest_globs, lookup, rest_tilde)
         if outcomes is None:
             cloned = _clone_state(state)
             if not keep_old:
@@ -2457,7 +3025,9 @@ def _apply_command(
                 )
             )
     return (
-        _apply_errexit(_dedupe_states(produced), body, body_quoted, uncertain),
+        _apply_errexit(
+            _dedupe_states(produced), body, body_quoted, uncertain, body_tilde
+        ),
         compound,
     )
 
@@ -3001,10 +3571,36 @@ def _archive_copied_onto_book(
     for state in _shell_states(run_text, cwd, errexit=errexit):
         if state.unmodeled and not allow_unmodeled:
             return True
-        archive = any(_is_archive_path(item) for item in state.paths)
-        book = any(_is_book_dashboard_target(item) for item in state.paths)
+        archive = any(
+            _path_is_archive(item, from_glob)
+            for item, from_glob, live in zip(
+                state.paths, state.path_globs, state.path_live
+            )
+            if live
+        )
+        book = any(
+            _is_book_dashboard_target(item)
+            for item, live in zip(state.paths, state.path_live)
+            if live
+        )
         if archive and book:
             return True
+    return False
+
+
+def _path_is_archive(path: str, from_glob: bool) -> bool:
+    """True when ``path`` names the archive, a file inside it, or a literal ancestor.
+
+    A pathname expansion that matched only an ancestor directory does not copy
+    the archive. ``docs/archive/*`` and ``docs/archive/.`` are not that case:
+    the shell copies the directory contents, and those operands are not globs.
+    """
+    if path == ARCHIVE_BENCHMARK_DASHBOARD or path.startswith(
+        ARCHIVE_BENCHMARK_DASHBOARD + "/"
+    ):
+        return True
+    if ARCHIVE_BENCHMARK_DASHBOARD.startswith(path + "/"):
+        return not from_glob
     return False
 
 
@@ -3838,6 +4434,88 @@ def assert_mutation_ai_scoring_uses_strict_eval(text: str) -> None:
         raise AssertionError("summary must require DECIDED and SCORE")
 
 
+LOCKFILE_SCRIPT = ROOT / "scripts" / "ci" / "check-committed-lockfiles.sh"
+ROOT_DENY = ROOT / "deny.toml"
+# Stand-in cargo exits 7 when an invocation targets this lockfile.
+FAIL_LOCK_ENV = "CHECK_LOCKFILES_FAIL"
+
+
+def committed_lockfiles() -> list[str]:
+    listed = subprocess.check_output(
+        ["git", "ls-files", "*Cargo.lock"],
+        cwd=ROOT,
+        text=True,
+    ).split()
+    return listed
+
+
+def write_fake_cargo(directory: Path) -> Path:
+    cargo = directory / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["CARGO_ARGS_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(" ".join(args) + "\\n")
+fail = os.environ.get("CHECK_LOCKFILES_FAIL", "")
+if not fail:
+    raise SystemExit(0)
+joined = " ".join(args)
+if f"--file {fail}" in joined:
+    raise SystemExit(7)
+parent = Path(fail).parent
+manifest = "Cargo.toml" if str(parent) == "." else f"{parent.as_posix()}/Cargo.toml"
+if "--manifest-path" in args:
+    index = args.index("--manifest-path")
+    if index + 1 < len(args) and args[index + 1] == manifest:
+        raise SystemExit(7)
+raise SystemExit(0)
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    return cargo
+
+
+def run_lockfile_script(
+    mode: str,
+    *,
+    log_path: Path,
+    fake_dir: Path,
+    fail_lock: str = "",
+    script: Path = LOCKFILE_SCRIPT,
+    cwd: Path = ROOT,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_dir}:{env.get('PATH', '')}"
+    env["CARGO_ARGS_LOG"] = str(log_path)
+    if fail_lock:
+        env[FAIL_LOCK_ENV] = fail_lock
+    else:
+        env.pop(FAIL_LOCK_ENV, None)
+    return subprocess.run(
+        ["bash", str(script), mode],
+        cwd=cwd,
+        env=env,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+
+def install_script_copy(repo: Path, script_text: str) -> Path:
+    dest = repo / "scripts" / "ci"
+    dest.mkdir(parents=True)
+    target = dest / "check-committed-lockfiles.sh"
+    target.write_text(script_text, encoding="utf-8")
+    target.chmod(0o755)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    return target
+
+
 def _call_checker(fn, *args, **kwargs):
     """Turn a non-assertion exception from the checker into AssertionError."""
     try:
@@ -3850,8 +4528,7 @@ def _call_checker(fn, *args, **kwargs):
         ) from exc
 
 
-_PAGES_BRANCH_ORACLE = 'peace=\'peaceiris/actions-gh-pages\'\nrun-none=\'\'\nrun-str=\'abc\'\nrun-list=\'a\\nb\'\nrun-miss=\'\'\nrun-int=\'1\'\nrun-blank=\'  \'\nres:docs/book/*:=\'docs/book\'\nres:docs/book/:=\'docs/book\'\nres:file:=\'file\'\nres:../x:docs/a=\'docs/x\'\nres:/*:=\'\'\nres:./a:=\'a\'\nres:a\\b:c=\'c/a/b\'\nres:  a  :=\'a\'\nres:docs/book/dashboard/*:docs=\'docs/docs/book/dashboard\'\npar:("\\")"):0=6\npar:("\\"):0=4\npar:("\\:0=2\npar:(:0=0\npar:(abc):0=4\npar:(\')\'):0=4\npar:("a\\nb"):0=7\npar:(()):0=3\npar:(a):1=2\ntick:`a`=2\ntick:`\\``=3\ntick:`=0\ntick:`a\\=2\ntick:`a\\b`=4\ntick:`\\n`=3\nwords:a b=[(\'a\', False, None), (\'b\', False, None)]\nwords:$(echo *)=[(\'$(echo *)\', False, None)]\nwords:`echo *`=[(\'`echo *`\', False, None)]\nwords:$(a=[(\'$(a\', False, None)]\nwords:a$(b)c=[(\'a$(b)c\', False, None)]\nwords:$()=[(\'$()\', False, None)]\nwords: \t=[]\nwords:a*=[(\'a*\', False, \'a*\')]\nwords:\'a*\'=[(\'a*\', True, None)]\nwords:"a*"=[(\'a*\', True, None)]\nwords:Z=[(\'Z\', False, None)]\nwords:$(*)=[(\'$(*)\', False, None)]\nwords:a$(b*)c=[(\'a$(b*)c\', False, None)]\nwords:`*`=[(\'`*`\', False, None)]\nwords:cmd $(echo a)=[(\'cmd\', False, None), (\'$(echo a)\', False, None)]\nwords:\'if\' cp=[(\'if\', True, None), (\'cp\', False, None)]\nwords:if cp=[(\'if\', False, None), (\'cp\', False, None)]\nwords:=[]\nwords:a\\ b=[(\'a\\\\\', False, None), (\'b\', False, None)]\nend:&>:0:=2\nend:&>:0:>=2\nend:&>>:0:=3\nend:&:0:=0\nend:|:0:=0\nend:|&:0:=0\nend:|&:1:a=1\nend:a& b:1:a=1\nend:>& x:1:>=2\nend:echo>&2:5:echo>=7\nend:echo&>f:5:echo=5\nend:echo&>>f:5:echo=5\nend:a>&&b:2:a>=2\nend:Z>&1:1:Z>=1\nend:2>&-:2:2>=4\nend:<&0:1:<=1\nend:echo> &:5:echo> =5\nend:echo>\t&:6:echo>\t=7\nend:&\n:0:=0\nend:&>file:0:=6\nend:a&>&b:2:a>=2\nend:foo>&:4:foo>=5\nend:x|&y:1:x=1\nend:&:5:=5\nend:|:1:ab=1\nsplit:a&&b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a||b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a|b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:ab&&cd=[(\'ab\', True, True, False), (\'cd\', True, False, True)]\nsplit:true&&=[(\'true\', True, False, False)]\nsplit:true||=[(\'true\', True, True, False)]\nsplit:a|&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:echo foo>&2=[(\'echo foo>&2\', True, False, False)]\nsplit:echo foo&>bar=[(\'echo foo&>bar\', True, False, False)]\nsplit:cmd>file=[(\'cmd>file\', True, False, False)]\nsplit:\'a&&b\'=[("\'a&&b\'", True, False, False)]\nsplit:a\\\nb=[(\'ab\', True, False, False)]\nsplit:a&=[(\'a\', False, False, False)]\nsplit:&b=[(\'b\', True, False, False)]\nsplit:a&&=[(\'a\', True, False, False)]\nsplit:a\n\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a; ;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:>& x && y=[(\'>& x\', True, True, False), (\'y\', True, False, True)]\nsplit:echo> & z=[(\'echo> & z\', True, False, False)]\nsplit:a>&&b=[(\'a>\', True, True, False), (\'b\', True, False, True)]\ndu-cd=\'.\'\ndu-cd2=\'docs\'\ndu-push=\'.\'\ndu-pushopt=\'.\'\ndu-pushd=\'docs\'\ndu-pop=\'prev\'\ndu-pop0=\'here\'\ndu-other=None\ndu-empty!IndexError:list index out of range\nrepo:=False\nrepo:/tmp=False\nrepo:docs=True\nrepo:no-such-dir-xyz=False\nrepo:..=False\nrepo:docs/archive=True\nrepo:scripts=True\nuses:=False\nuses:-=False\nuses:.=False\nuses:/=False\nuses:a/b=False\nuses:archive=True\nuses:Archive=True\nuses:docs=True\nuses-miss=False\nuses-Z=False\ncdpath:docs=\'docs/archive\'\ncdpath::docs=\'docs/archive\'\ncdpath:docs:=\'docs/archive\'\ncdpath:=None\ncdpath:/tmp:docs=\'docs/archive\'\ncdpath:nope=None\ncdpath:docs/archive=None\ncdpath-abs=None\nout:[\'cd\']=[(\'docs\', ())]\nout:[\'cd\', \'-\']=[(\'scripts\', ())]\nout:[\'cd\', \'archive\']=[(\'docs/archive\', ())]\nout:[\'pushd\', \'-P\']=[(\'docs\', ())]\nout:[\'pushd\', \'archive\']=[(\'docs/archive\', (\'docs\',))]\nout:[\'popd\']=[(\'docs\', ())]\nout:[\'cd\', \'docs/arch*\']=[(\'docs/docs/arch*\', ())]\nout:[\'cd\', \'nope\']=None\nout:[]!IndexError:list index out of range\nnext:[]:True=True\nnext:[\'builtin\', \'set\', \'-e\']:False=True\nnext:[\'command\', \'set\', \'+e\']:True=False\nnext:[\'eval\', \'set\', \'-e\']:False=True\nnext:[\'FOO=1\', \'set\', \'-e\']:False=True\nnext:[\'set\', \'-e\']:False=True\nnext:[\'set\', \'+e\']:True=False\nnext:[\'set\', \'--\', \'-e\']:False=False\nnext:[\'set\', \'-ex\']:False=True\nnext:[\'set\', \'-x\']:True=True\nnext:[\'set\', \'+o\', \'errexit\']:True=False\nnext:[\'set\', \'-o\', \'errexit\']:False=True\nnext:[\'set\', \'-o\', \'-e\']:True=True\nnext:[\'set\', \'-Z\']:True=True\nnext:[\'set\', \'-e\', \'--\', \'+e\']:False=True\nnext:[\'builtin\', \'set\', \'--\', \'a\']:True=True\nnext:[\'set\']:True=True\nnext:[\'command\', \'-v\', \'set\', \'-e\']:False=False\nbase:bin/cp=\'cp\'\nbase:cp=\'cp\'\nbase:a\\b\\cp=\'cp\'\nbase:a/b/c=\'c\'\nbase:/cp=\'cp\'\nbase:C:\\Windows\\bash=\'bash\'\nexp:$A=\'b\'\nexp:${A}=\'b\'\nexp:$1=\'one\'\nexp:${10}=\'${10}\'\nexp:$10=\'one0\'\nexp:$_=\'u\'\nexp:${}=\'${}\'\nexp:$(echo $A)=\'$(echo $A)\'\nexp:`echo`=\'`echo`\'\nexp:$A$B=\'bb\'\nexp:${A}x=\'bx\'\nexp:$Ax=\'$Ax\'\nexp:plain=\'plain\'\nexp:$=\'$\'\nexp:${A=\'${A\'\nexp:$1x=\'onex\'\nexp:${1}=\'one\'\nexp:${B}=\'b\'\nexp:pre${A}post=\'prebpost\'\nexp:${_}=\'u\'\nasg:a:b=\'a:b\'\nasg::docs=\':docs\'\nasg:docs:=\'docs:\'\nasg:$A:b=\'b:b\'\nasg:docs=\'docs\'\nasg:=\'\'\nasg:a::b=\'a::b\'\npos:[\'set\', \'--\', \'a\']=[\'a\']\npos:[\'FOO=1\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'builtin\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'command\', \'set\', \'--\', \'$1\']=[\'$1\']\npos:[\'eval\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'notset\']=None\npos:[\'set\', \'-e\']=None\npos:[\'set\', \'--\']=[]\npos:[\'builtin\', \'command\', \'set\', \'--\', \'z\']=[\'z\']\nedge:abc:3=True\nedge:abc:1=False\nedge:abc:0=False\nedge:a_b:1=False\nedge:a_b:2=False\nedge::0=True\nskip:\'  a\'=2\nskip:\'\\ta\'=1\nskip:\'a\'=0\nskip:\' \\t \'=3\nskip:\'\'=0\nbrace:{a}=2\nbrace:{a{b}c}=6\nbrace:{=None\nbrace:a{b=None\nbrace:{a\'}\'b}=6\nbrace:{a"}"b}=6\nbrace:{a\\}b}=3\nbrace:x=None\nmatch:publish() { cp a b; }=(\'publish\', \' cp a b; \', 21)\nmatch:function publish { cp a b; }=(\'publish\', \' cp a b; \', 28)\nmatch:function  publish  ()  { body }=(\'publish\', \' body \', 31)\nmatch:not a function=None\nmatch:xpublish() { }=(\'xpublish\', \' \', 14)\nmatch:publish () { cp; }=(\'publish\', \' cp; \', 18)\nmatch:Date().toISOString()=None\nmatch:a_b() { z }=(\'a_b\', \' z \', 11)\nmatch:function() { }=None\nmatch: pre() { }=None\nread:=False\nread:/=False\nread:..=False\nread:docs/../scripts=False\nread:scripts/ci/test_workflow_policy.py=True\nread:missing-file-xyz=False\nstrip:[\'cp\', \'a\', \'>\', \'f\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'cp\', \'>&2\']=([\'cp\'], [False], [None])\nstrip:[\'cp\', \'"f"\']=([\'cp\', \'"f"\'], [False, True], [None, None])\nstrip:[\'2>\', \'f\', \'cp\']=([\'2>\', \'f\', \'cp\'], [False, False, False], [None, None, None])\nstrip:[\'cp\', \'a\', \'2>&1\']=([\'cp\', \'a\'], [False, False], [None, None])\nstrip:[\'>\']=([], [], [])\nstrip:[\'cp\']=([\'cp\'], [False], [None])\nalias:[\'alias\']=None\nalias:[\'alias\', \'a=b\']=(\'a\', \'b\')\nalias:[\'alias\', \'a=b=c\']=(\'a\', \'b=c\')\nalias:[\'alias\', \'=b\']=None\nalias:[\'alias\', \'1bad=cd\']=None\nalias:[\'alias\', \'a=\']=(\'a\', \'\')\nex1=\'cd docs extra\'\nex2=\'cd docs\'\nex3="\'e\'"\nex4=\'other\'\nex5=\'e\'\nshopt:[\'--\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'--\']=(False, False)\nshopt:[\'-o\', \'errexit\']=(True, False)\nshopt:[\'-\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\']=(True, False)\nshopt:[\'--\']=(True, False)\nshopt:[\'-so\', \'errexit\']=(True, False)\nshopt:[]=(True, False)\nshopt:[\'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'globstar\']=(True, False)\ntmpl:=True\ntmpl:   =True\ntmpl:{0}=True\ntmpl:bash=False\ntmpl:bash -e=True\ntmpl:bash -ex=True\ntmpl:bash +e=False\ntmpl:bash -o errexit=True\ntmpl:bash +o errexit=False\ntmpl:bash -- -e=False\ntmpl:/bin/bash -e=True\ntmpl:bash.exe -e=False\ntmpl:C:\\bin\\bash -e=True\ntmpl:pwsh -e=False\ntmpl:dash -e=True\ntmpl:sh -e=True\ntmpl:Z -e=False\ntmpl:bash -e {0}=True\ntmpl:bash {0} -e=False\ntmpl:bash -o -e=True\ntmpl:bash +o -e=True\ntmpl:bash -e -x=True\ntmpl:dash=False\ntmpl:sh=False\nred:plain=\'plain\'\nred:${{ \'a\' }}=\'a\'\nred:pre${{ \'mid\' }}post=\'premidpost\'\nred:${{ \'a\' }}${{ \'b\' }}=\'ab\'\nred:${{ \'dashboard\'=None\nred:${{=None\nred:no=\'no\'\nred:${{ \'a\\b\' }}=None\nred:${{ github.workspace }}=None\nred:x${{ \'y\' }}z${{ \'w\' }}=\'xyzw\'\nkf:None=True\nkt:None=False\nef:None=False\nbr:None=True\nru:None=True\ntr:None=True\nkf:False=True\nkt:False=False\nef:False=True\nbr:False=False\nru:False=False\ntr:False=False\nkf:True=False\nkt:True=True\nef:True=False\nbr:True=False\nru:True=False\ntr:True=False\nkf:\'false\'=True\nkt:\'false\'=False\nef:\'false\'=True\nbr:\'false\'=False\nru:\'false\'=False\ntr:\'false\'=False\nkf:\' FALSE \'=True\nkt:\' FALSE \'=False\nef:\' FALSE \'=True\nbr:\' FALSE \'=False\nru:\' FALSE \'=False\ntr:\' FALSE \'=False\nkf:\'true\'=False\nkt:\'true\'=True\nef:\'true\'=False\nbr:\'true\'=False\nru:\'true\'=False\ntr:\'true\'=False\nkf:\' TRUE \'=False\nkt:\' TRUE \'=True\nef:\' TRUE \'=False\nbr:\' TRUE \'=False\nru:\' TRUE \'=False\ntr:\' TRUE \'=False\nkf:1=False\nkt:1=False\nef:1=False\nbr:1=False\nru:1=False\ntr:1=False\nkf:\'${{ true }}\'=False\nkt:\'${{ true }}\'=False\nef:\'${{ true }}\'=False\nbr:\'${{ true }}\'=False\nru:\'${{ true }}\'=False\ntr:\'${{ true }}\'=False\nkf:\'\'=False\nkt:\'\'=False\nef:\'\'=False\nbr:\'\'=True\nru:\'\'=True\ntr:\'\'=True\npub:{}=False\njiv:{}=False\npub:{\'uses\': None}=False\njiv:{\'uses\': None}=False\npub:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=True\njiv:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=False\npub:{\'uses\': \'Z\'}=False\njiv:{\'uses\': \'Z\'}=False\npub:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\njiv:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\nforb:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\narch:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\npip:None=None\nforb:\'\'=False\narch:\'\'=False\npip:\'\'=\'\'\nforb:\'dashboard\'=True\narch:\'dashboard\'=False\npip:\'dashboard\'=\'dashboard\'\nforb:\'dashboard/benchmark_dashboard\'=True\narch:\'dashboard/benchmark_dashboard\'=False\npip:\'dashboard/benchmark_dashboard\'=\'dashboard/benchmark_dashboard\'\nforb:\'other\'=False\narch:\'other\'=False\npip:\'other\'=\'other\'\nforb:\'dashboard/benchmark_dashboard/x\'=True\narch:\'dashboard/benchmark_dashboard/x\'=False\npip:\'dashboard/benchmark_dashboard/x\'=\'dashboard/benchmark_dashboard/x\'\nforb:\'/dashboard\'=False\narch:\'/dashboard\'=False\npip:\'/dashboard\'=\'dashboard\'\nsame1=True\nsame2=False\nsame3=False\nglob1=\'[*]\'\nglob2=\'a\'\nhas1=True\nhas2=False\necho1=\'a\'\necho2=\'a\'\necho3=None\nun1=\'a/b\'\nun2="$(echo \'a b\')"\nun3="$(echo \'$a\')"\nrec1=True\nrec2=False\nrec3=False\nlook1=\'b\'\nlook2=\'x\'\nlook3=None\nlook4=None\nlook5=\'\'\nlook6=None\nsig:set -- a=[(\'\', True, False, (), \'\', (\'a\',), False, (), None)]\nsig:builtin set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:command set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:eval set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:FOO=1\nset -e=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:cd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd -P=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:popd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:OLDPWD=docs\ncd -=[(\'docs\', True, False, (), \'\', (), False, (), None)]\nsig:shopt -s expand_aliases\nalias e=\'true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'true\'),), None)]\nsig:trap \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap -- \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap \'true\' EXIT INT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap - EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:. missing-file-xyz=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:f() { true; }\nf a=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:set +e\ncd nope=[(\'\', False, False, (), \'\', (), False, (), None), (\'nope\', False, False, (), \'\', (), False, (), None)]\nsig:true && cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:true || cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:cd nope && true=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:alias=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:alias e=\'cd docs\'\ne=[(\'\', True, False, (), \'\', (), False, ((\'e\', \'cd docs\'),), None)]\nsig:shopt -s expand_aliases\nalias e=\'cd docs && true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None), (\'docs\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None)]\nsig:a() { b; }\nb() { c; }\nc() { d; }\nd() { e; }\ne() { f; }\nf() { cd docs; }\na=[(\'docs\', True, False, (), \'\', (), False, (), None)]\ncall!AssertionError:boom raised RuntimeError: crash\ndoc:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\nal:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\ndoc:list!AssertionError:p.yml: workflow root is not a mapping\nal:list!AssertionError:p.yml: workflow root is not a mapping\ndoc:nojobs!AssertionError:p.yml: missing jobs\nal:nojobs!AssertionError:p.yml: missing jobs\ndoc:emptyjobs!AssertionError:p.yml: missing jobs\nal:emptyjobs!AssertionError:p.yml: missing jobs\ndoc:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\nal:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\ndoc:nosteps!AssertionError:p.yml: job \'j\' missing steps\nal:nosteps!AssertionError:p.yml: job \'j\' missing steps\ndoc:scalarstep=None\nal:scalarstep!AssertionError:p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nal-name!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nal-with!AssertionError:p.yml: Deploy dashboard to GitHub Pages missing with:\nal-unnamed!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\ndocs-keep!AssertionError:p.yml: <unnamed> keep_files must stay true\ndocs-ok=None\npad=(None,)\nspan-gt=2\nspan-Z=0\nspan-empty=0\nspan-lt=2\nspan-ll=2\nspan-gtgt=2\nspan-amp=2\nm-bad=ok\nm-list=p.yml: workflow root is not a mapping\nm-jobs=p.yml: missing jobs\nm-def-alert=benchmark_alert.yml: missing jobs\nm-def-docs=docs.yml: missing jobs\nm-jobscalar=p.yml: job \'build\' is not a mapping\nm-nosteps=p.yml: job \'build\' missing steps\nm-al-job=p.yml: job \'build\' is not a mapping\nm-al-steps=p.yml: job \'build\' missing steps\nm-missing-pub=p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nm-name=p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nm-with=p.yml: Deploy dashboard to GitHub Pages missing with:\nm-whole=p.yml: publish_dir must not be ./docs (would publish the whole tree)\nm-bare=p.yml: destination_dir must not be bare dashboard (overwrites doc subtree)\nm-pub=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\nm-dest=p.yml: expected destination_dir \'dashboard/benchmark_data\', got \'other\'\nm-branch=p.yml: publish_branch must be \'gh-pages\', got \'main\'\nm-ext=p.yml: external_repository must stay unset\nm-force=p.yml: force-push input must stay unset or false\nm-keep=p.yml: <unnamed> keep_files must stay true\nm-copy=p.yml: step \'Copy\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-copy-unnamed=p.yml: step \'<unnamed>\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-fix=\'ok\'\nm-call=boom raised RuntimeError: crash\nm-cap=shell state cap exceeded: 33\nm-j-folder=p.yml: Deploy folder must stay off docs/archive/benchmark_dashboard\nm-j-root=p.yml: Deploy target-folder must not be the worktree root\nm-j-dash=p.yml: Deploy target-folder must not replace the published dashboard\nm-j-alert=p.yml: Deploy target-folder must not replace dashboard/benchmark_data\nm-j-branch=p.yml: Deploy branch must stay unset or \'gh-pages\', got \'main\'\nm-j-single=p.yml: Deploy single-commit must stay unset or false\nm-j-force=p.yml: Deploy force must be false\nm-orphan=p.yml: Deploy force_orphan must stay unset or false\nm-ddest=p.yml: Deploy destination_dir must not replace the published dashboard\nm-dpub=p.yml: Deploy publish_dir must stay off docs/archive/benchmark_dashboard\nm-a-folder=p.yml: Deploy dashboard to GitHub Pages folder must be docs/benchmark_data, got \'other\'\nm-a-target=p.yml: Deploy dashboard to GitHub Pages target-folder must be dashboard/benchmark_data, got \'other\'\nm-a-single=p.yml: Deploy dashboard to GitHub Pages single-commit must stay unset or false\nm-a-branch=p.yml: Deploy dashboard to GitHub Pages branch must stay unset or \'gh-pages\', got \'main\'\nm-a-repo=p.yml: Deploy dashboard to GitHub Pages repository-name must stay unset\nm-a-force=p.yml: Deploy dashboard to GitHub Pages force must be false\nresolve-star2=\'docs\'\ntick-end=2\nend-amp=5\nchain6=\'done\'\nchain9=\'done\'\ncycle=\'$B\'\nfn-esc=(\' \\n\', {\'a\': \' echo "\\\\""; \'})\nstrip2:([\'cp\', \'>\', \'f\'], [False, False, True])=([\'cp\', \'>\', \'f\'], [False, False, True], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\'], [False, True, False])=([\'cp\', \'>\', \'f\'], [False, True, False], [None, None, None])\nstrip2:([\'x\', \'>\', \'f\'], [True, False, False])=([\'x\'], [True], [None])\nstrip2:([\'>\', \'f\'], [False, False])=([], [], [])\nstrip2:([\'cp\', \'>&2\', \'f\'], [False, False, False])=([\'cp\', \'>&2\', \'f\'], [False, False, False], [None, None, None])\nstrip2:([\'cp\', \'>\', \'f\', \'>\', \'g\'], [False, False, False, False, False])=([\'cp\'], [False], [None])\nalias2=\'cd docs a b\'\nshopt2:[\'-s\', \'expand_aliases\', \'errexit\']=(False, True)\nshopt2:[\'-so\', \'errexit\', \'expand_aliases\']=(True, True)\nshopt2:[\'-s\', \'--\', \'expand_aliases\']=(False, True)\nshopt2:[\'--\', \'-s\', \'expand_aliases\']=(False, False)\ntmpl2:bash -o errexit +e=False\ntmpl2:bash -ex +e=False\ntmpl2:bash +e -o errexit=True\nalert-two=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\ndocs-nowith=p.yml: Deploy missing with:\nalert-unnamed=p.yml: <unnamed> folder must be docs/benchmark_data, got \'other\'\nfn-q=(\'("\\\\")\', {})\nfn-after-quote=(\'echo "\\\\""\\n \', {\'a\': \' true; \'})\nfn-after-z=(\'"Z"\\n \', {\'a\': \' true; \'})\nwords-bt=[(\'`echo a`\', False, None), (\'b\', False, None)]\ntmpl-o=False\nst-def=True\nclone-trap=\'cd\'\ndepth-plain=1\ndepth-q=1\nalias-eq=None\nread-dot=False\nread-abs=False\nread-slash=True\nquote-end=(\'"\\\\\', {})\ndollar-end=[(\'a$\', False, None)]\ndollar-scan=(\'a$\', {})\nsubst-fn=(\'$( \\nf() { true; }\', {})\nglued-subst=\'$(echo)x\'\nglued-tick=\'a$b`echo`x\'\nglued-word=[(\'`echo a`b\', False, None)]\nparen-escape=5\ntick-escape=4\nunset-brace=\'${NOTSET}x\'\ntemplate-plus=False\nconditional-eval=[\'\', \'scripts\']\nfn-open=(\'f() { true\', {})\nbrace-quote=5\nquote-hides=("\' echo\\nf() { true; }", {})\nfn-gap=(\'f() echo\\n{ true; }\', {})\nquoted-glob=[\'scripts*\']\nconditional-set=[True, False]\nalias-chain=[\'scripts\']\nglob-pushd=[(\'scripts\', (\'\',))]\nconditional-positionals=[(), (\'x\',)]\ntwo-assign=[\'a\']\ndouble-redirect=([\'echo\'], [False], [None])\nexit-trap=[\'scripts\']\npositional-skip=[\'a\', \'b\']\nworkspace-colon=\'/scripts:/docs:\'\nsubst-after=(\'$(echo)\\n \', {\'f\': \' true; \'})\nempty-oldpwd=[\'\']\nalias-groups=[\'scripts\', \'docs\']\nalias-plain=[\'\', \'scripts\']\nalias-pieces=[\'scripts/docs\']'
-
+_PAGES_BRANCH_ORACLE = 'peace=\'peaceiris/actions-gh-pages\'\nrun-none=\'\'\nrun-str=\'abc\'\nrun-list=\'a\\nb\'\nrun-miss=\'\'\nrun-int=\'1\'\nrun-blank=\'  \'\nres:docs/book/*:=\'docs/book\'\nres:docs/book/:=\'docs/book\'\nres:file:=\'file\'\nres:../x:docs/a=\'docs/x\'\nres:/*:=\'\'\nres:./a:=\'a\'\nres:a\\b:c=\'c/a/b\'\nres:  a  :=\'a\'\nres:docs/book/dashboard/*:docs=\'docs/docs/book/dashboard\'\npar:("\\")"):0=6\npar:("\\"):0=4\npar:("\\:0=2\npar:(:0=0\npar:(abc):0=4\npar:(\')\'):0=4\npar:("a\\nb"):0=7\npar:(()):0=3\npar:(a):1=2\ntick:`a`=2\ntick:`\\``=3\ntick:`=0\ntick:`a\\=2\ntick:`a\\b`=4\ntick:`\\n`=3\nwords:a b=[(\'a\', False, None, False), (\'b\', False, None, False)]\nwords:$(echo *)=[(\'$(echo *)\', False, None, False)]\nwords:`echo *`=[(\'`echo *`\', False, None, False)]\nwords:$(a=[(\'$(a\', False, None, False)]\nwords:a$(b)c=[(\'a$(b)c\', False, None, False)]\nwords:$()=[(\'$()\', False, None, False)]\nwords: \t=[]\nwords:a*=[(\'a*\', False, \'a*\', False)]\nwords:\'a*\'=[(\'a*\', True, None, False)]\nwords:"a*"=[(\'a*\', True, None, False)]\nwords:Z=[(\'Z\', False, None, False)]\nwords:$(*)=[(\'$(*)\', False, None, False)]\nwords:a$(b*)c=[(\'a$(b*)c\', False, None, False)]\nwords:`*`=[(\'`*`\', False, None, False)]\nwords:cmd $(echo a)=[(\'cmd\', False, None, False), (\'$(echo a)\', False, None, False)]\nwords:\'if\' cp=[(\'if\', True, None, False), (\'cp\', False, None, False)]\nwords:if cp=[(\'if\', False, None, False), (\'cp\', False, None, False)]\nwords:=[]\nwords:a\\ b=[(\'a\\\\\', False, None, False), (\'b\', False, None, False)]\nend:&>:0:=2\nend:&>:0:>=2\nend:&>>:0:=3\nend:&:0:=0\nend:|:0:=0\nend:|&:0:=0\nend:|&:1:a=1\nend:a& b:1:a=1\nend:>& x:1:>=2\nend:echo>&2:5:echo>=7\nend:echo&>f:5:echo=5\nend:echo&>>f:5:echo=5\nend:a>&&b:2:a>=2\nend:Z>&1:1:Z>=1\nend:2>&-:2:2>=4\nend:<&0:1:<=1\nend:echo> &:5:echo> =5\nend:echo>\t&:6:echo>\t=7\nend:&\n:0:=0\nend:&>file:0:=6\nend:a&>&b:2:a>=2\nend:foo>&:4:foo>=5\nend:x|&y:1:x=1\nend:&:5:=5\nend:|:1:ab=1\nsplit:a&&b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a||b=[(\'a\', True, True, False), (\'b\', True, False, True)]\nsplit:a|b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:a;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:ab&&cd=[(\'ab\', True, True, False), (\'cd\', True, False, True)]\nsplit:true&&=[(\'true\', True, False, False)]\nsplit:true||=[(\'true\', True, True, False)]\nsplit:a|&b=[(\'a\', False, False, False), (\'b\', True, False, False)]\nsplit:echo foo>&2=[(\'echo foo>&2\', True, False, False)]\nsplit:echo foo&>bar=[(\'echo foo&>bar\', True, False, False)]\nsplit:cmd>file=[(\'cmd>file\', True, False, False)]\nsplit:\'a&&b\'=[("\'a&&b\'", True, False, False)]\nsplit:a\\\nb=[(\'ab\', True, False, False)]\nsplit:a&=[(\'a\', False, False, False)]\nsplit:&b=[(\'b\', True, False, False)]\nsplit:a&&=[(\'a\', True, False, False)]\nsplit:a\n\nb=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:a; ;b=[(\'a\', True, False, False), (\'b\', True, False, False)]\nsplit:>& x && y=[(\'>& x\', True, True, False), (\'y\', True, False, True)]\nsplit:echo> & z=[(\'echo> & z\', True, False, False)]\nsplit:a>&&b=[(\'a>\', True, True, False), (\'b\', True, False, True)]\ndu-cd=\'.\'\ndu-cd2=\'docs\'\ndu-push=\'.\'\ndu-pushopt=\'.\'\ndu-pushd=\'docs\'\ndu-pop=\'prev\'\ndu-pop0=\'here\'\ndu-other=None\ndu-empty!IndexError:list index out of range\nrepo:=False\nrepo:/tmp=False\nrepo:docs=True\nrepo:no-such-dir-xyz=False\nrepo:..=False\nrepo:docs/archive=True\nrepo:scripts=True\nuses:=False\nuses:-=False\nuses:.=False\nuses:/=False\nuses:a/b=False\nuses:archive=True\nuses:Archive=True\nuses:docs=True\nuses-miss=False\nuses-Z=False\ncdpath:docs=\'docs/archive\'\ncdpath::docs=\'docs/archive\'\ncdpath:docs:=\'docs/archive\'\ncdpath:=None\ncdpath:/tmp:docs=\'docs/archive\'\ncdpath:nope=None\ncdpath:docs/archive=None\ncdpath-abs=None\nout:[\'cd\']=[(\'docs\', ())]\nout:[\'cd\', \'-\']=[(\'scripts\', ())]\nout:[\'cd\', \'archive\']=[(\'docs/archive\', ())]\nout:[\'pushd\', \'-P\']=[(\'docs\', ())]\nout:[\'pushd\', \'archive\']=[(\'docs/archive\', (\'docs\',))]\nout:[\'popd\']=[(\'docs\', ())]\nout:[\'cd\', \'docs/arch*\']=[(\'docs/docs/arch*\', ())]\nout:[\'cd\', \'nope\']=None\nout:[]!IndexError:list index out of range\nnext:[]:True=True\nnext:[\'builtin\', \'set\', \'-e\']:False=True\nnext:[\'command\', \'set\', \'+e\']:True=False\nnext:[\'eval\', \'set\', \'-e\']:False=True\nnext:[\'FOO=1\', \'set\', \'-e\']:False=True\nnext:[\'set\', \'-e\']:False=True\nnext:[\'set\', \'+e\']:True=False\nnext:[\'set\', \'--\', \'-e\']:False=False\nnext:[\'set\', \'-ex\']:False=True\nnext:[\'set\', \'-x\']:True=True\nnext:[\'set\', \'+o\', \'errexit\']:True=False\nnext:[\'set\', \'-o\', \'errexit\']:False=True\nnext:[\'set\', \'-o\', \'-e\']:True=True\nnext:[\'set\', \'-Z\']:True=True\nnext:[\'set\', \'-e\', \'--\', \'+e\']:False=True\nnext:[\'builtin\', \'set\', \'--\', \'a\']:True=True\nnext:[\'set\']:True=True\nnext:[\'command\', \'-v\', \'set\', \'-e\']:False=False\nbase:bin/cp=\'cp\'\nbase:cp=\'cp\'\nbase:a\\b\\cp=\'cp\'\nbase:a/b/c=\'c\'\nbase:/cp=\'cp\'\nbase:C:\\Windows\\bash=\'bash\'\nexp:$A=\'b\'\nexp:${A}=\'b\'\nexp:$1=\'one\'\nexp:${10}=\'${10}\'\nexp:$10=\'one0\'\nexp:$_=\'u\'\nexp:${}=\'${}\'\nexp:$(echo $A)=\'$(echo $A)\'\nexp:`echo`=\'`echo`\'\nexp:$A$B=\'bb\'\nexp:${A}x=\'bx\'\nexp:$Ax=\'$Ax\'\nexp:plain=\'plain\'\nexp:$=\'$\'\nexp:${A=\'${A\'\nexp:$1x=\'onex\'\nexp:${1}=\'one\'\nexp:${B}=\'b\'\nexp:pre${A}post=\'prebpost\'\nexp:${_}=\'u\'\nasg:a:b=\'a:b\'\nasg::docs=\':docs\'\nasg:docs:=\'docs:\'\nasg:$A:b=\'b:b\'\nasg:docs=\'docs\'\nasg:=\'\'\nasg:a::b=\'a::b\'\npos:[\'set\', \'--\', \'a\']=[\'a\']\npos:[\'FOO=1\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'builtin\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'command\', \'set\', \'--\', \'$1\']=[\'$1\']\npos:[\'eval\', \'set\', \'--\', \'a\']=[\'a\']\npos:[\'notset\']=None\npos:[\'set\', \'-e\']=None\npos:[\'set\', \'--\']=[]\npos:[\'builtin\', \'command\', \'set\', \'--\', \'z\']=[\'z\']\nedge:abc:3=True\nedge:abc:1=False\nedge:abc:0=False\nedge:a_b:1=False\nedge:a_b:2=False\nedge::0=True\nskip:\'  a\'=2\nskip:\'\\ta\'=1\nskip:\'a\'=0\nskip:\' \\t \'=3\nskip:\'\'=0\nbrace:{a}=2\nbrace:{a{b}c}=6\nbrace:{=None\nbrace:a{b=None\nbrace:{a\'}\'b}=6\nbrace:{a"}"b}=6\nbrace:{a\\}b}=3\nbrace:x=None\nmatch:publish() { cp a b; }=(\'publish\', \' cp a b; \', 21)\nmatch:function publish { cp a b; }=(\'publish\', \' cp a b; \', 28)\nmatch:function  publish  ()  { body }=(\'publish\', \' body \', 31)\nmatch:not a function=None\nmatch:xpublish() { }=(\'xpublish\', \' \', 14)\nmatch:publish () { cp; }=(\'publish\', \' cp; \', 18)\nmatch:Date().toISOString()=None\nmatch:a_b() { z }=(\'a_b\', \' z \', 11)\nmatch:function() { }=None\nmatch: pre() { }=None\nread:=False\nread:/=False\nread:..=False\nread:docs/../scripts=False\nread:scripts/ci/test_workflow_policy.py=True\nread:missing-file-xyz=False\nstrip:[\'cp\', \'a\', \'>\', \'f\']=([\'cp\', \'a\'], [False, False], [None, None], [False, False])\nstrip:[\'cp\', \'>&2\']=([\'cp\'], [False], [None], [False])\nstrip:[\'cp\', \'"f"\']=([\'cp\', \'"f"\'], [False, True], [None, None], [False, False])\nstrip:[\'2>\', \'f\', \'cp\']=([\'2>\', \'f\', \'cp\'], [False, False, False], [None, None, None], [False, False, False])\nstrip:[\'cp\', \'a\', \'2>&1\']=([\'cp\', \'a\'], [False, False], [None, None], [False, False])\nstrip:[\'>\']=([], [], [], [])\nstrip:[\'cp\']=([\'cp\'], [False], [None], [False])\nalias:[\'alias\']=None\nalias:[\'alias\', \'a=b\']=(\'a\', \'b\')\nalias:[\'alias\', \'a=b=c\']=(\'a\', \'b=c\')\nalias:[\'alias\', \'=b\']=None\nalias:[\'alias\', \'1bad=cd\']=None\nalias:[\'alias\', \'a=\']=(\'a\', \'\')\nex1=\'cd docs extra\'\nex2=\'cd docs\'\nex3="\'e\'"\nex4=\'other\'\nex5=\'e\'\nshopt:[\'--\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'--\']=(False, False)\nshopt:[\'-o\', \'errexit\']=(True, False)\nshopt:[\'-\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\']=(True, False)\nshopt:[\'--\']=(True, False)\nshopt:[\'-so\', \'errexit\']=(True, False)\nshopt:[]=(True, False)\nshopt:[\'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'-u\', \'expand_aliases\']=(True, False)\nshopt:[\'-s\', \'globstar\']=(True, False)\ntmpl:=True\ntmpl:   =True\ntmpl:{0}=True\ntmpl:bash=False\ntmpl:bash -e=True\ntmpl:bash -ex=True\ntmpl:bash +e=False\ntmpl:bash -o errexit=True\ntmpl:bash +o errexit=False\ntmpl:bash -- -e=False\ntmpl:/bin/bash -e=True\ntmpl:bash.exe -e=False\ntmpl:C:\\bin\\bash -e=True\ntmpl:pwsh -e=False\ntmpl:dash -e=True\ntmpl:sh -e=True\ntmpl:Z -e=False\ntmpl:bash -e {0}=True\ntmpl:bash {0} -e=False\ntmpl:bash -o -e=True\ntmpl:bash +o -e=True\ntmpl:bash -e -x=True\ntmpl:dash=False\ntmpl:sh=False\nred:plain=\'plain\'\nred:${{ \'a\' }}=\'a\'\nred:pre${{ \'mid\' }}post=\'premidpost\'\nred:${{ \'a\' }}${{ \'b\' }}=\'ab\'\nred:${{ \'dashboard\'=None\nred:${{=None\nred:no=\'no\'\nred:${{ \'a\\b\' }}=None\nred:${{ github.workspace }}=None\nred:x${{ \'y\' }}z${{ \'w\' }}=\'xyzw\'\nkf:None=True\nkt:None=False\nef:None=False\nbr:None=True\nru:None=True\ntr:None=True\nkf:False=True\nkt:False=False\nef:False=True\nbr:False=False\nru:False=False\ntr:False=False\nkf:True=False\nkt:True=True\nef:True=False\nbr:True=False\nru:True=False\ntr:True=False\nkf:\'false\'=True\nkt:\'false\'=False\nef:\'false\'=True\nbr:\'false\'=False\nru:\'false\'=False\ntr:\'false\'=False\nkf:\' FALSE \'=True\nkt:\' FALSE \'=False\nef:\' FALSE \'=True\nbr:\' FALSE \'=False\nru:\' FALSE \'=False\ntr:\' FALSE \'=False\nkf:\'true\'=False\nkt:\'true\'=True\nef:\'true\'=False\nbr:\'true\'=False\nru:\'true\'=False\ntr:\'true\'=False\nkf:\' TRUE \'=False\nkt:\' TRUE \'=True\nef:\' TRUE \'=False\nbr:\' TRUE \'=False\nru:\' TRUE \'=False\ntr:\' TRUE \'=False\nkf:1=False\nkt:1=False\nef:1=False\nbr:1=False\nru:1=False\ntr:1=False\nkf:\'${{ true }}\'=False\nkt:\'${{ true }}\'=False\nef:\'${{ true }}\'=False\nbr:\'${{ true }}\'=False\nru:\'${{ true }}\'=False\ntr:\'${{ true }}\'=False\nkf:\'\'=False\nkt:\'\'=False\nef:\'\'=False\nbr:\'\'=True\nru:\'\'=True\ntr:\'\'=True\npub:{}=False\njiv:{}=False\npub:{\'uses\': None}=False\njiv:{\'uses\': None}=False\npub:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=True\njiv:{\'uses\': \'Peaceiris/actions-gh-pages@v4\'}=False\npub:{\'uses\': \'Z\'}=False\njiv:{\'uses\': \'Z\'}=False\npub:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\njiv:{\'uses\': \'JamesIves/github-pages-deploy-action@v4\'}=True\nforb:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\narch:None!AttributeError:\'NoneType\' object has no attribute \'startswith\'\npip:None=None\nforb:\'\'=False\narch:\'\'=False\npip:\'\'=\'\'\nforb:\'dashboard\'=True\narch:\'dashboard\'=False\npip:\'dashboard\'=\'dashboard\'\nforb:\'dashboard/benchmark_dashboard\'=True\narch:\'dashboard/benchmark_dashboard\'=False\npip:\'dashboard/benchmark_dashboard\'=\'dashboard/benchmark_dashboard\'\nforb:\'other\'=False\narch:\'other\'=False\npip:\'other\'=\'other\'\nforb:\'dashboard/benchmark_dashboard/x\'=True\narch:\'dashboard/benchmark_dashboard/x\'=False\npip:\'dashboard/benchmark_dashboard/x\'=\'dashboard/benchmark_dashboard/x\'\nforb:\'/dashboard\'=False\narch:\'/dashboard\'=False\npip:\'/dashboard\'=\'dashboard\'\nsame1=True\nsame2=False\nsame3=False\nglob1=\'[*]\'\nglob2=\'a\'\nhas1=True\nhas2=False\necho1=\'a\'\necho2=\'a\'\necho3=None\nun1=\'a/b\'\nun2=\'a b\'\nun3="$(echo \'$a\')"\nrec1=True\nrec2=False\nrec3=False\nlook1=\'b\'\nlook2=\'x\'\nlook3=None\nlook4=None\nlook5=\'\'\nlook6=None\nsig:set -- a=[(\'\', True, False, (), \'\', (\'a\',), False, (), None)]\nsig:builtin set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:command set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:eval set +e=[(\'\', False, False, (), \'\', (), False, (), None)]\nsig:FOO=1\nset -e=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:cd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:pushd -P=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:popd=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:OLDPWD=docs\ncd -=[(\'docs\', True, False, (), \'\', (), False, (), None)]\nsig:shopt -s expand_aliases\nalias e=\'true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'true\'),), None)]\nsig:trap \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap -- \'true\' EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap \'true\' EXIT INT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:trap - EXIT=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:. missing-file-xyz=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:f() { true; }\nf a=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:set +e\ncd nope=[(\'\', False, False, (), \'\', (), False, (), None), (\'nope\', False, False, (), \'\', (), False, (), None)]\nsig:true && cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:true || cd nope=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:cd nope && true=[(\'\', True, False, (), \'\', (), False, (), None), (\'nope\', True, False, (), \'\', (), False, (), None)]\nsig:alias=[(\'\', True, False, (), \'\', (), False, (), None)]\nsig:alias e=\'cd docs\'\ne=[(\'\', True, False, (), \'\', (), False, ((\'e\', \'cd docs\'),), None)]\nsig:shopt -s expand_aliases\nalias e=\'cd docs && true\'\ne=[(\'\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None), (\'docs\', True, False, (), \'\', (), True, ((\'e\', \'cd docs && true\'),), None)]\nsig:a() { b; }\nb() { c; }\nc() { d; }\nd() { e; }\ne() { f; }\nf() { cd docs; }\na=[(\'docs\', True, False, (), \'\', (), False, (), None)]\ncall!AssertionError:boom raised RuntimeError: crash\ndoc:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\nal:bad!AssertionError:p.yml: workflow YAML is invalid: invalid\ndoc:list!AssertionError:p.yml: workflow root is not a mapping\nal:list!AssertionError:p.yml: workflow root is not a mapping\ndoc:nojobs!AssertionError:p.yml: missing jobs\nal:nojobs!AssertionError:p.yml: missing jobs\ndoc:emptyjobs!AssertionError:p.yml: missing jobs\nal:emptyjobs!AssertionError:p.yml: missing jobs\ndoc:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\nal:jobscalar!AssertionError:p.yml: job \'j\' is not a mapping\ndoc:nosteps!AssertionError:p.yml: job \'j\' missing steps\nal:nosteps!AssertionError:p.yml: job \'j\' missing steps\ndoc:scalarstep=None\nal:scalarstep!AssertionError:p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nal-name!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nal-with!AssertionError:p.yml: Deploy dashboard to GitHub Pages missing with:\nal-unnamed!AssertionError:p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\ndocs-keep!AssertionError:p.yml: <unnamed> keep_files must stay true\ndocs-ok=None\npad=(None,)\nspan-gt=2\nspan-Z=0\nspan-empty=0\nspan-lt=2\nspan-ll=2\nspan-gtgt=2\nspan-amp=2\nm-bad=ok\nm-list=p.yml: workflow root is not a mapping\nm-jobs=p.yml: missing jobs\nm-def-alert=benchmark_alert.yml: missing jobs\nm-def-docs=docs.yml: missing jobs\nm-jobscalar=p.yml: job \'build\' is not a mapping\nm-nosteps=p.yml: job \'build\' missing steps\nm-al-job=p.yml: job \'build\' is not a mapping\nm-al-steps=p.yml: job \'build\' missing steps\nm-missing-pub=p.yml: missing peaceiris/actions-gh-pages publish step (\'Deploy dashboard to GitHub Pages\')\nm-name=p.yml: missing step named \'Deploy dashboard to GitHub Pages\'\nm-with=p.yml: Deploy dashboard to GitHub Pages missing with:\nm-whole=p.yml: publish_dir must not be ./docs (would publish the whole tree)\nm-bare=p.yml: destination_dir must not be bare dashboard (overwrites doc subtree)\nm-pub=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\nm-dest=p.yml: expected destination_dir \'dashboard/benchmark_data\', got \'other\'\nm-branch=p.yml: publish_branch must be \'gh-pages\', got \'main\'\nm-ext=p.yml: external_repository must stay unset\nm-force=p.yml: force-push input must stay unset or false\nm-keep=p.yml: <unnamed> keep_files must stay true\nm-copy=p.yml: step \'Copy\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-copy-unnamed=p.yml: step \'<unnamed>\' copies docs/archive/benchmark_dashboard onto docs/book/dashboard\nm-fix=\'ok\'\nm-call=boom raised RuntimeError: crash\nm-cap=shell state cap exceeded: 33\nm-j-folder=p.yml: Deploy folder must stay off docs/archive/benchmark_dashboard\nm-j-root=p.yml: Deploy target-folder must not be the worktree root\nm-j-dash=p.yml: Deploy target-folder must not replace the published dashboard\nm-j-alert=p.yml: Deploy target-folder must not replace dashboard/benchmark_data\nm-j-branch=p.yml: Deploy branch must stay unset or \'gh-pages\', got \'main\'\nm-j-single=p.yml: Deploy single-commit must stay unset or false\nm-j-force=p.yml: Deploy force must be false\nm-orphan=p.yml: Deploy force_orphan must stay unset or false\nm-ddest=p.yml: Deploy destination_dir must not replace the published dashboard\nm-dpub=p.yml: Deploy publish_dir must stay off docs/archive/benchmark_dashboard\nm-a-folder=p.yml: Deploy dashboard to GitHub Pages folder must be docs/benchmark_data, got \'other\'\nm-a-target=p.yml: Deploy dashboard to GitHub Pages target-folder must be dashboard/benchmark_data, got \'other\'\nm-a-single=p.yml: Deploy dashboard to GitHub Pages single-commit must stay unset or false\nm-a-branch=p.yml: Deploy dashboard to GitHub Pages branch must stay unset or \'gh-pages\', got \'main\'\nm-a-repo=p.yml: Deploy dashboard to GitHub Pages repository-name must stay unset\nm-a-force=p.yml: Deploy dashboard to GitHub Pages force must be false\nresolve-star2=\'docs\'\ntick-end=2\nend-amp=5\nchain6=\'done\'\nchain9=\'done\'\ncycle=\'$B\'\nfn-esc=(\' \\n\', {\'a\': \' echo "\\\\""; \'})\nstrip2:([\'cp\', \'>\', \'f\'], [False, False, True])=([\'cp\', \'>\', \'f\'], [False, False, True], [None, None, None], [False, False, False])\nstrip2:([\'cp\', \'>\', \'f\'], [False, True, False])=([\'cp\', \'>\', \'f\'], [False, True, False], [None, None, None], [False, False, False])\nstrip2:([\'x\', \'>\', \'f\'], [True, False, False])=([\'x\'], [True], [None], [False])\nstrip2:([\'>\', \'f\'], [False, False])=([], [], [], [])\nstrip2:([\'cp\', \'>&2\', \'f\'], [False, False, False])=([\'cp\', \'>&2\', \'f\'], [False, False, False], [None, None, None], [False, False, False])\nstrip2:([\'cp\', \'>\', \'f\', \'>\', \'g\'], [False, False, False, False, False])=([\'cp\'], [False], [None], [False])\nalias2=\'cd docs a b\'\nshopt2:[\'-s\', \'expand_aliases\', \'errexit\']=(False, True)\nshopt2:[\'-so\', \'errexit\', \'expand_aliases\']=(True, True)\nshopt2:[\'-s\', \'--\', \'expand_aliases\']=(False, True)\nshopt2:[\'--\', \'-s\', \'expand_aliases\']=(False, False)\ntmpl2:bash -o errexit +e=False\ntmpl2:bash -ex +e=False\ntmpl2:bash +e -o errexit=True\nalert-two=p.yml: expected publish_dir \'./docs/benchmark_data\', got \'./other\'\ndocs-nowith=p.yml: Deploy missing with:\nalert-unnamed=p.yml: <unnamed> folder must be docs/benchmark_data, got \'other\'\nfn-q=(\'("\\\\")\', {})\nfn-after-quote=(\'echo "\\\\""\\n \', {\'a\': \' true; \'})\nfn-after-z=(\'"Z"\\n \', {\'a\': \' true; \'})\nwords-bt=[(\'`echo a`\', False, None, False), (\'b\', False, None, False)]\ntmpl-o=False\nst-def=True\nclone-trap=\'cd\'\ndepth-plain=1\ndepth-q=1\nalias-eq=None\nread-dot=False\nread-abs=False\nread-slash=True\nquote-end=(\'"\\\\\', {})\ndollar-end=[(\'a$\', False, None, False)]\ndollar-scan=(\'a$\', {})\nsubst-fn=(\'$( \\nf() { true; }\', {})\nglued-subst=\'$(echo)x\'\nglued-tick=\'a$b`echo`x\'\nglued-word=[(\'`echo a`b\', False, None, False)]\nparen-escape=5\ntick-escape=4\nunset-brace=\'${NOTSET}x\'\ntemplate-plus=False\nconditional-eval=[\'\', \'scripts\']\nfn-open=(\'f() { true\', {})\nbrace-quote=5\nquote-hides=("\' echo\\nf() { true; }", {})\nfn-gap=(\'f() echo\\n{ true; }\', {})\nquoted-glob=[\'scripts*\']\nconditional-set=[True, False]\nalias-chain=[\'scripts\']\nglob-pushd=[(\'scripts\', (\'\',))]\nconditional-positionals=[(), (\'x\',)]\ntwo-assign=[\'a\']\ndouble-redirect=([\'echo\'], [False], [None], [False])\nexit-trap=[\'scripts\']\npositional-skip=[\'a\', \'b\']\nworkspace-colon=\'/scripts:/docs:\'\nsubst-after=(\'$(echo)\\n \', {\'f\': \' true; \'})\nempty-oldpwd=[\'\']\nalias-groups=[\'scripts\', \'docs\']\nalias-plain=[\'\', \'scripts\']\nalias-pieces=[\'scripts/docs\']'
 def _pages_branch_results() -> str:
     out = []
     def add(name, fn):
@@ -5656,7 +6333,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         self.assertEqual(
             _unwrap_echo_literal("$(echo 'a b')"),
-            "$(echo 'a b')",
+            "a b",
         )
         self.assertEqual(
             _unwrap_echo_literal("$(echo 'docs/archive/benchmark_dashboard\")"),
@@ -6454,7 +7131,7 @@ class WorkflowPolicyTest(unittest.TestCase):
     def _pages_form_oracle(self) -> None:
         """Pin shell-form results the pages suite reads."""
         expected = json.loads(
-"{\"split:2>&1 cp a b\":[\"ok\",\"[('2>&1 cp a b', True, False, False)]\"],\"split:&>/dev/null cp a b\":[\"ok\",\"[('&>/dev/null cp a b', True, False, False)]\"],\"split:&>>/dev/null cp a b\":[\"ok\",\"[('&>>/dev/null cp a b', True, False, False)]\"],\"split:>| /dev/null cp a b\":[\"ok\",\"[('>| /dev/null cp a b', True, False, False)]\"],\"split:2>&- cp a b\":[\"ok\",\"[('2>&- cp a b', True, False, False)]\"],\"split:>&2 echo hi\":[\"ok\",\"[('>&2 echo hi', True, False, False)]\"],\"split:<&0 cat\":[\"ok\",\"[('<', False, False, False), ('0 cat', True, False, False)]\"],\"split:cd docs/archive 2>&1\":[\"ok\",\"[('cd docs/archive 2>&1', True, False, False)]\"],\"split:SRC=docs/archive 2>&1\":[\"ok\",\"[('SRC=docs/archive 2>&1', True, False, False)]\"],\"split:a&&b\":[\"ok\",\"[('a', True, True, False), ('b', True, False, True)]\"],\"split:a||b\":[\"ok\",\"[('a', True, True, False), ('b', True, False, True)]\"],\"split:a|b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:a&b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:a|&b\":[\"ok\",\"[('a', False, False, False), ('b', True, False, False)]\"],\"split:cd docs&extra\":[\"ok\",\"[('cd docs', False, False, False), ('extra', True, False, False)]\"],\"split:a>&&b\":[\"ok\",\"[('a>', True, True, False), ('b', True, False, True)]\"],\"split:a>||b\":[\"ok\",\"[('a>', True, True, False), ('b', True, False, True)]\"],\"split:a>&2&&b\":[\"ok\",\"[('a>&2', True, True, False), ('b', True, False, True)]\"],\"split:a&>b&&c\":[\"ok\",\"[('a&>b', True, True, False), ('c', True, False, True)]\"],\"split:echo Z && cp a b\":[\"ok\",\"[('echo Z', True, True, False), ('cp a b', True, False, True)]\"],\"split:true & Z\":[\"ok\",\"[('true', False, False, False), ('Z', True, False, False)]\"],\"split:cmd>file\":[\"ok\",\"[('cmd>file', True, False, False)]\"],\"split:cmd>>file\":[\"ok\",\"[('cmd>>file', True, False, False)]\"],\"split:a\\nb\":[\"ok\",\"[('a', True, False, False), ('b', True, False, False)]\"],\"split:a;b\":[\"ok\",\"[('a', True, False, False), ('b', True, False, False)]\"],\"split:'a&&b'\":[\"ok\",\"[(\\\"'a&&b'\\\", True, False, False)]\"],\"split:\\\"a&&b\\\"\":[\"ok\",\"[('\\\"a&&b\\\"', True, False, False)]\"],\"split:a\\\\\\nb\":[\"ok\",\"[('ab', True, False, False)]\"],\"split:2>&1&&cp a b\":[\"ok\",\"[('2>&1', True, True, False), ('cp a b', True, False, True)]\"],\"split:echo foo>&2\":[\"ok\",\"[('echo foo>&2', True, False, False)]\"],\"split:echo foo>|bar\":[\"ok\",\"[('echo foo>|bar', True, False, False)]\"],\"split:echo foo&>bar\":[\"ok\",\"[('echo foo&>bar', True, False, False)]\"],\"split:echo foo&>>bar\":[\"ok\",\"[('echo foo&>>bar', True, False, False)]\"],\"split:echo foo<&0\":[\"ok\",\"[('echo foo<', False, False, False), ('0', True, False, False)]\"],\"split:echo foo 2>&1 | cat\":[\"ok\",\"[('echo foo 2>&1', False, False, False), ('cat', True, False, False)]\"],\"end:2>&1 cp\":[\"ok\",\"4\"],\"end:a&&b\":[\"ok\",\"1\"],\"end:a||b\":[\"ok\",\"1\"],\"end:a|&b\":[\"ok\",\"1\"],\"end:a&b\":[\"ok\",\"1\"],\"end:echo>&2\":[\"ok\",\"7\"],\"end:echo>|f\":[\"ok\",\"7\"],\"end:echo&>f\":[\"ok\",\"5\"],\"end:echo&>>f\":[\"ok\",\"5\"],\"end:a>&&b\":[\"ok\",\"2\"],\"end:Z>&1\":[\"ok\",\"1\"],\"end:2>&-\":[\"ok\",\"4\"],\"end:<&0\":[\"ok\",\"1\"],\"fn:publish() { cp a b; }\\npublish\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:function publish { cp a b; }\\np\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:function publish() { cp a b; }\":[\"ok\",\"(' \\\\npublish', {'publish': ' cp a b; '})\"],\"fn:Date().toISOString()\":[\"ok\",\"('Date().toISOString()', {})\"],\"fn:'publish() { cp a b; }'\":[\"ok\",\"(\\\"'publish() { cp a b; }'\\\", {})\"],\"fn:$(publish() { cp a b; })\":[\"ok\",\"('$(publish() { cp a b; })', {})\"],\"fn:publish() { echo '}'; }\\npublis\":[\"ok\",\"(' \\\\npublish', {'publish': \\\" echo '}'; \\\"})\"],\"fn:pre publish() { cp a b; } post\":[\"ok\",\"('pre   post', {'publish': ' cp a b; '})\"],\"fn:a() { b; }\\nZ() { c; }\":[\"ok\",\"(' \\\\n ', {'a': ' b; ', 'Z': ' c; '})\"],\"brace:{a}\":[\"ok\",\"2\"],\"brace:{a{b}c}\":[\"ok\",\"6\"],\"brace:{a'}'b}\":[\"ok\",\"6\"],\"brace:{a\\\"}\\\"b}\":[\"ok\",\"6\"],\"brace:{a\\\\}b}\":[\"ok\",\"3\"],\"brace:{\":[\"ok\",\"None\"],\"brace:a{b\":[\"ok\",\"None\"],\"match:publish() { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 21)\"],\"match:function publish { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 28)\"],\"match:function publish() { cp a b; }\":[\"ok\",\"('publish', ' cp a b; ', 30)\"],\"match:not a function\":[\"ok\",\"None\"],\"match:xpublish() { }\":[\"ok\",\"('xpublish', ' ', 14)\"],\"match:publish () { cp; }\":[\"ok\",\"('publish', ' cp; ', 18)\"],\"match:Date().toISOString()\":[\"ok\",\"None\"],\"strip:cp a b 2>&1\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp a b > f\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:2>&1 cp a b\":[\"ok\",\"(['2>&1', 'cp', 'a', 'b'], [False, False, False, False], [None, None, None, None])\"],\"strip:cp a b\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp a b >&2\":[\"ok\",\"(['cp', 'a', 'b'], [False, False, False], [None, None, None])\"],\"strip:cp \\\"2>&1\\\"\":[\"ok\",\"(['cp', '\\\"2>&1\\\"'], [False, True], [None, None])\"],\"shopt:-uo errexit\":[\"ok\",\"(False, False)\"],\"shopt:-u -o errexit\":[\"ok\",\"(False, False)\"],\"shopt:-s -o errexit\":[\"ok\",\"(True, False)\"],\"shopt:-s expand_aliases\":[\"ok\",\"(False, True)\"],\"shopt:-u expand_aliases\":[\"ok\",\"(True, False)\"],\"shopt:-s -u -o errexit\":[\"ok\",\"(True, False)\"],\"shopt:-s globstar nullglob\":[\"ok\",\"(True, False)\"],\"shopt:-- -s errexit\":[\"ok\",\"(True, False)\"],\"shopt:-o\":[\"ok\",\"(True, False)\"],\"shopt:-Z errexit\":[\"ok\",\"(True, False)\"],\"tmpl:bash {0} -e\":[\"ok\",\"False\"],\"tmpl:bash -e {0}\":[\"ok\",\"True\"],\"tmpl:bash {0} -o errexit\":[\"ok\",\"False\"],\"tmpl:bash -o errexit {0}\":[\"ok\",\"True\"],\"tmpl:bash -- -e {0}\":[\"ok\",\"False\"],\"tmpl:pwsh\":[\"ok\",\"False\"],\"tmpl:dash {0}\":[\"ok\",\"False\"],\"tmpl:sh {0}\":[\"ok\",\"False\"],\"tmpl:\":[\"ok\",\"True\"],\"tmpl:bash {0}\":[\"ok\",\"False\"],\"tmpl:Z {0} -e\":[\"ok\",\"False\"],\"next:set -- -e\":[\"ok\",\"False\"],\"next:set -- +e\":[\"ok\",\"True\"],\"next:set -e\":[\"ok\",\"True\"],\"next:set +e\":[\"ok\",\"False\"],\"next:set -e -- +e\":[\"ok\",\"True\"],\"next:set +o -e\":[\"ok\",\"True\"],\"next:set +o errexit\":[\"ok\",\"False\"],\"next:true\":[\"ok\",\"True\"],\"next:set -Z\":[\"ok\",\"True\"],\"h:paren\":[\"ok\",\"4\"],\"h:paren2\":[\"ok\",\"6\"],\"h:tick\":[\"ok\",\"2\"],\"h:tick2\":[\"ok\",\"3\"],\"h:words\":[\"ok\",\"[]\"],\"h:words2\":[\"ok\",\"[('a*', False, 'a*')]\"],\"h:words3\":[\"ok\",\"[('a*', True, None)]\"],\"h:words4\":[\"ok\",\"[('cp', False, None)]\"],\"h:words5\":[\"ok\",\"[('$(echo a b)', False, None)]\"],\"h:wordsZ\":[\"ok\",\"[('Z', False, None)]\"],\"h:glob\":[\"ok\",\"['docs/archive']\"],\"h:glob2\":[\"ok\",\"['docs/architecture', 'docs/archive']\"],\"h:ws\":[\"ok\",\"'docs/archive/x'\"],\"h:ws2\":[\"ok\",\"'docs/a'\"],\"h:star\":[\"ok\",\"'docs/book/dashboard'\"],\"h:cdpath\":[\"ok\",\"'docs/archive'\"],\"h:cdpath2\":[\"ok\",\"None\"],\"h:uses\":[\"ok\",\"True\"],\"h:uses2\":[\"ok\",\"False\"],\"h:uses3\":[\"ok\",\"False\"],\"h:repo\":[\"ok\",\"True\"],\"h:read\":[\"ok\",\"True\"],\"h:read2\":[\"ok\",\"None\"],\"h:edge\":[\"ok\",\"True\"],\"h:edge2\":[\"ok\",\"False\"],\"h:skip\":[\"ok\",\"2\"],\"h:alias\":[\"ok\",\"('enter', 'cd')\"],\"h:alias2\":[\"ok\",\"None\"],\"st:cp -r docs/archive/benchmark_dashboard d\":[\"ok\",\"(('', True, True, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:cp -r docs/archive/benchmark_dashboard d\":[\"ok\",\"True\"],\"st:2>&1 cp -r docs/archive/benchmark_dashbo\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:2>&1 cp -r docs/archive/benchmark_dashbo\":[\"ok\",\"True\"],\"st:&>/dev/null cp -r docs/archive/benchmark\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:&>/dev/null cp -r docs/archive/benchmark\":[\"ok\",\"True\"],\"st:>| /dev/null cp -r docs/archive/benchmar\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:>| /dev/null cp -r docs/archive/benchmar\":[\"ok\",\"True\"],\"st:cd docs/archive 2>&1|cp -r benchmark_das\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:cd docs/archive 2>&1|cp -r benchmark_das\":[\"ok\",\"True\"],\"st:publish() { cp -r docs/archive/benchmark\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:publish() { cp -r docs/archive/benchmark\":[\"ok\",\"True\"],\"st:function relax { set +e; }|relax|cd nope\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:function relax { set +e; }|relax|cd nope\":[\"ok\",\"True\"],\"st:shopt -s expand_aliases|alias enter='cd \":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), True, (('enter', 'cd docs/archive'),), None, ''),)\"],\"cp:shopt -s expand_aliases|alias enter='cd \":[\"ok\",\"True\"],\"st:cd docs|cd archive|cd -|cp -r archive/be\":[\"ok\",\"(('docs', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'),)\"],\"cp:cd docs|cd archive|cd -|cp -r archive/be\":[\"ok\",\"True\"],\"st:CDPATH=docs|cd archive|cp -r benchmark_d\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:CDPATH=docs|cd archive|cp -r benchmark_d\":[\"ok\",\"True\"],\"st:trap 'cp -r docs/archive/benchmark_dashb\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:trap 'cp -r docs/archive/benchmark_dashb\":[\"ok\",\"True\"],\"st:. scripts/ci/testdata/docs_source_copy/p\":[\"ok\",\"(('', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:. scripts/ci/testdata/docs_source_copy/p\":[\"ok\",\"True\"],\"st:D=docs/archive|cd \\\"$D\\\"|cp -r benchmark_d\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:D=docs/archive|cd \\\"$D\\\"|cp -r benchmark_d\":[\"ok\",\"True\"],\"st:P=docs/archiv?|cd $P|cp -r benchmark_das\":[\"ok\",\"(('docs/archive', True, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''),)\"],\"cp:P=docs/archiv?|cd $P|cp -r benchmark_das\":[\"ok\",\"True\"],\"st:set +e|set -- -e|cd nope|cp -r benchmark\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:set +e|set -- -e|cd nope|cp -r benchmark\":[\"ok\",\"True\"],\"st:set -- +e|cd nope|cp -r benchmark_dashbo\":[\"ok\",\"(('docs/archive/nope', True, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'),)\"],\"cp:set -- +e|cd nope|cp -r benchmark_dashbo\":[\"ok\",\"True\"],\"st:shopt -uo errexit|cd nope|cp -r benchmar\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:shopt -uo errexit|cd nope|cp -r benchmar\":[\"ok\",\"True\"],\"st:eval 'set +e'|cd nope|cp -r benchmark_da\":[\"ok\",\"(('docs/archive', False, False, ('docs/archive/benchmark_dashboard', 'docs/book/dashboard/benchmark_dashboard'), False, (), None, ''), ('docs/archive/nope', False, False, ('docs/archive/nope/benchmark_dashboard', 'docs/archive/book/dashboard/benchmark_dashboard'), False, (), None, 'docs/archive'))\"],\"cp:eval 'set +e'|cd nope|cp -r benchmark_da\":[\"ok\",\"True\"],\"st:cd docs/arch*|true\":[\"ok\",\"(('', True, True, (), False, (), None, ''),)\"],\"cp:cd docs/arch*|true\":[\"ok\",\"True\"],\"st:Z x cp -r docs/archive/benchmark_dashboa\":[\"ok\",\"(('', True, False, (), False, (), None, ''),)\"],\"cp:Z x cp -r docs/archive/benchmark_dashboa\":[\"ok\",\"False\"],\"st:cd -\":[\"ok\",\"(('', True, True, (), False, (), None, ''),)\"],\"cp:cd -\":[\"ok\",\"False\"]}"
+'{"split:2>&1 cp a b":["ok","[(\'2>&1 cp a b\', True, False, False)]"],"split:&>/dev/null cp a b":["ok","[(\'&>/dev/null cp a b\', True, False, False)]"],"split:&>>/dev/null cp a b":["ok","[(\'&>>/dev/null cp a b\', True, False, False)]"],"split:>| /dev/null cp a b":["ok","[(\'>| /dev/null cp a b\', True, False, False)]"],"split:2>&- cp a b":["ok","[(\'2>&- cp a b\', True, False, False)]"],"split:>&2 echo hi":["ok","[(\'>&2 echo hi\', True, False, False)]"],"split:<&0 cat":["ok","[(\'<\', False, False, False), (\'0 cat\', True, False, False)]"],"split:cd docs/archive 2>&1":["ok","[(\'cd docs/archive 2>&1\', True, False, False)]"],"split:SRC=docs/archive 2>&1":["ok","[(\'SRC=docs/archive 2>&1\', True, False, False)]"],"split:a&&b":["ok","[(\'a\', True, True, False), (\'b\', True, False, True)]"],"split:a||b":["ok","[(\'a\', True, True, False), (\'b\', True, False, True)]"],"split:a|b":["ok","[(\'a\', False, False, False), (\'b\', True, False, False)]"],"split:a&b":["ok","[(\'a\', False, False, False), (\'b\', True, False, False)]"],"split:a|&b":["ok","[(\'a\', False, False, False), (\'b\', True, False, False)]"],"split:cd docs&extra":["ok","[(\'cd docs\', False, False, False), (\'extra\', True, False, False)]"],"split:a>&&b":["ok","[(\'a>\', True, True, False), (\'b\', True, False, True)]"],"split:a>||b":["ok","[(\'a>\', True, True, False), (\'b\', True, False, True)]"],"split:a>&2&&b":["ok","[(\'a>&2\', True, True, False), (\'b\', True, False, True)]"],"split:a&>b&&c":["ok","[(\'a&>b\', True, True, False), (\'c\', True, False, True)]"],"split:echo Z && cp a b":["ok","[(\'echo Z\', True, True, False), (\'cp a b\', True, False, True)]"],"split:true & Z":["ok","[(\'true\', False, False, False), (\'Z\', True, False, False)]"],"split:cmd>file":["ok","[(\'cmd>file\', True, False, False)]"],"split:cmd>>file":["ok","[(\'cmd>>file\', True, False, False)]"],"split:a\\nb":["ok","[(\'a\', True, False, False), (\'b\', True, False, False)]"],"split:a;b":["ok","[(\'a\', True, False, False), (\'b\', True, False, False)]"],"split:\'a&&b\'":["ok","[(\\"\'a&&b\'\\", True, False, False)]"],"split:\\"a&&b\\"":["ok","[(\'\\"a&&b\\"\', True, False, False)]"],"split:a\\\\\\nb":["ok","[(\'ab\', True, False, False)]"],"split:2>&1&&cp a b":["ok","[(\'2>&1\', True, True, False), (\'cp a b\', True, False, True)]"],"split:echo foo>&2":["ok","[(\'echo foo>&2\', True, False, False)]"],"split:echo foo>|bar":["ok","[(\'echo foo>|bar\', True, False, False)]"],"split:echo foo&>bar":["ok","[(\'echo foo&>bar\', True, False, False)]"],"split:echo foo&>>bar":["ok","[(\'echo foo&>>bar\', True, False, False)]"],"split:echo foo<&0":["ok","[(\'echo foo<\', False, False, False), (\'0\', True, False, False)]"],"split:echo foo 2>&1 | cat":["ok","[(\'echo foo 2>&1\', False, False, False), (\'cat\', True, False, False)]"],"end:2>&1 cp":["ok","4"],"end:a&&b":["ok","1"],"end:a||b":["ok","1"],"end:a|&b":["ok","1"],"end:a&b":["ok","1"],"end:echo>&2":["ok","7"],"end:echo>|f":["ok","7"],"end:echo&>f":["ok","5"],"end:echo&>>f":["ok","5"],"end:a>&&b":["ok","2"],"end:Z>&1":["ok","1"],"end:2>&-":["ok","4"],"end:<&0":["ok","1"],"fn:publish() { cp a b; }\\npublish":["ok","(\' \\\\npublish\', {\'publish\': \' cp a b; \'})"],"fn:function publish { cp a b; }\\np":["ok","(\' \\\\npublish\', {\'publish\': \' cp a b; \'})"],"fn:function publish() { cp a b; }":["ok","(\' \\\\npublish\', {\'publish\': \' cp a b; \'})"],"fn:Date().toISOString()":["ok","(\'Date().toISOString()\', {})"],"fn:\'publish() { cp a b; }\'":["ok","(\\"\'publish() { cp a b; }\'\\", {})"],"fn:$(publish() { cp a b; })":["ok","(\'$(publish() { cp a b; })\', {})"],"fn:publish() { echo \'}\'; }\\npublis":["ok","(\' \\\\npublish\', {\'publish\': \\" echo \'}\'; \\"})"],"fn:pre publish() { cp a b; } post":["ok","(\'pre   post\', {\'publish\': \' cp a b; \'})"],"fn:a() { b; }\\nZ() { c; }":["ok","(\' \\\\n \', {\'a\': \' b; \', \'Z\': \' c; \'})"],"brace:{a}":["ok","2"],"brace:{a{b}c}":["ok","6"],"brace:{a\'}\'b}":["ok","6"],"brace:{a\\"}\\"b}":["ok","6"],"brace:{a\\\\}b}":["ok","3"],"brace:{":["ok","None"],"brace:a{b":["ok","None"],"match:publish() { cp a b; }":["ok","(\'publish\', \' cp a b; \', 21)"],"match:function publish { cp a b; }":["ok","(\'publish\', \' cp a b; \', 28)"],"match:function publish() { cp a b; }":["ok","(\'publish\', \' cp a b; \', 30)"],"match:not a function":["ok","None"],"match:xpublish() { }":["ok","(\'xpublish\', \' \', 14)"],"match:publish () { cp; }":["ok","(\'publish\', \' cp; \', 18)"],"match:Date().toISOString()":["ok","None"],"strip:cp a b 2>&1":["ok","([\'cp\', \'a\', \'b\'], [False, False, False], [None, None, None], [False, False, False])"],"strip:cp a b > f":["ok","([\'cp\', \'a\', \'b\'], [False, False, False], [None, None, None], [False, False, False])"],"strip:2>&1 cp a b":["ok","([\'2>&1\', \'cp\', \'a\', \'b\'], [False, False, False, False], [None, None, None, None], [False, False, False, False])"],"strip:cp a b":["ok","([\'cp\', \'a\', \'b\'], [False, False, False], [None, None, None], [False, False, False])"],"strip:cp a b >&2":["ok","([\'cp\', \'a\', \'b\'], [False, False, False], [None, None, None], [False, False, False])"],"strip:cp \\"2>&1\\"":["ok","([\'cp\', \'\\"2>&1\\"\'], [False, True], [None, None], [False, False])"],"shopt:-uo errexit":["ok","(False, False)"],"shopt:-u -o errexit":["ok","(False, False)"],"shopt:-s -o errexit":["ok","(True, False)"],"shopt:-s expand_aliases":["ok","(False, True)"],"shopt:-u expand_aliases":["ok","(True, False)"],"shopt:-s -u -o errexit":["ok","(True, False)"],"shopt:-s globstar nullglob":["ok","(True, False)"],"shopt:-- -s errexit":["ok","(True, False)"],"shopt:-o":["ok","(True, False)"],"shopt:-Z errexit":["ok","(True, False)"],"tmpl:bash {0} -e":["ok","False"],"tmpl:bash -e {0}":["ok","True"],"tmpl:bash {0} -o errexit":["ok","False"],"tmpl:bash -o errexit {0}":["ok","True"],"tmpl:bash -- -e {0}":["ok","False"],"tmpl:pwsh":["ok","False"],"tmpl:dash {0}":["ok","False"],"tmpl:sh {0}":["ok","False"],"tmpl:":["ok","True"],"tmpl:bash {0}":["ok","False"],"tmpl:Z {0} -e":["ok","False"],"next:set -- -e":["ok","False"],"next:set -- +e":["ok","True"],"next:set -e":["ok","True"],"next:set +e":["ok","False"],"next:set -e -- +e":["ok","True"],"next:set +o -e":["ok","True"],"next:set +o errexit":["ok","False"],"next:true":["ok","True"],"next:set -Z":["ok","True"],"h:paren":["ok","4"],"h:paren2":["ok","6"],"h:tick":["ok","2"],"h:tick2":["ok","3"],"h:words":["ok","[]"],"h:words2":["ok","[(\'a*\', False, \'a*\', False)]"],"h:words3":["ok","[(\'a*\', True, None, False)]"],"h:words4":["ok","[(\'cp\', False, None, False)]"],"h:words5":["ok","[(\'$(echo a b)\', False, None, False)]"],"h:wordsZ":["ok","[(\'Z\', False, None, False)]"],"h:glob":["ok","[\'docs/archive\']"],"h:glob2":["ok","[\'docs/architecture\', \'docs/archive\']"],"h:ws":["ok","\'docs/archive/x\'"],"h:ws2":["ok","\'docs/a\'"],"h:star":["ok","\'docs/book/dashboard\'"],"h:cdpath":["ok","\'docs/archive\'"],"h:cdpath2":["ok","None"],"h:uses":["ok","True"],"h:uses2":["ok","False"],"h:uses3":["ok","False"],"h:repo":["ok","True"],"h:read":["ok","True"],"h:read2":["ok","None"],"h:edge":["ok","True"],"h:edge2":["ok","False"],"h:skip":["ok","2"],"h:alias":["ok","(\'enter\', \'cd\')"],"h:alias2":["ok","None"],"st:cp -r docs/archive/benchmark_dashboard d":["ok","((\'\', True, True, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:cp -r docs/archive/benchmark_dashboard d":["ok","True"],"st:2>&1 cp -r docs/archive/benchmark_dashbo":["ok","((\'\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:2>&1 cp -r docs/archive/benchmark_dashbo":["ok","True"],"st:&>/dev/null cp -r docs/archive/benchmark":["ok","((\'\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:&>/dev/null cp -r docs/archive/benchmark":["ok","True"],"st:>| /dev/null cp -r docs/archive/benchmar":["ok","((\'\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:>| /dev/null cp -r docs/archive/benchmar":["ok","True"],"st:cd docs/archive 2>&1|cp -r benchmark_das":["ok","((\'docs/archive\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:cd docs/archive 2>&1|cp -r benchmark_das":["ok","True"],"st:publish() { cp -r docs/archive/benchmark":["ok","((\'\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:publish() { cp -r docs/archive/benchmark":["ok","True"],"st:function relax { set +e; }|relax|cd nope":["ok","((\'docs/archive\', False, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'), (\'docs/archive/nope\', False, False, (\'docs/archive/nope/benchmark_dashboard\', \'docs/archive/book/dashboard/benchmark_dashboard\'), False, (), None, \'docs/archive\'))"],"cp:function relax { set +e; }|relax|cd nope":["ok","True"],"st:shopt -s expand_aliases|alias enter=\'cd ":["ok","((\'docs/archive\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), True, ((\'enter\', \'cd docs/archive\'),), None, \'\'),)"],"cp:shopt -s expand_aliases|alias enter=\'cd ":["ok","True"],"st:cd docs|cd archive|cd -|cp -r archive/be":["ok","((\'docs\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'docs/archive\'),)"],"cp:cd docs|cd archive|cd -|cp -r archive/be":["ok","True"],"st:CDPATH=docs|cd archive|cp -r benchmark_d":["ok","((\'docs/archive\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:CDPATH=docs|cd archive|cp -r benchmark_d":["ok","True"],"st:trap \'cp -r docs/archive/benchmark_dashb":["ok","((\'\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:trap \'cp -r docs/archive/benchmark_dashb":["ok","True"],"st:. scripts/ci/testdata/docs_source_copy/p":["ok","((\'\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:. scripts/ci/testdata/docs_source_copy/p":["ok","True"],"st:D=docs/archive|cd \\"$D\\"|cp -r benchmark_d":["ok","((\'docs/archive\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:D=docs/archive|cd \\"$D\\"|cp -r benchmark_d":["ok","True"],"st:P=docs/archiv?|cd $P|cp -r benchmark_das":["ok","((\'docs/archive\', True, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'),)"],"cp:P=docs/archiv?|cd $P|cp -r benchmark_das":["ok","True"],"st:set +e|set -- -e|cd nope|cp -r benchmark":["ok","((\'docs/archive\', False, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'), (\'docs/archive/nope\', False, False, (\'docs/archive/nope/benchmark_dashboard\', \'docs/archive/book/dashboard/benchmark_dashboard\'), False, (), None, \'docs/archive\'))"],"cp:set +e|set -- -e|cd nope|cp -r benchmark":["ok","True"],"st:set -- +e|cd nope|cp -r benchmark_dashbo":["ok","((\'docs/archive/nope\', True, False, (\'docs/archive/nope/benchmark_dashboard\', \'docs/archive/book/dashboard/benchmark_dashboard\'), False, (), None, \'docs/archive\'),)"],"cp:set -- +e|cd nope|cp -r benchmark_dashbo":["ok","True"],"st:shopt -uo errexit|cd nope|cp -r benchmar":["ok","((\'docs/archive\', False, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'), (\'docs/archive/nope\', False, False, (\'docs/archive/nope/benchmark_dashboard\', \'docs/archive/book/dashboard/benchmark_dashboard\'), False, (), None, \'docs/archive\'))"],"cp:shopt -uo errexit|cd nope|cp -r benchmar":["ok","True"],"st:eval \'set +e\'|cd nope|cp -r benchmark_da":["ok","((\'docs/archive\', False, False, (\'docs/archive/benchmark_dashboard\', \'docs/book/dashboard/benchmark_dashboard\'), False, (), None, \'\'), (\'docs/archive/nope\', False, False, (\'docs/archive/nope/benchmark_dashboard\', \'docs/archive/book/dashboard/benchmark_dashboard\'), False, (), None, \'docs/archive\'))"],"cp:eval \'set +e\'|cd nope|cp -r benchmark_da":["ok","True"],"st:cd docs/arch*|true":["ok","((\'\', True, True, (), False, (), None, \'\'),)"],"cp:cd docs/arch*|true":["ok","True"],"st:Z x cp -r docs/archive/benchmark_dashboa":["ok","((\'\', True, False, (), False, (), None, \'\'),)"],"cp:Z x cp -r docs/archive/benchmark_dashboa":["ok","False"],"st:cd -":["ok","((\'\', True, True, (), False, (), None, \'\'),)"],"cp:cd -":["ok","False"]}'
         )
         got: dict[str, list[str]] = {}
 
@@ -7759,6 +8436,207 @@ jobs:
             with self.subTest(script=script.split("\n", 1)[0]):
                 self._assert_modeled_bash(script, writes=True)
 
+    def test_partial_tilde_matches_bash(self) -> None:
+        """A ``~/`` prefix expands when the slash is unquoted, including a function argument. ``~"/path"`` does not."""
+        self._assert_modeled_bash(
+            'HOME=docs\n'
+            'A=~/"archive/benchmark_dashboard"\n'
+            f'B=~/"book/dashboard/benchmark_dashboard"\n'
+            'cp -r "$A" "$B"',
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            'HOME=docs\n'
+            'A=~"/archive/benchmark_dashboard"\n'
+            f'B=~"/book/dashboard/benchmark_dashboard"\n'
+            'cp -r "$A" "$B"',
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            'publish() { cp -r "$1" docs/book/dashboard/benchmark_dashboard; }\n'
+            'HOME=docs\n'
+            'publish ~/"archive/benchmark_dashboard"',
+            writes=True,
+        )
+
+    def test_clustered_set_matches_bash(self) -> None:
+        """A clustered ``o`` consumes the option name. Later ``set`` keeps operands."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        self._assert_modeled_bash(
+            f"set -euo pipefail {archive} {book}\ncp -r \"$1\" \"$2\"",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f"set -eo pipefail {archive} {book}\ncp -r \"$1\" \"$2\"",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f"set {archive} {book}\nset -euo pipefail\ncp -r \"$1\" \"$2\"",
+            writes=True,
+        )
+
+    def test_set_operand_expansion_matches_bash(self) -> None:
+        """Unquoted ``set`` operands split, glob, and tilde-expand. Quoted ones do not."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        self._assert_modeled_bash(
+            f"A='{archive} {book}'\nset $A\ncp -r \"$1\" \"$2\"",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f"A='{archive} {book}'\nset \"$A\"\ncp -r \"$1\" \"$2\"",
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            "A='docs/archive/benchmark_dashboar?'\n"
+            f"set $A {book}\n"
+            'cp -r "$1" "$2"',
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            "HOME=docs\n"
+            "set ~/archive/benchmark_dashboard ~/book/dashboard/benchmark_dashboard\n"
+            'cp -r "$1" "$2"',
+            writes=True,
+        )
+
+    def test_shift_matches_bash(self) -> None:
+        """``shift`` drops positional parameters before a later copy."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        self._assert_modeled_bash(
+            f"set extra {archive} {book}\nshift\ncp -r \"$1\" \"$2\"",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f"set {archive} {book}\nshift\ncp -r \"$1\" \"$2\"",
+            writes=False,
+        )
+
+    def test_posix_class_and_cwd_glob_match_bash(self) -> None:
+        """POSIX classes and a glob after ``cd`` expand from the working directory."""
+        self._assert_modeled_bash(
+            "A='docs/archive/benchmark_[[:alpha:]]ashboard'\n"
+            "cp -r $A docs/book/dashboard/",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            "cd docs\n"
+            "A='archive/benchmark_dashboar?'\n"
+            "cp -r $A book/dashboard/",
+            writes=True,
+        )
+
+    def test_extglob_nocase_and_noglob_match_bash(self) -> None:
+        """``extglob`` and ``nocaseglob`` expand. ``noglob`` leaves the pattern literal."""
+        self._assert_modeled_bash(
+            "shopt -s extglob\n"
+            "A='docs/archive/benchmark_dashboar@(d)'\n"
+            "cp -r $A docs/book/dashboard/",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            "shopt -s nocaseglob\n"
+            "A='docs/archive/Benchmark_dashboar?'\n"
+            "cp -r $A docs/book/dashboard/",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            "set -f\n"
+            "A='docs/archive/benchmark_dashboar?'\n"
+            "cp -r $A docs/book/dashboard/",
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            "set -o noglob\n"
+            "A='docs/archive/benchmark_dashboar?'\n"
+            "cp -r $A docs/book/dashboard/",
+            writes=False,
+        )
+
+    def test_echo_and_printf_literals_match_bash(self) -> None:
+        """Multi-word echo, echo -e, and printf %s reduce to the literal text."""
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        self._assert_modeled_bash(
+            f"A=$(echo {archive} {book})\ncp -r $A",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f'A=$(echo "{archive}" "{book}")\ncp -r $A',
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f"A=$(echo -e {archive})\nB=$(echo -e {book})\ncp -r \"$A\" \"$B\"",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            f"A=$(printf %s {archive})\nB=$(printf '%s' {book})\ncp -r \"$A\" \"$B\"",
+            writes=True,
+        )
+
+    def test_copy_false_positives_match_bash(self) -> None:
+        """Ancestor globs, absolute globs, and a missing third operand do not write."""
+        self._assert_modeled_bash(
+            "A='docs/arch*'\ncp -r $A docs/book/dashboard/",
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            "A='/docs/archive/benchmark_dashboar?'\ncp -r $A docs/book/dashboard/",
+            writes=False,
+        )
+        archive = "docs/archive/benchmark_dashboard"
+        book = "docs/book/dashboard/benchmark_dashboard"
+        self._assert_modeled_bash(
+            f"A='{archive} {book} extra'\ncp -r $A",
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            "cp -r docs/archive/. docs/book/dashboard/",
+            writes=True,
+        )
+
+    def test_cd_backslash_and_quoted_tilde_match_bash(self) -> None:
+        """``cd`` keeps a backslash. A quoted tilde stays literal. ``cd ~/"archive"`` expands."""
+        self._assert_modeled_bash(
+            "cd $'docs\\\\archive'\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            'HOME=docs\ncd "~/archive"\n'
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            writes=False,
+        )
+        self._assert_modeled_bash(
+            "HOME=docs\ncd ~/archive\n"
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            writes=True,
+        )
+        self._assert_modeled_bash(
+            'HOME=docs\ncd ~/"archive"\n'
+            "cp -r benchmark_dashboard ../book/dashboard/benchmark_dashboard",
+            writes=True,
+        )
+
+    def test_quoted_function_argument_stays_literal(self) -> None:
+        """A quoted function argument is not pathname-expanded."""
+        self._assert_modeled_bash(
+            'publish() { cp -r "$1" docs/book/dashboard/; }\n'
+            "A='docs/archive/benchmark_dashboar?'\n"
+            'publish "$A"',
+            writes=False,
+        )
+
+    def test_locale_escaped_dollar_stays_literal(self) -> None:
+        """``\\$`` inside a locale quote is not expanded again."""
+        self._assert_modeled_bash(
+            'cp -r $"\\$GITHUB_WORKSPACE/docs/archive/benchmark_dashboard" '
+            "docs/book/dashboard/benchmark_dashboard",
+            writes=False,
+        )
+
     def test_ansi_c_and_trailing_whitespace_match_bash(self) -> None:
         """A kept backslash or a quoted trailing space or tab is not the archive path."""
         book = "docs/book/dashboard/benchmark_dashboard"
@@ -7773,8 +8651,8 @@ jobs:
 
     def test_shell_decoder_and_set_operands(self) -> None:
         """Pin locale-quote escapes, shell paths, and set operands."""
-        self.assertEqual(_decode_double_quoted(r"a\$b"), "a$b")
-        self.assertEqual(_decode_double_quoted(r"a\`b"), "a`b")
+        self.assertEqual(_decode_double_quoted(r"a\$b"), "a\\$b")
+        self.assertEqual(_decode_double_quoted(r"a\`b"), "a\\`b")
         self.assertEqual(_decode_double_quoted('a\\"b'), 'a"b')
         self.assertEqual(_decode_double_quoted(r"a\\b"), "a\\b")
         self.assertEqual(_decode_double_quoted("a\\\nb"), "ab")
@@ -7795,15 +8673,18 @@ jobs:
         self.assertEqual(_split_ifs_fields("a  b\tc\nd"), ["a", "b", "c", "d"])
         self.assertEqual(
             _pathname_expand_field("docs/archive/benchmark_dashboar?", ""),
-            ["docs/archive/benchmark_dashboard"],
+            [("docs/archive/benchmark_dashboard", True)],
         )
         self.assertEqual(
             _pathname_expand_field("docs/no-such-pattern-xyz?", ""),
-            ["docs/no-such-pattern-xyz?"],
+            [("docs/no-such-pattern-xyz?", False)],
         )
-        self.assertEqual(_pathname_expand_field("docs/book/*", ""), ["docs/book/*"])
+        self.assertEqual(_pathname_expand_field("docs/book/*", ""), [("docs/book/*", False)])
         self.assertEqual(_positional_words(["set", "a", "b"]), ["a", "b"])
         self.assertEqual(_positional_words(["set", "-e", "a", "b"]), ["a", "b"])
+        self.assertEqual(
+            _positional_words(["set", "-euo", "pipefail", "a", "b"]), ["a", "b"]
+        )
         self.assertEqual(_positional_words(["set", "+e", "a"]), ["a"])
         self.assertEqual(_positional_words(["set", "-o", "errexit", "a"]), ["a"])
         self.assertEqual(_positional_words(["set", "+o", "nounset", "a"]), ["a"])
@@ -7874,10 +8755,11 @@ jobs:
         worker.start()
         worker.join(2.0)
         self.assertFalse(worker.is_alive())
-        short_words, short_quoted, short_globs = holder["short"]
+        short_words, short_quoted, short_globs, short_tilde = holder["short"]
         self.assertEqual(len(short_quoted), len(short_words))
         self.assertEqual(len(short_globs), len(short_words))
-        long_words, long_quoted, _long_globs = holder["long"]
+        self.assertEqual(len(short_tilde), len(short_words))
+        long_words, long_quoted, _long_globs, _long_tilde = holder["long"]
         self.assertEqual(long_words, ["cp", "a"])
         self.assertEqual(len(long_quoted), 4)
         self.assertEqual(holder["expr"], "lit")
@@ -7979,7 +8861,7 @@ jobs:
         quoted_workspace = _shell_words("'$GITHUB_WORKSPACE/docs/archive'")
         self.assertEqual(
             quoted_workspace,
-            [("\\$GITHUB_WORKSPACE/docs/archive", True, None)],
+            [("\\$GITHUB_WORKSPACE/docs/archive", True, None, False)],
         )
         self.assertEqual(
             _expand_parameters(quoted_workspace[0][0], {}, ()),
@@ -7993,8 +8875,8 @@ jobs:
             ),
             False,
         )
-        self.assertEqual(_shell_words("'$x'"), [("\\$x", True, None)])
-        self.assertEqual(_shell_words("a'$x'*"), [("a\\$x*", True, "a\\$x*")])
+        self.assertEqual(_shell_words("'$x'"), [("\\$x", True, None, False)])
+        self.assertEqual(_shell_words("a'$x'*"), [("a\\$x*", True, "a\\$x*", False)])
         self.assertIs(
             _archive_copied_onto_book(
                 "eval cp -r docs/archive/benchmark_dashboard "
