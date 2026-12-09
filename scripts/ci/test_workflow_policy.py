@@ -913,7 +913,14 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_supply_chain_tracked_deny_exceptions_exits_nonzero(self) -> None:
         script = LOCKFILE_SCRIPT.read_text(encoding="utf-8")
-        cases = ("deny.exceptions.toml", "nested/deny.exceptions.toml")
+        cases = (
+            "deny.exceptions.toml",
+            "nested/deny.exceptions.toml",
+            ".deny.exceptions.toml",
+            ".cargo/deny.exceptions.toml",
+            "nested/.deny.exceptions.toml",
+            "nested/.cargo/deny.exceptions.toml",
+        )
         for rel in cases:
             with tempfile.TemporaryDirectory() as tmp:
                 repo = Path(tmp)
