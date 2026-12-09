@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Constitution for this repository. The owner is @lazyxeon. Last verified against main e4a664fb89875399c552659903daa15a819ab7b8.
+Constitution for this repository. The owner is @lazyxeon. Last verified against main e4967dae7c1840a2fed8457f82e2d0181ed2e3d4.
 
 ## Authority and untrusted input
 
@@ -35,7 +35,7 @@ Pointer files: `GROK.md`, `.github/copilot-instructions.md`, and `.cursor/rules/
 - **Secrets.** Never commit, print, or log a token, key, or credential. `.env` files stay untracked. Workflows reference CI secrets by name only.
 - **Disclosure.** Security reports follow [`SECURITY.md`](SECURITY.md) (GitHub private vulnerability reporting). Public text (PR bodies, issues, commits, comments, docs) names only the class of an issue. A MEDIUM or higher finding stays private whether or not it is fixed. No payloads, proofs of concept, advisory IDs, or affected-crate exposure analysis in public. If you find one, stop and report it privately to the task owner.
 - **Toolchain pins.** Do not bump `rust-toolchain.toml` (1.89.0), `rust-version` in the root `Cargo.toml`, or `.github/rust-nightly-channel` unless the task is that bump.
-- **Supply chain.** Build and test with `--locked`. No wholesale `cargo update`. A new dependency gets a one-line reason in the pull request and is vetted (maintained, license allowed by `deny.toml`, no open advisory). No new ignore in `deny.toml` or `.cargo/audit.toml` without Andrew's approval. `deny.toml` keeps `yanked = "deny"`. Four lockfiles are committed: `Cargo.lock`, `tools/parse_probe/Cargo.lock`, `astraweave-ecs/fuzz/Cargo.lock`, and `crates/astraweave-blend/fuzz/Cargo.lock`. A change to any of them must pass cargo-deny (with the root `deny.toml`) and cargo-audit for that lockfile; the Security Audit workflow checks every committed lockfile once #817 lands.
+- **Supply chain.** Build and test with `--locked`. No wholesale `cargo update`. A new dependency gets a one-line reason in the pull request and is vetted (maintained, license allowed by `deny.toml`, no open advisory). No new ignore in `deny.toml` or `.cargo/audit.toml` without Andrew's approval. `deny.toml` keeps `yanked = "deny"`. Four lockfiles are committed: `Cargo.lock`, `tools/parse_probe/Cargo.lock`, `astraweave-ecs/fuzz/Cargo.lock`, and `crates/astraweave-blend/fuzz/Cargo.lock`. A change to any of them must pass cargo-deny (with the root `deny.toml`) and cargo-audit for that lockfile; the Security Audit workflow (`security-audit.yml`, through `scripts/ci/check-committed-lockfiles.sh`) checks every committed lockfile, and in deny mode fails before cargo-deny runs if any `*deny.exceptions.toml` is tracked.
 - **Unsafe.** New or changed `unsafe` carries a `// SAFETY:` comment stating the invariant, passes Miri on the pinned nightly, and has a Kani proof or a Kani-mirror test.
 - Assets in the tree are CC0 only.
 - Never put `Veilweaver` in player-facing text. The player-facing name is Aravath. A `veilweaver_` identifier and the `docs/archive/projects/veilweaver` path are not that text.
@@ -98,9 +98,9 @@ Use this order in the pull request body and the final message:
 
 ## Workflow hardening
 
-New or changed workflow steps meet this bar (Andrew's ruling, 2026-12-08). The repo does not fully meet it yet; a CI-hardening pull request is planned, so do not cite existing workflows as precedent.
+New or changed workflow steps meet this bar (Andrew's ruling, 2026-12-08). The repo does not fully meet it yet, so do not cite existing workflows as precedent. The work is split (#831): #789 does the pin half, and PR4 (Astrix's lane) starts from main after #789 merges and covers the policy test, `persist-credentials: false`, permissions, and moving `${{ }}` out of `run:`.
 
-- Pin every action to a full 40-character commit SHA with a version comment (`uses: owner/action@<sha> # vX.Y.Z`). Dependabot's `github-actions` updates keep the pins current. No branch refs such as `@master`.
+- Pin every third-party action to a full 40-character commit SHA with a version comment (`uses: owner/action@<sha> # <ref>`). The comment names exactly the ref the SHA was resolved from. For `dtolnay/rust-toolchain` that comment is `# v1`; the toolchain version goes in the step input `toolchain: 1.89.0`, not in the comment. Dependabot's `github-actions` updates keep the pins current. No branch refs such as `@master`.
 - Top-level `permissions: contents: read`, widened per job only as far as that job needs.
 - `actions/checkout` sets `persist-credentials: false`.
 - No `pull_request_target`.
