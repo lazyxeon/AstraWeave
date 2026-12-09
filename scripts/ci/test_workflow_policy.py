@@ -557,6 +557,88 @@ def assert_mutation_ai_scoring_uses_strict_eval(text: str) -> None:
         raise AssertionError("summary must require DECIDED and SCORE")
 
 
+LOCKFILE_SCRIPT = ROOT / "scripts" / "ci" / "check-committed-lockfiles.sh"
+ROOT_DENY = ROOT / "deny.toml"
+# Stand-in cargo exits 7 when an invocation targets this lockfile.
+FAIL_LOCK_ENV = "CHECK_LOCKFILES_FAIL"
+
+
+def committed_lockfiles() -> list[str]:
+    listed = subprocess.check_output(
+        ["git", "ls-files", "*Cargo.lock"],
+        cwd=ROOT,
+        text=True,
+    ).split()
+    return listed
+
+
+def write_fake_cargo(directory: Path) -> Path:
+    cargo = directory / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["CARGO_ARGS_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(" ".join(args) + "\\n")
+fail = os.environ.get("CHECK_LOCKFILES_FAIL", "")
+if not fail:
+    raise SystemExit(0)
+joined = " ".join(args)
+if f"--file {fail}" in joined:
+    raise SystemExit(7)
+parent = Path(fail).parent
+manifest = "Cargo.toml" if str(parent) == "." else f"{parent.as_posix()}/Cargo.toml"
+if "--manifest-path" in args:
+    index = args.index("--manifest-path")
+    if index + 1 < len(args) and args[index + 1] == manifest:
+        raise SystemExit(7)
+raise SystemExit(0)
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    return cargo
+
+
+def run_lockfile_script(
+    mode: str,
+    *,
+    log_path: Path,
+    fake_dir: Path,
+    fail_lock: str = "",
+    script: Path = LOCKFILE_SCRIPT,
+    cwd: Path = ROOT,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_dir}:{env.get('PATH', '')}"
+    env["CARGO_ARGS_LOG"] = str(log_path)
+    if fail_lock:
+        env[FAIL_LOCK_ENV] = fail_lock
+    else:
+        env.pop(FAIL_LOCK_ENV, None)
+    return subprocess.run(
+        ["bash", str(script), mode],
+        cwd=cwd,
+        env=env,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+
+def install_script_copy(repo: Path, script_text: str) -> Path:
+    dest = repo / "scripts" / "ci"
+    dest.mkdir(parents=True)
+    target = dest / "check-committed-lockfiles.sh"
+    target.write_text(script_text, encoding="utf-8")
+    target.chmod(0o755)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    return target
+
+
 class WorkflowPolicyTest(unittest.TestCase):
     def test_pr_workflows_cancel_only_pull_requests(self) -> None:
         offenders = []
@@ -709,6 +791,177 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("0.5.9", script)
         self.assertIn("9bd3e599314f50810c9d98b8b68a617ff9d3cc20873968d90b29d121f6b226ff", script)
         self.assertIn('"$tool" cyclonedx --version', script)
+
+    def test_supply_chain_jobs_check_every_committed_lockfile(self) -> None:
+        workflow = (WORKFLOWS / "security-audit.yml").read_text(encoding="utf-8")
+        script = LOCKFILE_SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertIn("contents: read", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertIn(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            workflow,
+        )
+        self.assertIn("bash scripts/ci/check-committed-lockfiles.sh deny", workflow)
+        self.assertIn("bash scripts/ci/check-committed-lockfiles.sh audit", workflow)
+        for line in workflow.splitlines():
+            if "check-committed-lockfiles.sh" in line:
+                self.assertNotIn("${{", line)
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn("git ls-files -z -- '*Cargo.lock'", script)
+        self.assertIn("-D yanked", script)
+        self.assertIn('cargo audit --file "$lock"', script)
+        self.assertIn('--config "${root}/deny.toml"', script)
+        self.assertNotIn('"${lock_dir}/deny.toml"', script)
+        self.assertNotIn("exit 0", script)
+        self.assertTrue(script.rstrip().endswith('exit "$status"'))
+        committed = committed_lockfiles()
+        self.assertGreaterEqual(len(committed), 4)
+        self.assertIn("Cargo.lock", committed)
+        root_deny = str(ROOT_DENY)
+        with tempfile.TemporaryDirectory() as fake_dir:
+            fake = Path(fake_dir)
+            log_path = fake / "args.log"
+            write_fake_cargo(fake)
+            for mode in ("deny", "audit"):
+                log_path.write_text("", encoding="utf-8")
+                completed = run_lockfile_script(mode, log_path=log_path, fake_dir=fake)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                recorded = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(recorded), len(committed))
+                for lock in committed:
+                    parent = str(Path(lock).parent)
+                    manifest = "Cargo.toml" if parent == "." else f"{parent}/Cargo.toml"
+                    if mode == "deny":
+                        matched = [line for line in recorded if f"--manifest-path {manifest}" in line]
+                        self.assertEqual(len(matched), 1, recorded)
+                        line = matched[0]
+                        parts = line.split()
+                        self.assertIn("--locked", parts)
+                        self.assertEqual(parts[parts.index("--config") + 1], root_deny)
+                        check_at = parts.index("check")
+                        checks = parts[check_at + 1 :]
+                        for name in ("advisories", "bans", "sources", "licenses"):
+                            self.assertIn(name, checks)
+                        self.assertEqual(parts[parts.index("-D") + 1], "yanked")
+                    else:
+                        self.assertTrue(any(f"--file {lock}" in line for line in recorded), recorded)
+
+    def test_supply_chain_one_lock_failure_still_visits_every_lock(self) -> None:
+        committed = committed_lockfiles()
+        self.assertGreaterEqual(len(committed), 4)
+        fail_lock = committed[0]
+        with tempfile.TemporaryDirectory() as fake_dir:
+            fake = Path(fake_dir)
+            log_path = fake / "args.log"
+            write_fake_cargo(fake)
+            for mode in ("deny", "audit"):
+                log_path.write_text("", encoding="utf-8")
+                completed = run_lockfile_script(
+                    mode,
+                    log_path=log_path,
+                    fake_dir=fake,
+                    fail_lock=fail_lock,
+                )
+                self.assertNotEqual(completed.returncode, 0, completed.stderr)
+                recorded = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(recorded), len(committed), recorded)
+                for lock in committed:
+                    parent = str(Path(lock).parent)
+                    manifest = "Cargo.toml" if parent == "." else f"{parent}/Cargo.toml"
+                    if mode == "deny":
+                        self.assertTrue(
+                            any(f"--manifest-path {manifest}" in line for line in recorded),
+                            recorded,
+                        )
+                    else:
+                        self.assertTrue(any(f"--file {lock}" in line for line in recorded), recorded)
+
+    def test_supply_chain_zero_locks_exits_nonzero(self) -> None:
+        script = LOCKFILE_SCRIPT.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            target = install_script_copy(repo, script)
+            completed = subprocess.run(
+                ["bash", str(target), "deny"],
+                cwd=repo,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("no committed Cargo.lock", completed.stderr)
+
+    def test_supply_chain_missing_manifest_exits_nonzero(self) -> None:
+        script = LOCKFILE_SCRIPT.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            target = install_script_copy(repo, script)
+            lock = repo / "nested" / "Cargo.lock"
+            lock.parent.mkdir()
+            lock.write_text("# lock without a manifest\n", encoding="utf-8")
+            subprocess.run(["git", "add", "nested/Cargo.lock"], cwd=repo, check=True)
+            completed = subprocess.run(
+                ["bash", str(target), "deny"],
+                cwd=repo,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("missing manifest for nested/Cargo.lock", completed.stderr)
+
+    def test_supply_chain_tracked_deny_exceptions_exits_nonzero(self) -> None:
+        script = LOCKFILE_SCRIPT.read_text(encoding="utf-8")
+        cases = (
+            "deny.exceptions.toml",
+            "nested/deny.exceptions.toml",
+            ".deny.exceptions.toml",
+            ".cargo/deny.exceptions.toml",
+            "nested/.deny.exceptions.toml",
+            "nested/.cargo/deny.exceptions.toml",
+        )
+        for rel in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                target = install_script_copy(repo, script)
+                exceptions = repo / rel
+                exceptions.parent.mkdir(parents=True, exist_ok=True)
+                exceptions.write_text("[exceptions]\n", encoding="utf-8")
+                lock_dir = exceptions.parent
+                (lock_dir / "Cargo.toml").write_text(
+                    '[package]\nname = "probe"\nversion = "0.0.0"\n',
+                    encoding="utf-8",
+                )
+                (lock_dir / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+                subprocess.run(
+                    [
+                        "git",
+                        "add",
+                        "--",
+                        rel,
+                        str(Path(rel).parent / "Cargo.toml"),
+                        str(Path(rel).parent / "Cargo.lock"),
+                    ],
+                    cwd=repo,
+                    check=True,
+                )
+                with tempfile.TemporaryDirectory() as fake_dir:
+                    fake = Path(fake_dir)
+                    log_path = fake / "args.log"
+                    write_fake_cargo(fake)
+                    log_path.write_text("", encoding="utf-8")
+                    completed = run_lockfile_script(
+                        "deny",
+                        log_path=log_path,
+                        fake_dir=fake,
+                        script=target,
+                        cwd=repo,
+                    )
+                    recorded = log_path.read_text(encoding="utf-8")
+                self.assertNotEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn(rel, completed.stderr.splitlines())
+                self.assertEqual(recorded, "")
 
     def test_sccache_pull_requests_are_read_only(self) -> None:
         action = (ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml").read_text(encoding="utf-8")
