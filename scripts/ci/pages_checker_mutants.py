@@ -18,6 +18,8 @@ drop not, flip a boolean, replace an int with 0, 1, or n+1, replace a code
 string with Z or empty, swap break/continue, drop one element of a constant
 set, list, or tuple. A splice that does not parse is unviable and is not run.
 Each mutant times out after 20 seconds. Four worker processes.
+Mutant sources are spooled to a temporary file. The parent does not retain
+every rewritten checker in memory.
 A kind names the operator, the replacement target, and the column, so each
 viable mutant is one line.
 
@@ -29,10 +31,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import subprocess
 import sys
+import tempfile
 import textwrap
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -75,6 +79,17 @@ TESTS = (
     "test_set_positionals_match_bash",
     "test_pathname_expansion_matches_bash",
     "test_echo_assignment_matches_bash",
+    "test_partial_tilde_matches_bash",
+    "test_clustered_set_matches_bash",
+    "test_set_operand_expansion_matches_bash",
+    "test_shift_matches_bash",
+    "test_posix_class_and_cwd_glob_match_bash",
+    "test_extglob_nocase_and_noglob_match_bash",
+    "test_echo_and_printf_literals_match_bash",
+    "test_copy_false_positives_match_bash",
+    "test_cd_backslash_and_quoted_tilde_match_bash",
+    "test_quoted_function_argument_stays_literal",
+    "test_locale_escaped_dollar_stays_literal",
     "test_ansi_c_and_trailing_whitespace_match_bash",
     "test_shell_decoder_and_set_operands",
 )
@@ -195,15 +210,18 @@ def _replace_node(source: str, starts: list[int], node: ast.AST, replacement: as
     return _splice(source, span[0], span[1], ast.unparse(replacement))
 
 
-def generate(source: str) -> tuple[list[tuple[int, str, str]], int, tuple[tuple[int, int], ...]]:
-    """Return parseable mutants as (line, kind, source), the unviable count, and the line ranges."""
+def generate(
+    source: str, spool: tempfile.SpooledTemporaryFile[bytes]
+) -> tuple[int, int, tuple[tuple[int, int], ...]]:
+    """Write parseable mutants to ``spool``. Return the count, unviable count, and ranges."""
     tree = ast.parse(source)
     ranges = _ranges(tree)
     starts = _line_starts(source)
     parent = _parents(tree)
-    mutants: list[tuple[int, str, str]] = []
+    written = 0
     unviable = 0
     seen: set[str] = set()
+    identities: set[tuple[int, str]] = set()
 
     def add(
         line: int,
@@ -213,15 +231,25 @@ def generate(source: str) -> tuple[list[tuple[int, str, str]], int, tuple[tuple[
         *,
         failed_parse: bool = False,
     ) -> None:
-        nonlocal unviable
+        nonlocal unviable, written
         label = f"{kind}@{col}"
         if failed_parse:
             unviable += 1
             return
-        if mutant is None or mutant in seen:
+        if mutant is None:
             return
-        seen.add(mutant)
-        mutants.append((line, label, mutant))
+        digest = hashlib.sha256(mutant.encode()).hexdigest()
+        if digest in seen:
+            return
+        identity = (line, label)
+        if identity in identities:
+            raise RuntimeError("mutant line and kind are not unique")
+        seen.add(digest)
+        identities.add(identity)
+        payload = mutant.encode()
+        spool.write(f"{line}\t{label}\t{len(payload)}\n".encode())
+        spool.write(payload)
+        written += 1
 
     for node in ast.walk(tree):
         if not _in_range(getattr(node, "lineno", None), ranges):
@@ -300,10 +328,16 @@ def generate(source: str) -> tuple[list[tuple[int, str, str]], int, tuple[tuple[
                         f"drop-elt-{index}",
                         _replace_node(source, starts, node, changed),
                     )
-    identities = [(line, kind) for line, kind, _mutant in mutants]
-    if len(identities) != len(set(identities)):
-        raise RuntimeError("mutant line and kind are not unique")
-    return mutants, unviable, ranges
+    return written, unviable, ranges
+
+
+def _read_mutant(spool: tempfile.SpooledTemporaryFile[bytes]) -> tuple[int, str, str] | None:
+    header = spool.readline()
+    if not header:
+        return None
+    line_text, kind, size_text = header.decode().rstrip("\n").split("\t")
+    payload = spool.read(int(size_text))
+    return int(line_text), kind, payload.decode()
 
 
 def _run_one(mutant: str) -> str:
@@ -327,31 +361,46 @@ def _run_one(mutant: str) -> str:
 
 def main() -> int:
     source = POLICY.read_text(encoding="utf-8")
-    mutants, unviable, ranges = generate(source)
+    spool = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
+    viable, unviable, ranges = generate(source, spool)
+    spool.seek(0)
     print(
         f"scope: {POLICY} lines {ranges[0][0]}-{ranges[0][1]} and {ranges[1][0]}-{ranges[1][1]}",
         flush=True,
     )
-    print(f"generated: {len(mutants)} viable, {unviable} unviable", flush=True)
+    print(f"generated: {viable} viable, {unviable} unviable", flush=True)
     counts = {"killed": 0, "survived": 0, "timeout": 0, "crash": 0}
     survivors: list[tuple[int, str]] = []
     timeouts: list[tuple[int, str]] = []
     crashes: list[tuple[int, str]] = []
+    pending: dict[object, tuple[int, str]] = {}
+    done = 0
     with ProcessPoolExecutor(max_workers=WORKERS) as pool:
-        future_map = {pool.submit(_run_one, mutant): (line, kind) for line, kind, mutant in mutants}
-        done = 0
-        for future in as_completed(future_map):
-            status = future.result()
-            counts[status] += 1
-            if status == "survived":
-                survivors.append(future_map[future])
-            elif status == "timeout":
-                timeouts.append(future_map[future])
-            elif status == "crash":
-                crashes.append(future_map[future])
-            done += 1
-            if done % 200 == 0:
-                print(f"progress {done}/{len(mutants)} {counts}", flush=True)
+        def submit_available() -> None:
+            while len(pending) < WORKERS:
+                item = _read_mutant(spool)
+                if item is None:
+                    return
+                line, kind, mutant = item
+                pending[pool.submit(_run_one, mutant)] = (line, kind)
+
+        submit_available()
+        while pending:
+            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in finished:
+                line, kind = pending.pop(future)
+                status = future.result()
+                counts[status] += 1
+                if status == "survived":
+                    survivors.append((line, kind))
+                elif status == "timeout":
+                    timeouts.append((line, kind))
+                elif status == "crash":
+                    crashes.append((line, kind))
+                done += 1
+                if done % 200 == 0:
+                    print(f"progress {done}/{viable} {counts}", flush=True)
+            submit_available()
     summary = (
         f"killed={counts['killed']} survived={counts['survived']} "
         f"unviable={unviable} timeout={counts['timeout']} crash={counts['crash']}"
@@ -359,13 +408,14 @@ def main() -> int:
     print(summary, flush=True)
     ordered = sorted(survivors)
     lines = [
-        f"viable={len(mutants)}",
+        f"viable={viable}",
         f"unviable={unviable}",
         f"killed={counts['killed']}",
         f"survived={counts['survived']}",
         f"timeout={counts['timeout']}",
         f"crash={counts['crash']}",
         "suite=" + ",".join(TESTS),
+        "note=Survivors are not equivalent mutants. Owner: lazyxeon. A GitHub tracking issue was not opened because this agent cannot create issues. Plan: kill or justify each survivor line in a follow-up. Do not treat this file as an equivalence proof.",
     ]
     lines.extend(f"timeout {line} {kind}" for line, kind in sorted(timeouts))
     lines.extend(f"crash {line} {kind}" for line, kind in sorted(crashes))
