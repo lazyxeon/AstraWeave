@@ -2,8 +2,8 @@
 # Run cargo-deny or cargo-audit on every committed Cargo.lock.
 # `git ls-files` is the list, so a newly committed lockfile is covered
 # without editing this script. cargo-deny 0.20 rejects `yanked` under
-# [bans]; `-D yanked` denies that advisories lint. The config is the root
-# deny.toml unless the lockfile's directory has its own.
+# [bans]; `-D yanked` denies that advisories lint. Every cargo-deny call
+# passes the repo root deny.toml.
 set -euo pipefail
 
 mode="${1:?usage: check-committed-lockfiles.sh deny|audit}"
@@ -37,14 +37,8 @@ for lock in "${locks[@]}"; do
   lock_dir=$(dirname -- "$lock")
   if [[ "$lock_dir" == "." ]]; then
     manifest="Cargo.toml"
-    config="deny.toml"
   else
     manifest="${lock_dir}/Cargo.toml"
-    if [[ -f "${lock_dir}/deny.toml" ]]; then
-      config="${lock_dir}/deny.toml"
-    else
-      config="deny.toml"
-    fi
   fi
   if [[ ! -f "$manifest" ]]; then
     echo "missing manifest for ${lock}" >&2
@@ -53,7 +47,7 @@ for lock in "${locks[@]}"; do
   fi
   echo "::group::${mode} ${lock}"
   if [[ "$mode" == "deny" ]]; then
-    if ! cargo deny --locked --manifest-path "$manifest" --config "$config" \
+    if ! cargo deny --locked --manifest-path "$manifest" --config "${root}/deny.toml" \
       check advisories bans sources licenses -D yanked; then
       status=1
     fi
