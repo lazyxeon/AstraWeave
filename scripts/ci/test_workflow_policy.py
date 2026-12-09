@@ -911,6 +911,51 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertNotEqual(completed.returncode, 0)
             self.assertIn("missing manifest for nested/Cargo.lock", completed.stderr)
 
+    def test_supply_chain_tracked_deny_exceptions_exits_nonzero(self) -> None:
+        script = LOCKFILE_SCRIPT.read_text(encoding="utf-8")
+        cases = ("deny.exceptions.toml", "nested/deny.exceptions.toml")
+        for rel in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                target = install_script_copy(repo, script)
+                exceptions = repo / rel
+                exceptions.parent.mkdir(parents=True, exist_ok=True)
+                exceptions.write_text("[exceptions]\n", encoding="utf-8")
+                lock_dir = exceptions.parent
+                (lock_dir / "Cargo.toml").write_text(
+                    '[package]\nname = "probe"\nversion = "0.0.0"\n',
+                    encoding="utf-8",
+                )
+                (lock_dir / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+                subprocess.run(
+                    [
+                        "git",
+                        "add",
+                        "--",
+                        rel,
+                        str(Path(rel).parent / "Cargo.toml"),
+                        str(Path(rel).parent / "Cargo.lock"),
+                    ],
+                    cwd=repo,
+                    check=True,
+                )
+                with tempfile.TemporaryDirectory() as fake_dir:
+                    fake = Path(fake_dir)
+                    log_path = fake / "args.log"
+                    write_fake_cargo(fake)
+                    log_path.write_text("", encoding="utf-8")
+                    completed = run_lockfile_script(
+                        "deny",
+                        log_path=log_path,
+                        fake_dir=fake,
+                        script=target,
+                        cwd=repo,
+                    )
+                    recorded = log_path.read_text(encoding="utf-8")
+                self.assertNotEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn(rel, completed.stderr.splitlines())
+                self.assertEqual(recorded, "")
+
     def test_sccache_pull_requests_are_read_only(self) -> None:
         action = (ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml").read_text(encoding="utf-8")
         self.assertIn("CARGO_INCREMENTAL=0", action)

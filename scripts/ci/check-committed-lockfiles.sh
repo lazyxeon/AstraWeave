@@ -32,6 +32,25 @@ if ((${#locks[@]} == 0)); then
   exit 1
 fi
 
+# cargo-deny appends license allows from a tracked deny.exceptions.toml
+# even when --config is the root deny.toml. Fail before any deny run.
+if [[ "$mode" == "deny" ]]; then
+  exceptions_list=$(mktemp)
+  trap 'rm -f "$lock_list" "$exceptions_list"' EXIT
+  git ls-files -z -- '*deny.exceptions.toml' > "$exceptions_list"
+  exceptions=()
+  while IFS= read -r -d '' exceptions_file; do
+    exceptions+=("$exceptions_file")
+  done < "$exceptions_list"
+  if ((${#exceptions[@]} > 0)); then
+    echo "tracked deny.exceptions.toml widens license policy:" >&2
+    for exceptions_file in "${exceptions[@]}"; do
+      echo "${exceptions_file}" >&2
+    done
+    exit 1
+  fi
+fi
+
 status=0
 for lock in "${locks[@]}"; do
   lock_dir=$(dirname -- "$lock")
