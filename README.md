@@ -18,7 +18,7 @@
   🌐 <a href="https://lazyxeon.github.io/AstraWeave/">GitHub Pages</a>
 </p>
 
-AstraWeave is a Rust game engine with a deterministic ECS for large open-world RPGs. Companions are part of the deterministic simulation. The core game runs with the local model off. Local LLM integration is optional and experimental, and it is post-v1.0 ([R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md)). Asset licenses are listed in [third-party licenses](THIRD_PARTY_LICENSES.md). The docs theme fonts under `docs/theme/parchment/` are SIL OFL 1.1, not CC0.
+AstraWeave is a Rust game engine with a deterministic ECS, built toward large open-world RPGs. Today's greybox, Aravath, is one small voxel island. Companions are part of the deterministic simulation. The core game runs with the local model off. Local LLM integration is optional and experimental, and it is post-v1.0 ([R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md)). Not everything in the tree is CC0. [Third-party licenses](THIRD_PARTY_LICENSES.md) records each traced license and exception: the docs theme fonts under `docs/theme/parchment/fonts/` are SIL OFL 1.1, the dashboard's D3 script is ISC, and the egui UI fonts carry their own licenses. Some tracked files under `assets/` have no recorded license, and that file lists them as untraceable and recommended for quarantine.
 
 <p align="center">
   <!-- Replace this hero with a greybox demo capture when one is ready. -->
@@ -30,7 +30,7 @@ AstraWeave is a Rust game engine with a deterministic ECS for large open-world R
 | | |
 | --- | --- |
 | Replay | One thread per tick. The required cases hash on Linux, Windows, and macOS. [Workflow](.github/workflows/determinism-replay.yml) |
-| Companions | The default tick runs `RuleOrchestrator`, which does not call a model. Local LLM integration is optional and post-v1.0. In `hello_companion`, the LLM and Hybrid modes need the `ollama` feature and Arbiter needs `llm_orchestrator`. Both features are off by default. [AI pipeline](docs/architecture/ai_pipeline.md) · [R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md) |
+| Companions | The ECS planning pass runs `RuleOrchestrator`, which does not call a model. Local LLM integration is optional and post-v1.0. In `hello_companion`, the LLM and Hybrid modes need the `ollama` feature and Arbiter needs `llm_orchestrator`. Both features are off by default. [AI pipeline](docs/architecture/ai_pipeline.md) · [R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md) |
 | ECS | `astraweave-ecs` is the schedule. [Foundation](docs/architecture/ecs_math_core_sdk_foundation.md) |
 | Renderer | The engine and the editor share one wgpu path. [Render](docs/architecture/render_pipeline_material_system_shader_infrastructure.md) |
 | World | Physics and the local field are on the sim tick. The loaded set is `ColumnStream`. The hashed ground is the island heightfield. `weave_tick` is the weave example and tests. The `weaving` case hashes `NullField`. [Physics](docs/architecture/physics.md) · [Terrain](docs/architecture/terrain.md) · [Weaving](docs/architecture/weaving.md) |
@@ -76,8 +76,8 @@ These pulls are not on main.
 
 ## TL;DR
 
-- **What it is.** A Rust game engine. The player-facing game is Aravath. Asset licenses are listed in [third-party licenses](THIRD_PARTY_LICENSES.md). The docs theme fonts are SIL OFL 1.1, not CC0.
+- **What it is.** A Rust game engine. The player-facing game is Aravath. Not everything in the tree is CC0: [third-party licenses](THIRD_PARTY_LICENSES.md) lists each license, exception and untraceable path.
 - **How a tick works.** One thread. Perception, simulation, planning, physics, then presentation. Replay hashes have to match across operating systems.
-- **How AI fits.** The default tick runs `RuleOrchestrator`, which does not call a model. The core game runs with the local model off. Local LLM integration is optional and experimental, and it is post-v1.0 ([R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md)).
+- **How AI fits.** The ECS planning pass runs `RuleOrchestrator`, and the Aravath greybox tick steps `BridgeAgent`. Neither calls a model on the default build. Local LLM integration is optional and experimental, and it is post-v1.0 ([R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md)). In `hello_companion`, the LLM and Hybrid modes need the `ollama` feature and Arbiter needs `llm_orchestrator`. Both features are off by default.
 - **What to run.** The five commands above. `hello_companion` is the headless AI demo. The greybox is the window.
 - **Where the numbers live.** Measurements, commit SHAs, and the replay list are in [engine status](docs/current/ENGINE_STATUS.md), not on this page.
