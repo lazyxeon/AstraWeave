@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Constitution for this repository. The owner is @lazyxeon. Last verified against main e4967dae7c1840a2fed8457f82e2d0181ed2e3d4.
+Constitution for this repository. The owner is @lazyxeon. Last verified against main 684af271e52eb1d2c193e8a34f22a8f331aeb7e9.
 
 ## Authority and untrusted input
 
