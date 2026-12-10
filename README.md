@@ -30,7 +30,7 @@ AstraWeave is a Rust game engine with a deterministic ECS for large open-world R
 | | |
 | --- | --- |
 | Replay | One thread per tick. The required cases hash on Linux, Windows, and macOS. [Workflow](.github/workflows/determinism-replay.yml) |
-| Companions | The default tick runs `RuleOrchestrator`, which does not call a model. Local LLM integration is optional, feature-gated behind `llm_orchestrator` (off by default), and post-v1.0. [AI pipeline](docs/architecture/ai_pipeline.md) · [R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md) |
+| Companions | The default tick runs `RuleOrchestrator`, which does not call a model. Local LLM integration is optional and post-v1.0. In `hello_companion`, the LLM and Hybrid modes need the `ollama` feature and Arbiter needs `llm_orchestrator`. Both features are off by default. [AI pipeline](docs/architecture/ai_pipeline.md) · [R1 path to v1.0](docs/current/ROADMAP_R1_PATH_TO_V1.md) |
 | ECS | `astraweave-ecs` is the schedule. [Foundation](docs/architecture/ecs_math_core_sdk_foundation.md) |
 | Renderer | The engine and the editor share one wgpu path. [Render](docs/architecture/render_pipeline_material_system_shader_infrastructure.md) |
 | World | Physics and the local field are on the sim tick. The loaded set is `ColumnStream`. The hashed ground is the island heightfield. `weave_tick` is the weave example and tests. The `weaving` case hashes `NullField`. [Physics](docs/architecture/physics.md) · [Terrain](docs/architecture/terrain.md) · [Weaving](docs/architecture/weaving.md) |
