@@ -12,7 +12,7 @@ AstraWeave has a **documentation foundation** with 1,078+ files and 2M+ words of
 
 - **Publishing**: `docs.yml`, `benchmark-dashboard.yml`, and `benchmark_alert.yml` each publish with `peaceiris/actions-gh-pages@v4`. `docs.yml` and `benchmark-dashboard.yml` set `keep_files: true`. `benchmark_alert.yml` does not set `keep_files`, so that step replaces files under `dashboard/benchmark_data` and leaves the book. None sets `force_orphan`. The book, `dashboard/benchmark_dashboard/`, and `dashboard/benchmark_data/` are separate directories.
 - **Content Gaps**: 4 of 77 markdown pages under `docs/src`, excluding `SUMMARY.md`, are under 50 bytes (about 5%). The six `docs/src/dev/*.md` pages are 8726 to 14280 bytes.
-- **Missing Features**: The comparison table lists 8 features. mdBook plugins (`mdbook-mermaid`), a custom 404, basic search, and a partial code-copy button are present. A version selector, analytics, and a sitemap are absent. Deployment stability is the three separate publishes above.
+- **Missing Features**: The comparison table lists 8 features. mdBook plugins (`mdbook-mermaid`), a custom 404, basic search, a partial code-copy button, and a sitemap are present. The docs job runs `docs/scripts/generate-sitemap.sh docs/book`, which writes `docs/book/sitemap.xml`. A version selector and analytics are absent. Deployment stability is the three separate publishes above.
 - **Infrastructure**: `book.toml` enables `mdbook-mermaid`, and `docs.yml` installs it
 
 **Current Grade**: D+ (Functional but fragile)  
@@ -32,7 +32,7 @@ The rows below are the tree at this head, not the 2026-01-02 inventory.
 | **mdBook Framework** | Working | docs/book.toml configured |
 | **78 Source Pages** | docs/src/ | SUMMARY.md navigation |
 | **Benchmark Dashboard** | Working | tools/benchmark-dashboard/ |
-| **Cargo Doc Integration** | Partial | 5 core crates documented |
+| **Cargo Doc Integration** | Partial | 10 `--package` names in the Build API documentation step of `docs.yml` |
 | **GitHub Actions** | 3 Workflows | docs.yml, benchmark-dashboard.yml, and benchmark_alert.yml publish to gh-pages |
 | **gh-pages Branch** | Exists | Active deployment target |
 
@@ -42,9 +42,9 @@ The rows below are the tree at this head, not the 2026-01-02 inventory.
 |----|-------|----------|--------|
 | **C-001** | Resolved at this head: three `peaceiris/actions-gh-pages@v4` publishes, no `force_orphan` | — | Book, dashboard UI, and benchmark data use separate directories |
 | **C-002** | Resolved at this head: `docs.yml` runs `touch book/.nojekyll` | — | Jekyll processing stays off |
-| **C-003** | 5 broken external links (Veilweaver) | HIGH | 404 errors in navigation |
+| **C-003** | 3 references in `docs/src/veilweaver/overview.md` to one external repository URL (HTTP 404; the clone line adds a `.git` suffix) | HIGH | Those three links 404 |
 | **C-004** | 4 pages under 50 bytes, all under `docs/src/core-systems/ai/` | HIGH | Poor user experience |
-| **C-005** | `mdbook-mermaid` is enabled | MEDIUM | Callouts and link checking are still unset |
+| **C-005** | `mdbook-mermaid` is enabled | MEDIUM | `docs.yml` runs lychee on `docs/book/**/*.html` with `continue-on-error: true`, and skips that step on `workflow_dispatch` when `skip_link_check` is set. `book.toml` has no link-check preprocessor, so `mdbook build` does not check links. The admonish preprocessor stays commented out. |
 
 ### Content Completeness
 
@@ -57,11 +57,11 @@ Stub Pages (<50 bytes):         4 pages
 Other pages:                    4 pages
 
 Highest Quality:
-- architecture/overview.md (386 lines)
+- architecture/overview.md (406 lines)
 - architecture/ai-native.md (685 lines)
-- getting-started/installation.md (306 lines)
-- getting-started/quick-start.md (114 lines)
-- examples/index.md (317 lines)
+- getting-started/installation.md (298 lines)
+- getting-started/quick-start.md (81 lines)
+- examples/index.md (64 lines)
 
 Core system pages at this head (not stubs):
 - core-systems/audio.md (4604 bytes)
@@ -405,7 +405,7 @@ additional-css = ["theme/clipboard.css"]
 | `core-systems/navigation.md` | 16319 bytes | 200+ lines | P1 |
 | `core-systems/networking.md` | 4771 bytes | 200+ lines | P1 |
 | `core-systems/input.md` | 4512 bytes | 150+ lines | P1 |
-| `core-systems/ai/index.md` | 2 lines | 150+ lines | P0 |
+| `core-systems/ai/index.md` | 339 lines | 150+ lines | P0 |
 
 **Effort**: 2-3 days
 
@@ -712,7 +712,7 @@ docs/src/
 | Search quality | Advanced | Advanced | **Basic** | Advanced |
 | Code copy button | Yes | Yes | **Partial** (`clipboard.js` is listed; `clipboard.css` is absent) | Yes |
 | Analytics | Yes | Yes | **No** | Yes |
-| Sitemap | Yes | Yes | **No** | Yes |
+| Sitemap | Yes | Yes | **Yes** (`docs/scripts/generate-sitemap.sh` writes `docs/book/sitemap.xml`) | Yes |
 | Deployment stability | Stable | Stable | **Split publishes** (alert replaces only `dashboard/benchmark_data`) | Stable |
 
 **Current Grade**: D+ (Functional but fragile)  
