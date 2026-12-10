@@ -82,13 +82,12 @@ cargo bench -p astraweave-physics --bench character_controller
 ### 3. View Dashboard Locally
 
 ```powershell
-# IMPORTANT: Start HTTP server from repository root (not from tools/benchmark-dashboard/)
-# This ensures relative paths work correctly for data loading
-cd /path/to/AstraWeave  # Navigate to repo root
+# Serve tools/benchmark-dashboard. The page loads benchmark-data/history.jsonl from that directory.
+cd tools/benchmark-dashboard
 python -m http.server 8000
 
 # Open in browser
-# http://localhost:8000/tools/benchmark-dashboard/
+# http://localhost:8000/
 ```
 
 **Note**: `DATA_SOURCES[0]` is the relative path `benchmark-data/history.jsonl`. Serving `tools/benchmark-dashboard/` loads that file. Serving the repository root and opening `/tools/benchmark-dashboard/` loads it too.

@@ -56,12 +56,12 @@ Partial Pages (50-100 lines):   18 pages
 Stub Pages (<50 bytes):         4 pages
 Other pages:                    4 pages
 
-Highest Quality:
-- architecture/overview.md (406 lines)
+Longest pages:
+- game-dev/procedural.md (1048 lines)
+- game-dev/crafting-combat.md (1047 lines)
+- game-dev/dialogue.md (924 lines)
+- reference/crates.md (801 lines)
 - architecture/ai-native.md (685 lines)
-- getting-started/installation.md (298 lines)
-- getting-started/quick-start.md (81 lines)
-- examples/index.md (64 lines)
 
 Core system pages at this head (not stubs):
 - core-systems/audio.md (4604 bytes)
@@ -162,31 +162,7 @@ Untested classes, also named on `assert_docs_no_archive_benchmark_dashboard_copy
 
 ### Task 0.3: Fix Broken SUMMARY.md Links
 
-**Problem**: Lines 55-58 reference non-existent `../../Games-VEILWEAVER/` directory.
-
-**Solution**: Comment out or replace with placeholder:
-
-```markdown
-# Reference Implementation
-# Note: Veilweaver is developed in a separate repository
-- [Veilweaver Overview](./veilweaver-placeholder.md)
-```
-
-Create `docs/src/veilweaver-placeholder.md`:
-```markdown
-# Veilweaver: Reference Implementation
-
-> **Coming Soon**: Veilweaver documentation is being migrated to this documentation site.
-
-For now, see the [GitHub repository](https://github.com/lazyxeon/Games-VEILWEAVER) for the latest Veilweaver information.
-```
-
-Also fix line 85 (broken roadmap link):
-```markdown
-- [Roadmap](./resources/roadmap.md)  # Use actual local path
-```
-
-**Effort**: 15 minutes
+**Status**: Not needed at this head. `docs/src/SUMMARY.md` lines 55-58 are example links, and those files exist: `examples/physics-demo.md`, `examples/navmesh-demo.md`, `examples/audio-spatial.md`, and `examples/fluids-demo.md`. Line 71 links `./veilweaver/overview.md`, and that file exists. Line 85 is the ECS link (`./api/ecs.md`). The Roadmap link is line 109 (`./resources/roadmap.md`), and `docs/src/resources/roadmap.md` exists.
 
 ---
 
@@ -688,7 +664,7 @@ docs/src/
 ### Quantitative Goals
 | Metric | Current | Target | Timeline |
 |--------|---------|--------|----------|
-| **Broken Links** | 5+ | 0 | Week 1 |
+| **Broken Links** | 3 references to one URL | 0 | Week 1 |
 | **Stub Pages** | 4 | <5 | Week 3 |
 | **Content Completeness** | 40% | 85% | Month 2 |
 | **Core Web Vitals** | Unknown | Pass | Week 2 |
@@ -743,8 +719,8 @@ docs/src/
 - `docs/src/getting-started/requirements.md`
 
 ### Files to Delete/Archive
-- Remove broken Veilweaver links from SUMMARY.md (lines 55-58)
-- Remove broken roadmap link from SUMMARY.md (line 85)
+- `docs/src/SUMMARY.md` lines 55-58 are example links. Those four files exist. No delete.
+- `docs/src/SUMMARY.md` line 85 is the ECS link. The Roadmap link is line 109, and `docs/src/resources/roadmap.md` exists. No delete.
 
 ---
 
