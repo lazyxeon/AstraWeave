@@ -77,6 +77,12 @@ jobs:
           cp docs/architecture/workspace_map.html docs/book/architecture/index.html
           echo "Workspace architecture map copied; URL slug /architecture/"
 
+      - name: Copy parchment theme
+        run: |
+          # The map at /architecture/ links ../theme/parchment/candlelit-grimoire.css.
+          mkdir -p docs/book/theme/parchment
+          cp -R docs/theme/parchment/. docs/book/theme/parchment/
+
       - name: Install system dependencies (for cargo doc)
         continue-on-error: true
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
@@ -150,8 +156,6 @@ jobs:
           fi
           echo "mdBook output verified: $(find docs/book -name '*.html' | wc -l) HTML files"
 
-      # Until #776 removes the archived dashboard copy above, this deploy can
-      # overwrite dashboard/benchmark_dashboard. Merge #776 before this branch.
       - name: Deploy to GitHub Pages
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         uses: peaceiris/actions-gh-pages@v4

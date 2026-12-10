@@ -245,11 +245,11 @@
             .stat-card, .chart-container, .sparkline-cell, .legend-item, header, .version-badge, .chart-title { box-shadow: none; break-inside: avoid; }
         }
     </style>
-    <!-- Palette B. In a checkout, parchment/ is the symlink and
-         ../../docs/theme/parchment/ is the same sheet. The second link wins
-         when both files exist. -->
+    <!-- Palette B: docs/theme/parchment/candlelit-grimoire.css. In a checkout,
+         parchment/ is a symlink to docs/theme/parchment/. On Pages,
+         benchmark-dashboard.yml copies that directory to parchment/ beside
+         this file. -->
     <link rel="stylesheet" href="parchment/candlelit-grimoire.css">
-    <link rel="stylesheet" href="../../docs/theme/parchment/candlelit-grimoire.css">
 </head>
 <body>
     <div class="container">

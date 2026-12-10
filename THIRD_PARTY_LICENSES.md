@@ -368,7 +368,7 @@ Acquired via `tools/astraweave-assets fetch` (provider flow, session manifest mi
 
 ## 16. Candlelit grimoire display faces (2026-11-25)
 
-Owner exception, 2026-11-25, recorded by @lazyxeon at <https://github.com/lazyxeon/AstraWeave/pull/782#issuecomment-7180199236>: these three families are SIL Open Font License 1.1, not CC0. They are display faces for the architecture map and the benchmark dashboard. They are not engine assets. `@font-face` loads only the files under `docs/theme/parchment/fonts/`. No remote font fetch.
+Owner exception, 2026-11-25, recorded by @lazyxeon at <https://github.com/lazyxeon/AstraWeave/pull/782#issuecomment-7180199236>: these three families are SIL Open Font License 1.1, not CC0. They are display faces for the architecture map and the benchmark dashboard. They are not engine assets. `@font-face` loads only the files under `docs/theme/parchment/fonts/`. No remote font fetch. `docs.yml` and `benchmark-dashboard.yml` publish the whole `docs/theme/parchment/` directory, so the OFL notices in `licenses/` ship beside the fonts.
 
 | paths | upstream | license | attribution | evidence | date |
 |---|---|---|---|---|---|
@@ -380,4 +380,4 @@ Owner exception, 2026-11-25, recorded by @lazyxeon at <https://github.com/lazyxe
 
 ## 17. Dashboard chart script (2026-11-26)
 
-`tools/benchmark-dashboard/d3.min.js` is D3 7.9.0, Copyright 2010-2023 Mike Bostock, <https://d3js.org>. License: ISC. The permission notice is `tools/benchmark-dashboard/d3.LICENSE`, the `LICENSE` file from the `v7.9.0` tag, fetched 2026-11-26. The script is 279,706 bytes. SHA-256 `f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539`. SHA-384 `CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i`. The dashboard loads it with `src="d3.min.js"`. The prepare step copies `d3.LICENSE` next to that file.
+`tools/benchmark-dashboard/d3.min.js` is D3 7.9.0, Copyright 2010-2023 Mike Bostock, <https://d3js.org>. License: ISC. The permission notice is `tools/benchmark-dashboard/d3.LICENSE`, the `LICENSE` file from the `v7.9.0` tag, fetched 2026-11-26. The script is 279,706 bytes. SHA-256 `f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539`. SHA-384 `CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i`. The dashboard loads it with `src="d3.min.js"`. The `Copy dashboard script and theme` step in `.github/workflows/benchmark-dashboard.yml` publishes `d3.LICENSE` next to that file.
