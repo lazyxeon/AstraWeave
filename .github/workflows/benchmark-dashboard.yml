@@ -134,6 +134,14 @@ jobs:
             cp tools/benchmark-dashboard/benchmark-data/metadata.json gh-pages/benchmark-data/
           fi
 
+      - name: Copy dashboard script and theme
+        run: |
+          cp tools/benchmark-dashboard/d3.min.js gh-pages/d3.min.js
+          cp tools/benchmark-dashboard/d3.LICENSE gh-pages/d3.LICENSE
+          # The real theme directory, not the tools/benchmark-dashboard/parchment symlink.
+          mkdir -p gh-pages/parchment
+          cp -R docs/theme/parchment/. gh-pages/parchment/
+
       - name: Verify deployed assets
         run: |
           echo "=== gh-pages contents ==="

@@ -1,6 +1,6 @@
 # AstraWeave Benchmark Dashboard
 
-**Live Dashboard**: https://lazyxeon.github.io/AstraWeave/ *(once deployed)*
+**Live Dashboard**: https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
 
 Interactive performance telemetry dashboard for the AstraWeave AI-native game engine. Visualizes 30-day benchmark trends, detects regressions, and provides historical performance analysis.
 
@@ -10,8 +10,8 @@ Interactive performance telemetry dashboard for the AstraWeave AI-native game en
 
 ### 📊 Interactive Visualizations
 - **D3.js Line Charts**: Smooth, interactive trend lines for all benchmarks
-- **System Filtering**: Filter by ECS, AI, Physics, Terrain, Input systems
-- **Time Range Selection**: 7, 14, 30, or 60-day views
+- **System Filtering**: All Systems, plus ECS Core, AI & Intelligence, Physics & Navigation, Rendering, Math & SIMD, Terrain & World Gen, Networking, Persistence, Input, Audio, Animation, UI & Widgets, and Tools & SDK
+- **Time Range Selection**: 7, 14, 30, or 60 days, or All Time (the selected default)
 - **Drill-Down Views**: Select specific benchmarks for detailed analysis
 
 ### 🎯 Performance Metrics
@@ -82,16 +82,15 @@ cargo bench -p astraweave-physics --bench character_controller
 ### 3. View Dashboard Locally
 
 ```powershell
-# IMPORTANT: Start HTTP server from repository root (not from tools/benchmark-dashboard/)
-# This ensures relative paths work correctly for data loading
-cd /path/to/AstraWeave  # Navigate to repo root
+# Serve tools/benchmark-dashboard. The page loads benchmark-data/history.jsonl from that directory.
+cd tools/benchmark-dashboard
 python -m http.server 8000
 
 # Open in browser
-# http://localhost:8000/tools/benchmark-dashboard/
+# http://localhost:8000/
 ```
 
-**Note**: The dashboard must be served from the repository root to access data files via relative paths. Serving from `tools/benchmark-dashboard/` will cause a 404 error when loading benchmark data.
+**Note**: `DATA_SOURCES[0]` is the relative path `benchmark-data/history.jsonl`. Serving `tools/benchmark-dashboard/` loads that file. Serving the repository root and opening `/tools/benchmark-dashboard/` loads it too.
 
 ### 4. Validate Thresholds
 
@@ -179,7 +178,7 @@ Each line in `history.jsonl` is a JSON object with the following fields:
 
 The `.github/workflows/benchmark-dashboard.yml` workflow runs nightly to:
 
-1. **Run Benchmarks**: Execute core benchmark suite (30 min timeout)
+1. **Run Benchmarks**: Execute the core benchmark suite. The job `timeout-minutes` is 120. A step comment says "limit to 30 min"; that comment is not the job timeout.
 2. **Export JSONL**: Convert Criterion data to time-series format
 3. **Check Thresholds**: Validate against `benchmark_thresholds.json`
 4. **Deploy Dashboard**: Publish to GitHub Pages (gh-pages branch)
@@ -200,8 +199,8 @@ gh workflow run benchmark-dashboard.yml
 
 ### Filters
 
-- **System**: Filter by crate category (ECS, AI, Physics, Terrain, Input)
-- **Time Range**: Select 7, 14, 30, or 60-day window
+- **System**: All Systems, or one of ECS Core, AI & Intelligence, Physics & Navigation, Rendering, Math & SIMD, Terrain & World Gen, Networking, Persistence, Input, Audio, Animation, UI & Widgets, and Tools & SDK
+- **Time Range**: 7, 14, 30, or 60 days, or All Time (selected by default)
 - **Benchmark**: Choose specific benchmark or "All Benchmarks"
 
 ### Summary Cards
@@ -209,7 +208,7 @@ gh workflow run benchmark-dashboard.yml
 Top 8 benchmarks by current value, showing:
 - Current mean time (ns, µs, ms)
 - % change over selected time range
-- Color-coded by system (ECS = blue, AI = cyan, etc.)
+- Color-coded by system (`COLOR_SCHEME` in `dashboard.js`, read from `docs/theme/parchment/candlelit-grimoire.css`): ECS `#8fb4e0`, AI `#e8b07a`, Physics `#6fbfa6`, Terrain `#e7c99a`, Input `#e0a050`, Rendering `#d9b45a`, Math `#e0705a`, Networking `#9fd4ea`, Persistence `#e7a3c4`, Audio `#b7d39a`, UI `#c9b0e8`, Tools `#d7c4a2`, Animation `#f0a8b4`, default `#bfa978`
 
 ### Trend Chart
 
@@ -217,6 +216,7 @@ Top 8 benchmarks by current value, showing:
 - **Multi-Series**: Compare multiple benchmarks on same chart
 - **Legend**: Click to highlight specific series
 - **Auto-Scaling**: Y-axis adjusts to data range
+- **Series markers** (`SYSTEM_MARK` in `dashboard.js`): each `detectSystem` category is encoded as a *(shape index 0–6, solid vs hollow)* pair on the trend line and in the trend-mode legend—seven D3 `symbolsFill` shapes, two categories per index (one solid fill in the category color, one hollow with `fill: var(--panel)` and a colored stroke). Single-snapshot view uses plain color swatches with no markers. Partners are different categories with distinct hues (for example ecs solid circle and tools hollow circle on shape 0), not secondary crates within one category. Summary cards only set `--series` from `COLOR_SCHEME`; markers are not drawn on the cards.
 
 ---
 
@@ -237,7 +237,7 @@ When a benchmark exceeds its threshold (defined in `.github/benchmark_thresholds
 .\scripts\check_benchmark_thresholds.ps1 -ShowDetails
 
 # 2. Check dashboard for trends
-# Open https://lazyxeon.github.io/AstraWeave/
+# Open https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
 
 # 3. Run local benchmarks to reproduce
 cargo bench -p <crate> --bench <benchmark_name>
@@ -293,7 +293,7 @@ Edit `tools/benchmark-dashboard/dashboard.js` to:
 
 ### Dependencies
 
-- **D3.js v7**: Loaded from CDN (no local install needed)
+- **D3.js 7.9.0**: Vendored as `tools/benchmark-dashboard/d3.min.js`. `index.html` loads `d3.min.js`.
 - **Criterion**: Rust benchmarking framework
 - **PowerShell**: Export script (cross-platform with pwsh)
 - **GitHub Pages**: Free static site hosting
@@ -318,7 +318,7 @@ Edit `tools/benchmark-dashboard/dashboard.js` to:
 
 ### Issue: "Failed to load ../../target/benchmark-data/history.jsonl"
 
-**Root Cause**: Dashboard is being served from the wrong directory or data file doesn't exist.
+**Root Cause**: `benchmark-data/history.jsonl` is missing from the directory that is serving the page.
 
 **Solutions**:
 
@@ -329,9 +329,9 @@ Edit `tools/benchmark-dashboard/dashboard.js` to:
    python -m http.server 8000
    # Then open: http://localhost:8000/tools/benchmark-dashboard/
    
-   # INCORRECT - serving from dashboard directory will fail
-   cd tools/benchmark-dashboard  # ❌ Don't do this
-   python -m http.server 8000     # ❌ Data won't be accessible
+   # Also valid: the data path is relative to this directory
+   cd tools/benchmark-dashboard
+   python -m http.server 8000
    ```
 
 2. **Generate benchmark data**:
@@ -356,25 +356,26 @@ cargo bench
 
 ### Issue: "D3.js library failed to load"
 
-**Root Cause**: CDN blocked by ad blocker, firewall, or network issues.
+**Root Cause**: `d3.min.js` failed to load beside `index.html`.
 
 **Solutions**:
-1. Disable ad blocker for localhost
-2. Check browser console for specific error
-3. Download d3.v7.min.js locally (optional):
-   ```bash
-   cd tools/benchmark-dashboard
-   curl https://d3js.org/d3.v7.min.js -o d3.v7.min.js
-   # Update index.html to use local file instead of CDN
-   ```
+1. Check the browser console for the script error
+2. Confirm `tools/benchmark-dashboard/d3.min.js` is the file `index.html` loads
 
 **Note**: Stats cards will still display correctly even if D3.js fails to load - only the chart will be unavailable.
 
 ### Issue: Dashboard shows data from wrong source
 
-**Explanation**: Dashboard tries multiple data sources in order:
-1. `target/benchmark-data/history.jsonl` (local development)
-2. `docs/benchmark_data/benchmark_history.jsonl` (production/GitHub Pages)
+**Explanation**: `dashboard.js` tries `DATA_SOURCES` in this order:
+1. `benchmark-data/history.jsonl`
+2. `static-data/history.jsonl`
+3. `./benchmark-data/history.jsonl`
+4. `./static-data/history.jsonl`
+5. `https://raw.githubusercontent.com/lazyxeon/AstraWeave/main/tools/benchmark-dashboard/benchmark-data/history.jsonl`
+6. `https://raw.githubusercontent.com/lazyxeon/AstraWeave/main/tools/benchmark-dashboard/static-data/history.jsonl`
+7. `../../target/benchmark-data/history.jsonl`
+
+Regression Alerts publishes the `scripts/export_benchmark_history.sh` export as `dashboard/benchmark_data/benchmark_history.jsonl`. The page does not fetch that file.
 
 Check browser console to see which source was used.
 
@@ -450,7 +451,7 @@ cargo bench -p astraweave-behavior --bench goap_planning
 
 ## Resources
 
-- **Live Dashboard**: https://lazyxeon.github.io/AstraWeave/
+- **Live Dashboard**: https://lazyxeon.github.io/AstraWeave/dashboard/benchmark_dashboard/
 - **Threshold Config**: `.github/benchmark_thresholds.json`
 - **CI Workflow**: `.github/workflows/benchmark-dashboard.yml`
 - **Export Script**: `scripts/export_benchmark_jsonl.ps1`
