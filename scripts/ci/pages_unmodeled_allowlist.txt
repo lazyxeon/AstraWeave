@@ -1,0 +1,8 @@
+# One row exempts one step only while the sha256 of that step's run text
+# equals the digest. Columns, tab-separated: workflow path, job key, step
+# name, sha256. An edit voids the exemption. A modeled copy is still reported.
+
+docs.yml	build-and-deploy	Build API documentation	aa2dba613e2849e8309c751311de8119f9a5f20ecc580dc5157e16b9bf59dda1
+docs.yml	build-and-deploy	Check for broken links	bbd648179195efd91f84d683e47a44f509a13915008d562689431d0f65a3e50d
+benchmark-dashboard.yml	benchmark-and-deploy	Prepare Dashboard Assets	9064ede00f5dc33dce985230f204c350517ecc3046c415cbcb5759f21e9a1579
+benchmark-dashboard.yml	benchmark-and-deploy	Verify deployed assets	d7f48652633b422af27b6109dd1868dd6b0d31d42e9b93c2253c15404c244020
