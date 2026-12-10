@@ -6,6 +6,8 @@ license = { workspace = true }
 
 [dependencies]
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
+# Version floor for the patched curve25519-dalek line. See workspace Cargo.toml.
+curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 rand = "0.8"
 keyring = "3.6"

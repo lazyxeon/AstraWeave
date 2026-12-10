@@ -3,6 +3,10 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, SECRET_KEY_LENGTH};
 use sha2::{Digest, Sha256};
 
+// Direct dependency so resolution stays on curve25519-dalek 5.1 or newer.
+// ed25519-dalek 3.0.0 allows ^5.0.0, which includes the unpatched minor.
+use curve25519_dalek as _;
+
 pub mod keystore;
 pub use keystore::KeyStore;
 // Re-export VerifyingKey for validators.rs to use
@@ -43,14 +47,23 @@ pub fn verify_asset(path: &str, public_key: &[u8], signature: &[u8]) -> Result<b
 mod tests {
     use super::*;
     use rand::rngs::OsRng;
+    use rand::RngCore;
     #[test]
     fn roundtrip_sign_verify() {
         let tmp = "asset.tmp";
         std::fs::write(tmp, b"hello").unwrap();
-        let sk = SigningKey::generate(&mut OsRng);
+        let mut seed = [0u8; SECRET_KEY_LENGTH];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
         let pk = VerifyingKey::from(&sk);
         let sig = sign_asset(tmp, &sk.to_bytes()).unwrap();
         assert!(verify_asset(tmp, pk.as_bytes(), &sig).unwrap());
+        std::fs::write(tmp, b"hellp").unwrap();
+        assert!(!verify_asset(tmp, pk.as_bytes(), &sig).unwrap());
+        std::fs::write(tmp, b"hello").unwrap();
+        let mut bad_sig = sig.clone();
+        bad_sig[0] ^= 0xff;
+        assert!(!verify_asset(tmp, pk.as_bytes(), &bad_sig).unwrap());
         std::fs::remove_file(tmp).ok();
     }
 }
