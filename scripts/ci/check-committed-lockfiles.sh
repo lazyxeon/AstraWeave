@@ -6,7 +6,7 @@
 # passes the repo root deny.toml.
 set -euo pipefail
 
-mode="${1:?usage: check-committed-lockfiles.sh deny|audit}"
+mode="${1:?usage: deny|audit}"
 case "$mode" in
   deny|audit) ;;
   *)

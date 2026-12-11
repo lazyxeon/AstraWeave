@@ -2,7 +2,7 @@
 """In-process mutation sweep for the pages copy checker.
 
 The checker is Python, so this is the reproducible stand-in for a cargo-mutants
-run. It splices scripts/ci/test_workflow_policy.py and reruns the TESTS tuple
+run. It splices scripts/ci/workflow_policy_suite.py and reruns the TESTS tuple
 below in this process. That tuple is the suite this file measures. It includes
 the pages helpers, test_parsed_command_words_match_bash, the bash -e write
 tests, and the operand, source-word, errexit-default, and allowlisted
@@ -40,7 +40,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-POLICY = ROOT / "scripts" / "ci" / "test_workflow_policy.py"
+POLICY = ROOT / "scripts" / "ci" / "workflow_policy_suite.py"
 RESULTS = ROOT / "scripts" / "ci" / "pages_checker_mutant_results.txt"
 TIMEOUT_S = 20
 WORKERS = 4
