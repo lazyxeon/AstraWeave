@@ -14,6 +14,23 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+/// Reject the in-memory mock. `keyring` selects it when no OS credential
+/// store was compiled in, and that store does not persist anything.
+fn require_os_credential_store(
+    builder: &keyring::credential::CredentialBuilder,
+) -> Result<(), String> {
+    if builder
+        .as_any()
+        .is::<keyring::mock::MockCredentialBuilder>()
+    {
+        return Err(
+            "OS credential store is unavailable: keyring is using its in-memory mock, which does not persist secrets"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// KeyStore manages persistent signing keys using the OS keyring
 pub struct KeyStore {
     signing_key: SigningKey,
@@ -32,6 +49,7 @@ impl KeyStore {
     /// # Errors
     /// Returns error if keyring is unavailable or key operations fail
     pub fn load_or_generate(key_name: &str) -> Result<Self, String> {
+        require_os_credential_store(keyring::default::default_credential_builder().as_ref())?;
         let service = "AstraWeave-AssetSigning";
         let entry = Entry::new(service, key_name)
             .map_err(|e| format!("Failed to access OS keyring: {}", e))?;
@@ -62,7 +80,11 @@ impl KeyStore {
                 key_array.copy_from_slice(&key_bytes);
                 SigningKey::from_bytes(&key_array)
             }
-            Err(_) => {
+            // A missing entry is the only case that generates a key.
+            // PlatformFailure, NoStorageAccess, BadEncoding, and Ambiguous
+            // must surface. Treating them as "no key" would overwrite a
+            // stored key after a store outage.
+            Err(keyring::Error::NoEntry) => {
                 // Generate new key and store it. ed25519-dalek 3's
                 // SigningKey::generate takes a rand_core 0.10 RNG. This crate
                 // still draws the seed from rand 0.8's OsRng.
@@ -77,6 +99,9 @@ impl KeyStore {
 
                 eprintln!("Generated new signing key: {}", key_name);
                 new_key
+            }
+            Err(err) => {
+                return Err(format!("Failed to read signing key from OS keyring: {err}"));
             }
         };
 
@@ -357,5 +382,93 @@ mod tests {
         let pubkey2 = keystore2.verifying_key().as_bytes();
 
         assert_eq!(pubkey1, pubkey2, "Keys should persist across loads");
+    }
+
+    #[test]
+    fn mock_credential_store_is_a_hard_error() {
+        let builder = keyring::mock::default_credential_builder();
+        let err = require_os_credential_store(builder.as_ref())
+            .expect_err("the in-memory mock must be rejected");
+        assert!(err.contains("in-memory mock"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn default_credential_builder_is_not_the_mock_store() {
+        let builder = keyring::default::default_credential_builder();
+        assert!(
+            !builder
+                .as_any()
+                .is::<keyring::mock::MockCredentialBuilder>(),
+            "keyring default store is the in-memory mock, so secrets do not persist"
+        );
+        assert!(
+            matches!(
+                builder.persistence(),
+                keyring::credential::CredentialPersistence::UntilDelete
+            ),
+            "OS credential store must keep secrets until they are deleted"
+        );
+    }
+
+    #[test]
+    fn read_errors_other_than_missing_entry_do_not_generate_a_key() {
+        let cases = [
+            keyring::Error::NoStorageAccess(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "credential store unavailable",
+            ))),
+            keyring::Error::PlatformFailure(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "platform failure",
+            ))),
+            keyring::Error::BadEncoding(vec![0xff, 0xfe]),
+            keyring::Error::TooLong("password".to_string(), 4),
+            keyring::Error::Invalid("service".to_string(), "rejected".to_string()),
+        ];
+        for err_in in cases {
+            let entry = memory_entry();
+            let mock: &keyring::mock::MockCredential = entry
+                .get_credential()
+                .downcast_ref()
+                .expect("memory entry is a mock credential");
+            let label = err_in.to_string();
+            mock.set_error(err_in);
+            let err = match KeyStore::load_or_generate_with(&entry, "unavailable-store") {
+                Err(err) => err,
+                Ok(_) => panic!("read failure {label} must not generate a new key"),
+            };
+            assert!(
+                err.starts_with("Failed to read signing key from OS keyring:"),
+                "read failure {label} was swallowed: {err}"
+            );
+            let stored = entry
+                .get_password()
+                .expect_err("generated key must not be stored");
+            assert!(
+                matches!(stored, keyring::Error::NoEntry),
+                "store was written after {label}: {stored}"
+            );
+        }
+    }
+
+    /// Writes through one entry and reads through a new entry with the same
+    /// service and user. The mock store keeps the secret on the entry only,
+    /// so this fails when no OS store is compiled in.
+    #[test]
+    #[ignore = "needs an unlocked OS credential store"]
+    fn separate_entries_share_one_persisted_secret() {
+        let service = "AstraWeave-AssetSigning-regression";
+        let user = format!("aw-807-{}", std::process::id());
+        let secret = "persisted-signing-material";
+        let writer = Entry::new(service, &user).expect("open writer");
+        writer
+            .set_password(secret)
+            .expect("OS credential store rejected the write");
+        let reader = Entry::new(service, &user).expect("open reader");
+        let got = reader
+            .get_password()
+            .expect("a new entry must read the secret the first entry stored");
+        assert_eq!(got, secret);
+        writer.delete_credential().expect("cleanup");
     }
 }
