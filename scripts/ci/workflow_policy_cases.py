@@ -3303,6 +3303,186 @@ class WorkflowPolicyTest(unittest.TestCase):
         aravath = (WORKFLOWS / "aravath-determinism.yml").read_text(encoding="utf-8")
         self.assertIn("-C target-feature=-fma", aravath)
 
+    def _linux_apt_script(self) -> str:
+        action_path = ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml"
+        text = action_path.read_text(encoding="utf-8")
+        linux = text.split("name: Install system dependencies (Linux)", 1)[1]
+        linux = linux.split("name: Install system dependencies (macOS)", 1)[0]
+        self.assertNotIn("${{", linux)
+        self.assertIn("[ ! -s ", linux)
+        self.assertIn("/etc/apt/sources.list.d/ubuntu.sources", linux)
+        self.assertIn("actions/runner-images#15501", linux)
+        self.assertIn("https://archive.ubuntu.com/ubuntu/", linux)
+        self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", linux)
+        self.assertIn("^[a-z0-9-]+$", linux)
+        run = linux.split("run: |", 1)[1]
+        lines: list[str] = []
+        for line in run.splitlines()[1:]:
+            if line.startswith("    - ") or (line and not line.startswith(" ")):
+                break
+            if line.startswith("        "):
+                lines.append(line[8:])
+            else:
+                lines.append("")
+        script = "\n".join(lines)
+        if not script.endswith("\n"):
+            script += "\n"
+        marker = "sudo apt-get update -q\n"
+        self.assertIn(marker, script)
+        guard, _, install = script.partition(marker)
+        self.assertIn("sudo apt-get install -y -q", install)
+        self.assertNotIn("${{", guard)
+        return guard
+
+    def _guard_tool_path(self, root: Path, lsb_release: str | None) -> str:
+        bindir = root / "bin"
+        bindir.mkdir()
+        for name in ("sed", "mktemp", "cp", "rm", "dirname"):
+            source = shutil.which(name)
+            self.assertIsNotNone(source, name)
+            os.symlink(source, bindir / name)
+        if lsb_release is not None:
+            tool = bindir / "lsb_release"
+            tool.write_text(lsb_release, encoding="utf-8")
+            tool.chmod(0o755)
+        return str(bindir)
+
+    def _run_ubuntu_sources_guard(
+        self,
+        root: Path,
+        *,
+        os_release: str | None,
+        lsb_release: str | None,
+        sources_text: str | None,
+    ) -> subprocess.CompletedProcess[str]:
+        root.mkdir(parents=True, exist_ok=True)
+        sources = root / "ubuntu.sources"
+        if sources_text is not None:
+            sources.write_text(sources_text, encoding="utf-8")
+        os_path = root / "os-release"
+        if os_release is not None:
+            os_path.write_text(os_release, encoding="utf-8")
+        script = root / "guard.sh"
+        script.write_text(self._linux_apt_script(), encoding="utf-8")
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        env = os.environ.copy()
+        env["PATH"] = self._guard_tool_path(root, lsb_release)
+        env["UBUNTU_SOURCES_PATH"] = str(sources)
+        if os_release is None:
+            env["OS_RELEASE_PATH"] = str(root / "missing-os-release")
+        else:
+            env["OS_RELEASE_PATH"] = str(os_path)
+        return subprocess.run(
+            [bash, "-euo", "pipefail", str(script)],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_rust_ci_setup_rewrites_empty_ubuntu_sources(self) -> None:
+        deb822 = (
+            "Types: deb\n"
+            "URIs: https://archive.ubuntu.com/ubuntu/\n"
+            "Suites: {code} {code}-updates {code}-backports {code}-security\n"
+            "Components: main restricted universe multiverse\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        poison = "#!/bin/sh\nprintf '%s\\n' poison\n"
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rewritten = self._run_ubuntu_sources_guard(
+                root / "empty",
+                os_release='VERSION_CODENAME="resolute"\n',
+                lsb_release=poison,
+                sources_text="",
+            )
+            self.assertEqual(rewritten.returncode, 0, rewritten.stderr)
+            self.assertIn("actions/runner-images#15501", rewritten.stdout)
+            self.assertIn("Remove this guard once that issue closes.", rewritten.stdout)
+            self.assertEqual(
+                (root / "empty" / "ubuntu.sources").read_text(encoding="utf-8"),
+                deb822.format(code="resolute"),
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            missing = self._run_ubuntu_sources_guard(
+                root / "missing",
+                os_release="VERSION_ID=26.04\nVERSION_CODENAME=noble\n",
+                lsb_release=poison,
+                sources_text=None,
+            )
+            self.assertEqual(missing.returncode, 0, missing.stderr)
+            self.assertEqual(
+                (root / "missing" / "ubuntu.sources").read_text(encoding="utf-8"),
+                deb822.format(code="noble"),
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            kept = self._run_ubuntu_sources_guard(
+                root / "kept",
+                os_release="VERSION_CODENAME=resolute\n",
+                lsb_release=poison,
+                sources_text="Types: deb\nURIs: http://keep.example/ubuntu/\n",
+            )
+            self.assertEqual(kept.returncode, 0, kept.stderr)
+            self.assertNotIn("::warning::", kept.stdout)
+            self.assertEqual(
+                (root / "kept" / "ubuntu.sources").read_text(encoding="utf-8"),
+                "Types: deb\nURIs: http://keep.example/ubuntu/\n",
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            fallback = self._run_ubuntu_sources_guard(
+                root / "fallback",
+                os_release="VERSION_ID=24.04\n",
+                lsb_release="#!/bin/sh\nprintf '%s\\n' jammy\n",
+                sources_text="",
+            )
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertEqual(
+                (root / "fallback" / "ubuntu.sources").read_text(encoding="utf-8"),
+                deb822.format(code="jammy"),
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            quoted = self._run_ubuntu_sources_guard(
+                root / "quoted",
+                os_release="VERSION_CODENAME='resolute'\n",
+                lsb_release=None,
+                sources_text=None,
+            )
+            self.assertEqual(quoted.returncode, 0, quoted.stderr)
+            self.assertIn("Suites: resolute resolute-updates", (root / "quoted" / "ubuntu.sources").read_text(encoding="utf-8"))
+
+        for label, os_release, lsb in (
+            ("empty-name", "VERSION_CODENAME=\n", None),
+            ("upper", "VERSION_CODENAME=Resolute\n", None),
+            ("inject", "VERSION_CODENAME=resolute;rm\n", None),
+            ("slash", "VERSION_CODENAME=../etc\n", None),
+            ("space", "VERSION_CODENAME=noble security\n", None),
+            ("lsb-upper", "VERSION_ID=26.04\n", "#!/bin/sh\nprintf '%s\\n' NOBLE\n"),
+            ("lsb-missing", None, None),
+        ):
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                failed = self._run_ubuntu_sources_guard(
+                    root / label,
+                    os_release=os_release,
+                    lsb_release=lsb,
+                    sources_text="",
+                )
+                self.assertNotEqual(failed.returncode, 0, label)
+                self.assertIn("not [a-z0-9-]+", failed.stderr)
+                self.assertEqual((root / label / "ubuntu.sources").read_text(encoding="utf-8"), "")
+                self.assertNotIn("::warning::", failed.stdout)
+
     def test_scoped_workflows_keep_their_checks_and_fail_closed(self) -> None:
         scoped = {
             "aravath-windows.yml": "aravath",

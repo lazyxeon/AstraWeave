@@ -33,6 +33,67 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
+        # Some ubuntu-26.04 runners (image 20261207.23.1) boot with a 0-byte
+        # /etc/apt/sources.list.d/ubuntu.sources (actions/runner-images#15501).
+        # apt-get update then sees only packages.microsoft.com. Rewrite the
+        # deb822 archive when the file is missing or empty. Remove this guard
+        # once that upstream issue closes.
+        # https://archive.ubuntu.com/ubuntu/ serves the release, updates,
+        # backports, and security pockets over TLS. Signed-By pins apt to
+        # /usr/share/keyrings/ubuntu-archive-keyring.gpg.
+        ubuntu_codename_field() {
+          local value="$1"
+          value="${value%"${value##*[![:space:]]}"}"
+          value="${value#"${value%%[![:space:]]*}"}"
+          case "$value" in
+            \"*\") value="${value#\"}"; value="${value%\"}" ;;
+            \'*\') value="${value#\'}"; value="${value%\'}" ;;
+          esac
+          value="${value%"${value##*[![:space:]]}"}"
+          value="${value#"${value%%[![:space:]]*}"}"
+          printf '%s' "$value"
+        }
+        sources="${UBUNTU_SOURCES_PATH:-/etc/apt/sources.list.d/ubuntu.sources}"
+        if [ ! -s "$sources" ]; then
+          os_release="${OS_RELEASE_PATH:-/etc/os-release}"
+          codename=""
+          if [ -r "$os_release" ]; then
+            line="$(sed -n 's/^VERSION_CODENAME=//p; t found; b; :found q' "$os_release")"
+            codename="$(ubuntu_codename_field "$line")"
+          fi
+          if [ -z "$codename" ] && command -v lsb_release >/dev/null 2>&1; then
+            line="$(lsb_release -cs 2>/dev/null || true)"
+            codename="$(ubuntu_codename_field "$line")"
+          fi
+          if [[ ! "$codename" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Ubuntu codename is empty or not [a-z0-9-]+. Refusing to rewrite /etc/apt/sources.list.d/ubuntu.sources." >&2
+            exit 1
+          fi
+          if [ ! -r /usr/share/keyrings/ubuntu-archive-keyring.gpg ]; then
+            echo "::error::Ubuntu archive keyring is not readable at /usr/share/keyrings/ubuntu-archive-keyring.gpg. Refusing to rewrite ubuntu.sources." >&2
+            exit 1
+          fi
+          echo "::warning::/etc/apt/sources.list.d/ubuntu.sources is missing or empty (actions/runner-images#15501). Rewriting the deb822 Ubuntu archive. Remove this guard once that issue closes."
+          tmp="$(mktemp)"
+          printf '%s\n' \
+            "Types: deb" \
+            "URIs: https://archive.ubuntu.com/ubuntu/" \
+            "Suites: ${codename} ${codename}-updates ${codename}-backports ${codename}-security" \
+            "Components: main restricted universe multiverse" \
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" \
+            > "$tmp"
+          sources_dir="$(dirname "$sources")"
+          if [ -w "$sources_dir" ] && { [ ! -e "$sources" ] || [ -w "$sources" ]; }; then
+            cp "$tmp" "$sources"
+          else
+            sudo cp "$tmp" "$sources"
+          fi
+          rm -f "$tmp"
+          if [ ! -s "$sources" ]; then
+            echo "::error::ubuntu.sources is still empty after the rewrite." >&2
+            exit 1
+          fi
+        fi
         sudo apt-get update -q
         sudo apt-get install -y -q \
           build-essential pkg-config cmake ninja-build \
