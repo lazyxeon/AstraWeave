@@ -174,9 +174,13 @@ const DRAIN_READ_CAP: u32 = 8192;
 /// more than ten times in 100 ms.
 const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Header reads before [`read_http_request_from`] panics. Eight 1024-byte reads
-/// cover the 8192-byte header cap. A spin hits this and fails the test.
-const HEADER_READ_CAP: u32 = 32;
+/// Backstop on header `read` calls in [`read_http_request_from`].
+///
+/// A header with no terminator returns once the buffer reaches 8192 bytes.
+/// That length check runs before this panic. 8193 is above 8192 one-byte
+/// reads, so the byte return is what stops a short read. A header under 8192
+/// bytes, including one delivered a byte at a time, does not panic here.
+const HEADER_READ_CAP: u32 = 8193;
 
 /// Iterations of [`wait_until_peek`] before it panics. A `PEEK_WAIT` poll stays
 /// under this for a short wait. A tight spin does not.
@@ -333,15 +337,22 @@ fn content_length(headers: &[u8]) -> Option<usize> {
     None
 }
 
-fn discard<R: std::io::Read>(reader: &mut R, mut remaining: usize) {
+/// Pull `remaining` bytes. The count stops at the first empty or failed read,
+/// so a stalled body does not look like a finished `Content-Length`.
+fn discard<R: std::io::Read>(reader: &mut R, mut remaining: usize) -> usize {
     let mut tmp = [0u8; READ_CHUNK];
+    let mut got = 0usize;
     while remaining > 0 {
         let want = remaining.min(tmp.len());
         match read_once(reader, &mut tmp[..want]) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => remaining -= n,
+            Ok(0) | Err(_) => return got,
+            Ok(n) => {
+                remaining -= n;
+                got += n;
+            }
         }
     }
+    got
 }
 
 /// Read the request headers and, when `Content-Length` is present, that many body bytes.
@@ -351,13 +362,20 @@ fn discard<R: std::io::Read>(reader: &mut R, mut remaining: usize) {
 /// response. Mocks call this before writing a status line. POST bodies from
 /// this harness are sent with reqwest `.json()`, which sets `Content-Length`.
 /// Health-check modes send GET and no body. A request with no `Content-Length`
-/// returns here; this function does not keep reading to find a body.
-fn read_http_request(sock: &mut std::net::TcpStream) {
-    let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
-    read_http_request_from(sock);
+/// returns 0; this function does not keep reading to find a body.
+///
+/// The count is the header length plus the declared body when both were fully
+/// read and a following read sees no queued byte. A short header, a stalled
+/// body, or a byte still sitting in the socket is 0.
+fn read_http_request(sock: &mut std::net::TcpStream) -> usize {
+    drain_request(sock, None)
 }
 
-fn read_http_request_from<R: std::io::Read>(reader: &mut R) {
+/// Header length plus `Content-Length` when that whole request was read.
+///
+/// A missing length, a header that hits the 8192-byte return, or a body that
+/// stops early is 0. This does not look at bytes still queued on a socket.
+fn read_http_request_from<R: std::io::Read>(reader: &mut R) -> usize {
     let mut buf = Vec::new();
     let mut tmp = [0u8; READ_CHUNK];
     let mut reads = 0u32;
@@ -366,24 +384,63 @@ fn read_http_request_from<R: std::io::Read>(reader: &mut R) {
             break end;
         }
         if buf.len() >= 8192 {
-            return;
+            return 0;
         }
         reads += 1;
         if reads > HEADER_READ_CAP {
             panic!("header read exceeded {HEADER_READ_CAP} reads");
         }
         match read_once(reader, &mut tmp) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return 0,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
         }
     };
     let Some(len) = content_length(&buf[..header_end]) else {
-        return;
+        return 0;
     };
     let already = buf.len().saturating_sub(header_end);
-    if already < len {
-        discard(reader, len - already);
+    let have = already.min(len);
+    if have < len && discard(reader, len - have) != len - have {
+        return 0;
     }
+    header_end.saturating_add(len)
+}
+
+/// True when a non-blocking `peek` sees one or more bytes.
+///
+/// `Ok(0)`, `WouldBlock`, and `TimedOut` are an empty queue. The byte stays
+/// in the socket. Blocking mode is restored before this returns.
+fn queued_request_byte(sock: &mut std::net::TcpStream) -> bool {
+    let _ = sock.set_read_timeout(Some(PEEK_WAIT));
+    sock.set_nonblocking(true).expect("nonblocking");
+    let mut one = [0u8; 1];
+    let queued = matches!(sock.peek(&mut one), Ok(n) if n > 0);
+    let _ = sock.set_nonblocking(false);
+    queued
+}
+
+/// Drain one request. `flag` becomes 1 only after the read loop has the full
+/// header and `Content-Length` body and [`queued_request_byte`] is false.
+///
+/// [`note_drained`] passes the flag in. A store that runs without this read
+/// is not this path: deleting the read leaves the flag at 0.
+fn drain_request(
+    sock: &mut std::net::TcpStream,
+    flag: Option<&std::sync::atomic::AtomicUsize>,
+) -> usize {
+    let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
+    let drained = read_http_request_from(sock);
+    let still_queued = drained > 0 && queued_request_byte(sock);
+    // `queued_request_byte` shortens the socket timeout to `PEEK_WAIT`.
+    // `read_http_request_sets_the_socket_read_timeout` requires this cap.
+    let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
+    if drained == 0 || still_queued {
+        return 0;
+    }
+    if let Some(flag) = flag {
+        flag.store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    drained
 }
 
 /// `TcpStream::set_linger` is unstable on 1.89, so this does not set
@@ -596,9 +653,13 @@ fn bind_server_state(
     server.parked = parked;
 }
 
+/// Record a finished drain on `flag`.
+///
+/// The store is inside [`drain_request`], after the read that sees no queued
+/// byte. Deleting this call leaves the flag at 0, and
+/// `mocked_requests_are_drained_before_the_reply` stops in [`wait_counter`].
 fn note_drained(flag: &std::sync::atomic::AtomicUsize, sock: &mut std::net::TcpStream) {
-    read_http_request(sock);
-    flag.store(1, std::sync::atomic::Ordering::SeqCst);
+    drain_request(sock, Some(flag));
 }
 
 fn park_listener(shutdown: &std::sync::mpsc::Receiver<()>, parked: &std::sync::mpsc::Sender<()>) {
@@ -1136,13 +1197,14 @@ fn read_http_request_returns_when_the_declared_body_stalls() {
             timeouts: 0,
             delivered: 0,
         };
-        read_http_request_from(&mut reader);
-        let _ = tx.send(reader.timeouts);
+        let drained = read_http_request_from(&mut reader);
+        let _ = tx.send((reader.timeouts, drained));
     });
     match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-        Ok(timeouts) => {
+        Ok((timeouts, drained)) => {
             worker.join().expect("stalled read");
             assert_eq!(timeouts, 1, "stalled body was not one timed-out read");
+            assert_eq!(drained, 0, "a stalled body counted as drained");
         }
         Err(_) => panic!("read_http_request did not return within 1s"),
     }
@@ -1160,6 +1222,62 @@ fn read_http_request_stops_at_the_header_cap() {
         !still_buffered,
         "bytes were still in the socket after the 8192 cap"
     );
+}
+
+/// One `read` returns one byte, then `Ok(0)` once `data` is exhausted.
+struct OneByteReader {
+    data: Vec<u8>,
+    pos: usize,
+    reads: u32,
+}
+
+impl std::io::Read for OneByteReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads += 1;
+        if self.pos >= self.data.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        buf[0] = self.data[self.pos];
+        self.pos += 1;
+        Ok(1)
+    }
+}
+
+#[test]
+fn one_byte_header_reads_reach_the_terminator() {
+    // 63 bytes is past the old 32-read panic and under the 8192-byte return.
+    let header = EMPTY_POST;
+    assert_eq!(header.len(), 63);
+    let mut reader = OneByteReader {
+        data: header.to_vec(),
+        pos: 0,
+        reads: 0,
+    };
+    let drained = read_http_request_from(&mut reader);
+    assert_eq!(drained, header.len());
+    assert_eq!(reader.pos, header.len());
+    assert_eq!(reader.reads as usize, header.len());
+    assert!(
+        reader.reads > 32,
+        "this header no longer passes the old 32-read panic"
+    );
+    assert!(
+        reader.reads < HEADER_READ_CAP,
+        "the 63-byte header hit the read cap"
+    );
+}
+
+#[test]
+fn one_byte_reads_hit_the_byte_cap_before_the_read_cap() {
+    let mut reader = OneByteReader {
+        data: vec![b'h'; 9000],
+        pos: 0,
+        reads: 0,
+    };
+    assert_eq!(read_http_request_from(&mut reader), 0);
+    assert_eq!(reader.pos, 8192);
+    assert_eq!(reader.reads, 8192);
+    assert!(reader.reads < HEADER_READ_CAP);
 }
 
 fn request_with_body(body_len: usize, sent: usize) -> Vec<u8> {
@@ -1589,6 +1707,14 @@ fn slow_chunks_longer_than_the_timeout_are_kept() {
         "slow stream failed after {:?}: {stdout} {stderr}",
         elapsed
     );
+    assert!(
+        elapsed > std::time::Duration::from_secs(2),
+        "stream finished inside the idle timeout ({elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "stream passed the 8s kill ({elapsed:?})"
+    );
     for i in 0..60 {
         assert!(
             stdout.contains(&format!("n{i:02}")),
@@ -1610,6 +1736,14 @@ fn slow_chunks_longer_than_the_timeout_are_kept() {
         out.status.success(),
         "qwen stream failed after {:?}: {stdout} {stderr}",
         elapsed
+    );
+    assert!(
+        elapsed > std::time::Duration::from_secs(2),
+        "qwen stream finished inside the idle timeout ({elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "qwen stream passed the 8s kill ({elapsed:?})"
     );
     for i in 0..60 {
         assert!(
@@ -2455,7 +2589,7 @@ fn withheld_error_body_ends_at_the_lifetime() {
         ("qwen-think", "HTTP/1.1 200 OK", false),
     ] {
         let server = serve_withheld_body(status_line, first_not_found);
-        let (_elapsed, out) = run_until(
+        let (elapsed, out) = run_until(
             mode,
             server.addr(),
             "20",
@@ -2467,6 +2601,14 @@ fn withheld_error_body_ends_at_the_lifetime() {
         assert!(
             !out.status.success(),
             "{mode} first_not_found={first_not_found} succeeded: {stdout} {stderr}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "{mode} returned before the lifetime ({elapsed:?}): {stdout} {stderr}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{mode} waited out the idle timeout ({elapsed:?}): {stdout} {stderr}"
         );
         let msg = format!("{stdout} {stderr}");
         assert!(msg.contains("streaming lifetime deadline"), "{mode}: {msg}");
@@ -2487,7 +2629,7 @@ fn withheld_headers_end_at_the_lifetime() {
         ("qwen-stream", false),
     ] {
         let server = serve_no_headers(first_not_found);
-        let (_elapsed, out) = run_until(
+        let (elapsed, out) = run_until(
             mode,
             server.addr(),
             "20",
@@ -2499,6 +2641,14 @@ fn withheld_headers_end_at_the_lifetime() {
         assert!(
             !out.status.success(),
             "{mode} first_not_found={first_not_found} succeeded: {stdout} {stderr}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "{mode} returned before the lifetime ({elapsed:?}): {stdout} {stderr}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{mode} waited out the idle timeout ({elapsed:?}): {stdout} {stderr}"
         );
         let msg = format!("{stdout} {stderr}");
         assert!(msg.contains("streaming lifetime deadline"), "{mode}: {msg}");
@@ -3737,7 +3887,7 @@ fn probe_constants_match_their_values() {
     assert_eq!(MOCK_READ_TIMEOUT, std::time::Duration::from_secs(2));
     assert_eq!(MOCK_JOIN_BOUND, std::time::Duration::from_secs(6));
     assert_eq!(WAIT_POLL, std::time::Duration::from_millis(20));
-    assert_eq!(HEADER_READ_CAP, 32);
+    assert_eq!(HEADER_READ_CAP, 8193);
     assert_eq!(PEEK_SPIN_CAP, 128);
     assert_eq!(QUEUED_TURN_CAP, 64);
     assert_spec(HANG_SPECS, 0, "sleep", &["5"]);
@@ -3991,6 +4141,29 @@ fn wait_parked(server: &MockServer) {
         .expect("park channel")
         .recv_timeout(MOCK_JOIN_BOUND)
         .expect("listener did not stay up");
+}
+
+#[test]
+fn note_drained_sets_the_flag_only_after_the_request_is_gone() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    use std::io::Write;
+    client.write_all(EMPTY_POST).expect("request");
+    client.flush().expect("flush");
+    let (mut sock, _) = listener.accept().expect("accept");
+    let flag = std::sync::atomic::AtomicUsize::new(0);
+    note_drained(&flag, &mut sock);
+    assert_eq!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a finished request did not set the drain flag"
+    );
+    assert!(
+        !unread_byte(&mut sock),
+        "the flag was set while request bytes were still queued"
+    );
+    drop(client);
 }
 
 #[test]
