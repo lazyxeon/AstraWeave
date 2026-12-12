@@ -9056,5 +9056,12 @@ jobs:
             "test_sccache_pin_scan_reads_workflows_under_root"
         ).test_sccache_pin_scan_reads_workflows_under_root()
 
+    def test_rust_ci_setup_rewrites_empty_ubuntu_sources(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_rust_ci_setup_rewrites_empty_ubuntu_sources"
+        ).test_rust_ci_setup_rewrites_empty_ubuntu_sources()
+
 if __name__ == "__main__":
     unittest.main()
