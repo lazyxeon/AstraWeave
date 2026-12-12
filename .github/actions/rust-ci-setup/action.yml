@@ -82,11 +82,17 @@ runs:
             "Components: main restricted universe multiverse" \
             "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" \
             > "$tmp"
+          # mktemp is mode 600. cp of a new file keeps that mode, and apt's
+          # _apt user must be able to read the source. The 0-byte image file
+          # is already 644; chmod covers the missing-file path too.
+          chmod 644 "$tmp"
           sources_dir="$(dirname "$sources")"
           if [ -w "$sources_dir" ] && { [ ! -e "$sources" ] || [ -w "$sources" ]; }; then
             cp "$tmp" "$sources"
+            chmod 644 "$sources"
           else
             sudo cp "$tmp" "$sources"
+            sudo chmod 644 "$sources"
           fi
           rm -f "$tmp"
           if [ ! -s "$sources" ]; then

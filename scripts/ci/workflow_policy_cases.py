@@ -3337,7 +3337,7 @@ class WorkflowPolicyTest(unittest.TestCase):
     def _guard_tool_path(self, root: Path, lsb_release: str | None) -> str:
         bindir = root / "bin"
         bindir.mkdir()
-        for name in ("sed", "mktemp", "cp", "rm", "dirname"):
+        for name in ("sed", "mktemp", "cp", "rm", "dirname", "chmod"):
             source = shutil.which(name)
             self.assertIsNotNone(source, name)
             os.symlink(source, bindir / name)
@@ -3416,10 +3416,9 @@ class WorkflowPolicyTest(unittest.TestCase):
                 sources_text=None,
             )
             self.assertEqual(missing.returncode, 0, missing.stderr)
-            self.assertEqual(
-                (root / "missing" / "ubuntu.sources").read_text(encoding="utf-8"),
-                deb822.format(code="noble"),
-            )
+            written = root / "missing" / "ubuntu.sources"
+            self.assertEqual(written.read_text(encoding="utf-8"), deb822.format(code="noble"))
+            self.assertEqual(written.stat().st_mode & 0o777, 0o644)
 
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
