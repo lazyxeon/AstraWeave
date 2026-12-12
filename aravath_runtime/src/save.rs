@@ -498,7 +498,10 @@ fn decode_edits(text: &str) -> Result<Vec<VoxelEdit>> {
             .context("edit material")?
             .parse()
             .context("edit material")?;
-        if x.abs() > MAX_EDIT_COORD || y.abs() > MAX_EDIT_COORD || z.abs() > MAX_EDIT_COORD {
+        if x.unsigned_abs() > MAX_EDIT_COORD as u32
+            || y.unsigned_abs() > MAX_EDIT_COORD as u32
+            || z.unsigned_abs() > MAX_EDIT_COORD as u32
+        {
             bail!("edit coordinate is outside the island");
         }
         if !density.is_finite() || density.abs() > 100.0 {
@@ -613,6 +616,51 @@ mod tests {
                 .to_bits(),
             0.5f32.to_bits()
         );
+    }
+
+    #[test]
+    fn decode_edits_rejects_i32_extremes_and_keeps_the_coord_bound() {
+        fn row(x: i32, y: i32, z: i32) -> String {
+            format!("{x}:{y}:{z}:1:1")
+        }
+
+        for (x, y, z) in [
+            (i32::MIN, 0, 0),
+            (0, i32::MIN, 0),
+            (0, 0, i32::MIN),
+            (i32::MAX, 0, 0),
+            (0, i32::MAX, 0),
+            (0, 0, i32::MAX),
+        ] {
+            let err = decode_edits(&row(x, y, z)).unwrap_err();
+            assert!(err.to_string().contains("coordinate"), "{x},{y},{z}: {err}");
+        }
+
+        let limit = MAX_EDIT_COORD;
+        for (x, y, z) in [
+            (limit, 0, 0),
+            (0, limit, 0),
+            (0, 0, limit),
+            (-limit, 0, 0),
+            (0, -limit, 0),
+            (0, 0, -limit),
+        ] {
+            let edits = decode_edits(&row(x, y, z)).unwrap();
+            assert_eq!((edits[0].x, edits[0].y, edits[0].z), (x, y, z));
+        }
+
+        let over = limit + 1;
+        for (x, y, z) in [
+            (over, 0, 0),
+            (0, over, 0),
+            (0, 0, over),
+            (-over, 0, 0),
+            (0, -over, 0),
+            (0, 0, -over),
+        ] {
+            let err = decode_edits(&row(x, y, z)).unwrap_err();
+            assert!(err.to_string().contains("coordinate"), "{x},{y},{z}: {err}");
+        }
     }
 
     #[test]

@@ -1,0 +1,26 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build-and-deploy:
+    name: Build and Deploy Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Copy
+        run: |
+          shopt -s expand_aliases
+          alias a=b
+          alias b=c
+          alias c=d
+          alias d=e
+          alias e=f
+          alias f=g
+          alias g=h
+          alias h=i
+          alias i=j
+          alias j='cp -r docs/archive/benchmark_dashboard docs/book/dashboard/benchmark_dashboard'
+          a
