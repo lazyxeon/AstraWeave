@@ -3314,6 +3314,10 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("actions/runner-images#15501", linux)
         self.assertIn("https://archive.ubuntu.com/ubuntu/", linux)
         self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", linux)
+        self.assertIn(
+            'keyring="${UBUNTU_KEYRING_PATH:-/usr/share/keyrings/ubuntu-archive-keyring.gpg}"',
+            linux,
+        )
         self.assertIn("^[a-z0-9-]+$", linux)
         run = linux.split("run: |", 1)[1]
         lines: list[str] = []
@@ -3354,6 +3358,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         os_release: str | None,
         lsb_release: str | None,
         sources_text: str | None,
+        keyring: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         root.mkdir(parents=True, exist_ok=True)
         sources = root / "ubuntu.sources"
@@ -3362,6 +3367,9 @@ class WorkflowPolicyTest(unittest.TestCase):
         os_path = root / "os-release"
         if os_release is not None:
             os_path.write_text(os_release, encoding="utf-8")
+        keyring_path = root / "ubuntu-archive-keyring.gpg"
+        if keyring:
+            keyring_path.write_bytes(b"test-keyring")
         script = root / "guard.sh"
         script.write_text(self._linux_apt_script(), encoding="utf-8")
         bash = shutil.which("bash")
@@ -3369,6 +3377,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         env = os.environ.copy()
         env["PATH"] = self._guard_tool_path(root, lsb_release)
         env["UBUNTU_SOURCES_PATH"] = str(sources)
+        env["UBUNTU_KEYRING_PATH"] = str(keyring_path)
         if os_release is None:
             env["OS_RELEASE_PATH"] = str(root / "missing-os-release")
         else:
@@ -3459,6 +3468,21 @@ class WorkflowPolicyTest(unittest.TestCase):
             )
             self.assertEqual(quoted.returncode, 0, quoted.stderr)
             self.assertIn("Suites: resolute resolute-updates", (root / "quoted" / "ubuntu.sources").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            missing_keyring = self._run_ubuntu_sources_guard(
+                root / "no-keyring",
+                os_release="VERSION_CODENAME=noble\n",
+                lsb_release=None,
+                sources_text="",
+                keyring=False,
+            )
+            self.assertNotEqual(missing_keyring.returncode, 0)
+            self.assertIn("not readable", missing_keyring.stderr)
+            self.assertIn("/usr/share/keyrings/ubuntu-archive-keyring.gpg", missing_keyring.stderr)
+            self.assertEqual((root / "no-keyring" / "ubuntu.sources").read_text(encoding="utf-8"), "")
+            self.assertNotIn("::warning::", missing_keyring.stdout)
 
         for label, os_release, lsb in (
             ("empty-name", "VERSION_CODENAME=\n", None),

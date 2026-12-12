@@ -69,7 +69,10 @@ runs:
             echo "::error::Ubuntu codename is empty or not [a-z0-9-]+. Refusing to rewrite /etc/apt/sources.list.d/ubuntu.sources." >&2
             exit 1
           fi
-          if [ ! -r /usr/share/keyrings/ubuntu-archive-keyring.gpg ]; then
+          # UBUNTU_KEYRING_PATH is a test hook. The Signed-By line below stays
+          # the archive keyring path. An empty value uses that path too.
+          keyring="${UBUNTU_KEYRING_PATH:-/usr/share/keyrings/ubuntu-archive-keyring.gpg}"
+          if [ ! -r "$keyring" ]; then
             echo "::error::Ubuntu archive keyring is not readable at /usr/share/keyrings/ubuntu-archive-keyring.gpg. Refusing to rewrite ubuntu.sources." >&2
             exit 1
           fi
