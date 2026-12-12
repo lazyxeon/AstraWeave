@@ -2690,7 +2690,7 @@ fn serve_late_headers() -> MockServer {
 fn late_headers_fail_cleanly() {
     for mode in ["complete", "qwen-stream"] {
         let server = serve_late_headers();
-        let (_elapsed, out) = run_until(
+        let (elapsed, out) = run_until(
             mode,
             server.addr(),
             "10",
@@ -2702,6 +2702,14 @@ fn late_headers_fail_cleanly() {
         assert!(
             !out.status.success(),
             "{mode} accepted late headers: {stdout} {stderr}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "{mode} returned before the lifetime ({elapsed:?}): {stdout} {stderr}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{mode} waited out the idle timeout ({elapsed:?}): {stdout} {stderr}"
         );
         assert!(
             !stdout.contains("late-token"),
@@ -2716,7 +2724,7 @@ fn late_headers_fail_cleanly() {
 #[test]
 fn lifetime_after_a_token_returns_the_token() {
     let server = serve_slow_chunks(1, Some(1));
-    let (_elapsed, out) = run_until(
+    let (elapsed, out) = run_until(
         "complete",
         server.addr(),
         "10",
@@ -2728,6 +2736,14 @@ fn lifetime_after_a_token_returns_the_token() {
     assert!(
         out.status.success(),
         "token before the lifetime was dropped: {stdout} {stderr}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "returned before the lifetime ({elapsed:?}): {stdout} {stderr}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "waited out the idle timeout ({elapsed:?}): {stdout} {stderr}"
     );
     assert!(
         stdout.contains("n00"),
@@ -4162,6 +4178,38 @@ fn note_drained_sets_the_flag_only_after_the_request_is_gone() {
     assert!(
         !unread_byte(&mut sock),
         "the flag was set while request bytes were still queued"
+    );
+    drop(client);
+}
+
+#[test]
+fn note_drained_stays_clear_when_bytes_follow_content_length() {
+    // Bytes past `Content-Length` that fit in the header read are dropped
+    // with that buffer. A tail longer than `READ_CHUNK` stays in the socket.
+    // `still_queued` must leave the flag at 0. Forcing it false sets the flag.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    let mut request = EMPTY_POST.to_vec();
+    request.extend(std::iter::repeat_n(b'x', READ_CHUNK));
+    assert!(
+        request.len() > READ_CHUNK,
+        "the tail fits in the header read"
+    );
+    use std::io::Write;
+    client.write_all(&request).expect("request");
+    client.flush().expect("flush");
+    let (mut sock, _) = listener.accept().expect("accept");
+    let flag = std::sync::atomic::AtomicUsize::new(0);
+    note_drained(&flag, &mut sock);
+    assert_eq!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "trailing bytes after Content-Length set the drain flag"
+    );
+    assert!(
+        unread_byte(&mut sock),
+        "the tail after Content-Length was not still queued"
     );
     drop(client);
 }
