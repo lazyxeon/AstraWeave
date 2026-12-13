@@ -3948,7 +3948,7 @@ fn probe_constants_match_their_values() {
 #[test]
 fn hang_command_exits_within_six_seconds() {
     let mut child = ReapedChild::spawn(&mut hang_command());
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let pid = child.child.as_ref().expect("child").id();
         let stdout = std::fs::read_link(format!("/proc/{pid}/fd/1")).expect("stdout fd");
