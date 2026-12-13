@@ -9063,5 +9063,12 @@ jobs:
             "test_rust_ci_setup_rewrites_empty_ubuntu_sources"
         ).test_rust_ci_setup_rewrites_empty_ubuntu_sources()
 
+    def test_toolchain_disables_microsoft_apt_source(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_toolchain_disables_microsoft_apt_source"
+        ).test_toolchain_disables_microsoft_apt_source()
+
 if __name__ == "__main__":
     unittest.main()

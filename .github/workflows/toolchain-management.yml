@@ -96,6 +96,9 @@ jobs:
       - name: Install system dependencies (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
         run: |
+          # #859: packages.microsoft.com 403s on ubuntu-26.04. Disable that
+          # source first. The script no-ops when the file is absent.
+          bash .github/scripts/disable-microsoft-apt-source.sh
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config cmake ninja-build \
@@ -243,6 +246,9 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          # #859: packages.microsoft.com 403s on ubuntu-26.04. Disable that
+          # source first. The script no-ops when the file is absent.
+          bash .github/scripts/disable-microsoft-apt-source.sh
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config cmake ninja-build \
@@ -282,6 +288,9 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          # #859: packages.microsoft.com 403s on ubuntu-26.04. Disable that
+          # source first. The script no-ops when the file is absent.
+          bash .github/scripts/disable-microsoft-apt-source.sh
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config cmake ninja-build \

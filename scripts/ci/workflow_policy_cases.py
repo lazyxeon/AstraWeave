@@ -3506,6 +3506,167 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertEqual((root / label / "ubuntu.sources").read_text(encoding="utf-8"), "")
                 self.assertNotIn("::warning::", failed.stdout)
 
+    def _run_disable_microsoft_apt(
+        self,
+        root: Path,
+        *,
+        sudo_body: str,
+    ) -> subprocess.CompletedProcess[str]:
+        root.mkdir(parents=True, exist_ok=True)
+        bindir = root / "bin"
+        bindir.mkdir(exist_ok=True)
+        sudo = bindir / "sudo"
+        sudo.write_text(sudo_body, encoding="utf-8")
+        sudo.chmod(0o755)
+        script = ROOT / ".github" / "scripts" / "disable-microsoft-apt-source.sh"
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        env["APT_ROOT"] = str(root / "apt")
+        return subprocess.run(
+            [bash, str(script)],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_toolchain_disables_microsoft_apt_source(self) -> None:
+        workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
+        script_path = ROOT / ".github" / "scripts" / "disable-microsoft-apt-source.sh"
+        script = script_path.read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn('apt_root="${APT_ROOT:-/etc/apt}"', script)
+        self.assertIn("sudo grep -q", script)
+        self.assertIn("sudo mv", script)
+        for line in script.splitlines():
+            code = line.split("#", 1)[0]
+            self.assertNotIn("apt-get", code)
+            self.assertNotIn("|| true", code)
+        call = "bash .github/scripts/disable-microsoft-apt-source.sh"
+        validation, rest = workflow.split("\n  msrv-check:", 1)
+        msrv, rest = rest.split("\n  performance-benchmarking:", 1)
+        perf, report = rest.split("\n  toolchain-report:", 1)
+        for name, text in (
+            ("toolchain-validation", validation),
+            ("msrv-check", msrv),
+            ("performance-benchmarking", perf),
+        ):
+            self.assertEqual(text.count(call), 1, name)
+            lines = text.splitlines()
+            idx = next(i for i, line in enumerate(lines) if line.strip() == call)
+            self.assertEqual(lines[idx + 1].strip(), "sudo apt-get update", name)
+        self.assertNotIn(call, report)
+        for line in workflow.splitlines():
+            if "apt-get" in line and "update" in line:
+                self.assertEqual(line.strip(), "sudo apt-get update")
+                self.assertNotIn("||", line)
+
+        forbid = "#!/bin/sh\necho 'sudo should not run' >&2\nexit 97\n"
+        allow = "#!/bin/sh\nset -eu\nexec \"$@\"\n"
+        prod = (
+            "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] "
+            "https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        ubuntu = (
+            "Types: deb\n"
+            "URIs: https://archive.ubuntu.com/ubuntu/\n"
+            "Suites: resolute resolute-updates resolute-security\n"
+            "Components: main universe\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        deb822 = (
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        mixed = ubuntu + "\n" + deb822
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apt = root / "apt"
+            listed = apt / "sources.list.d"
+            listed.mkdir(parents=True)
+            (apt / "sources.list").write_text(prod, encoding="utf-8")
+            (listed / "microsoft-prod.list").write_text(prod, encoding="utf-8")
+            (listed / "microsoft-prod.sources").write_text(deb822, encoding="utf-8")
+            (listed / "ubuntu.sources").write_text(ubuntu, encoding="utf-8")
+            (listed / "google-chrome.list").write_text(
+                "deb https://dl.google.com/linux/chrome/deb stable main\n",
+                encoding="utf-8",
+            )
+            (listed / "old-microsoft.list.disabled").write_text(
+                "keep-disabled\n", encoding="utf-8"
+            )
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertFalse((apt / "sources.list").exists())
+            self.assertEqual((apt / "sources.list.disabled").read_text(encoding="utf-8"), prod)
+            self.assertFalse((listed / "microsoft-prod.list").exists())
+            self.assertEqual(
+                (listed / "microsoft-prod.list.disabled").read_text(encoding="utf-8"),
+                prod,
+            )
+            self.assertFalse((listed / "microsoft-prod.sources").exists())
+            self.assertEqual(
+                (listed / "microsoft-prod.sources.disabled").read_text(encoding="utf-8"),
+                deb822,
+            )
+            self.assertEqual((listed / "ubuntu.sources").read_text(encoding="utf-8"), ubuntu)
+            self.assertTrue((listed / "google-chrome.list").is_file())
+            self.assertIn("packages.microsoft.com", ran.stdout)
+            self.assertNotIn("sudo should not run", ran.stderr)
+            again = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertFalse((listed / "microsoft-prod.list.disabled.disabled").exists())
+            self.assertEqual(
+                (listed / "microsoft-prod.list.disabled").read_text(encoding="utf-8"),
+                prod,
+            )
+            self.assertEqual(
+                (listed / "old-microsoft.list.disabled").read_text(encoding="utf-8"),
+                "keep-disabled\n",
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "apt").mkdir()
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "")
+            self.assertEqual(list((root / "apt").iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apt = root / "apt" / "sources.list.d"
+            apt.mkdir(parents=True)
+            kept = apt / "ubuntu.sources"
+            kept.write_text(mixed, encoding="utf-8")
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertNotEqual(ran.returncode, 0)
+            self.assertIn("mixes packages.microsoft.com", ran.stderr)
+            self.assertIn("Refusing to disable", ran.stderr)
+            self.assertEqual(kept.read_text(encoding="utf-8"), mixed)
+            self.assertFalse(kept.with_name("ubuntu.sources.disabled").exists())
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            listed = root / "apt" / "sources.list.d"
+            listed.mkdir(parents=True)
+            src = listed / "microsoft-prod.list"
+            src.write_text(prod, encoding="utf-8")
+            src.chmod(0o444)
+            blocked = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(blocked.returncode, 97, blocked.stderr)
+            self.assertTrue(src.is_file())
+            moved = self._run_disable_microsoft_apt(root, sudo_body=allow)
+            self.assertEqual(moved.returncode, 0, moved.stderr)
+            self.assertFalse(src.exists())
+            self.assertEqual(src.with_name(src.name + ".disabled").read_text(encoding="utf-8"), prod)
+
     def test_scoped_workflows_keep_their_checks_and_fail_closed(self) -> None:
         scoped = {
             "aravath-windows.yml": "aravath",
