@@ -3552,28 +3552,42 @@ class WorkflowPolicyTest(unittest.TestCase):
         for path in (root, apt, apt / "sources.list.d", bindir):
             if path.is_dir():
                 path.chmod(path.stat().st_mode | 0o005)
-        script = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        source = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
         bash = shutil.which("bash")
         self.assertIsNotNone(bash)
-        path = os.pathsep.join((str(bindir), "/usr/bin", "/bin"))
-        env_cmd = [
-            "/usr/bin/env",
-            f"APT_ROOT={apt}",
-            f"PATH={path}",
-            bash,
-            str(script),
-        ]
-        if os.geteuid() == 0:
-            launcher = ["/usr/sbin/runuser", "-u", "nobody", "--", *env_cmd]
-        else:
-            launcher = ["/usr/bin/sudo", "-n", "-u", "nobody", "--", *env_cmd]
-        return subprocess.run(
-            launcher,
-            cwd=root,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        # A mode 0750 ancestor of the checkout is not searchable by nobody
+        # (Gate job 151272607602, bash exit 126). Copy into a fresh directory
+        # nobody can traverse. Do not chmod the checkout or the home directory.
+        with tempfile.TemporaryDirectory(prefix="aw-apt-nobody-") as raw_copy:
+            copy_dir = Path(raw_copy)
+            copy_dir.chmod(0o755)
+            script = copy_dir / source.name
+            shutil.copyfile(source, script)
+            script.chmod(0o755)
+            self.assertEqual(copy_dir.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(script.stat().st_mode & 0o777, 0o755)
+            self.assertNotEqual(script.resolve(), source.resolve())
+            path = os.pathsep.join((str(bindir), "/usr/bin", "/bin"))
+            env_cmd = [
+                "/usr/bin/env",
+                f"APT_ROOT={apt}",
+                f"PATH={path}",
+                bash,
+                str(script),
+            ]
+            if os.geteuid() == 0:
+                launcher = ["/usr/sbin/runuser", "-u", "nobody", "--", *env_cmd]
+            else:
+                launcher = ["/usr/bin/sudo", "-n", "-u", "nobody", "--", *env_cmd]
+            result = subprocess.run(
+                launcher,
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        self.assertFalse(copy_dir.exists())
+        return result
 
     def test_toolchain_disables_microsoft_apt_source(self) -> None:
         workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
