@@ -3506,19 +3506,23 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertEqual((root / label / "ubuntu.sources").read_text(encoding="utf-8"), "")
                 self.assertNotIn("::warning::", failed.stdout)
 
-    def _run_disable_microsoft_apt(
-        self,
-        root: Path,
-        *,
-        sudo_body: str,
-    ) -> subprocess.CompletedProcess[str]:
+    def _install_fake_sudo(self, root: Path, sudo_body: str) -> Path:
         root.mkdir(parents=True, exist_ok=True)
         bindir = root / "bin"
         bindir.mkdir(exist_ok=True)
         sudo = bindir / "sudo"
         sudo.write_text(sudo_body, encoding="utf-8")
         sudo.chmod(0o755)
-        script = ROOT / ".github" / "scripts" / "disable-microsoft-apt-source.sh"
+        return bindir
+
+    def _run_disable_microsoft_apt(
+        self,
+        root: Path,
+        *,
+        sudo_body: str,
+    ) -> subprocess.CompletedProcess[str]:
+        bindir = self._install_fake_sudo(root, sudo_body)
+        script = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
         bash = shutil.which("bash")
         self.assertIsNotNone(bash)
         env = os.environ.copy()
@@ -3533,9 +3537,47 @@ class WorkflowPolicyTest(unittest.TestCase):
             check=False,
         )
 
+    def _run_disable_microsoft_apt_as_nobody(
+        self,
+        root: Path,
+        *,
+        sudo_body: str,
+    ) -> subprocess.CompletedProcess[str]:
+        # Root's access(W_OK) ignores mode 0444, so a chmod cannot force the
+        # sudo branch for every caller. Drop to nobody, which cannot write a
+        # 0755 directory owned by the caller. The launcher is an absolute
+        # path so the fake sudo on PATH is the one the script invokes.
+        bindir = self._install_fake_sudo(root, sudo_body)
+        apt = root / "apt"
+        for path in (root, apt, apt / "sources.list.d", bindir):
+            if path.is_dir():
+                path.chmod(path.stat().st_mode | 0o005)
+        script = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        path = os.pathsep.join((str(bindir), "/usr/bin", "/bin"))
+        env_cmd = [
+            "/usr/bin/env",
+            f"APT_ROOT={apt}",
+            f"PATH={path}",
+            bash,
+            str(script),
+        ]
+        if os.geteuid() == 0:
+            launcher = ["/usr/sbin/runuser", "-u", "nobody", "--", *env_cmd]
+        else:
+            launcher = ["/usr/bin/sudo", "-n", "-u", "nobody", "--", *env_cmd]
+        return subprocess.run(
+            launcher,
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
     def test_toolchain_disables_microsoft_apt_source(self) -> None:
         workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
-        script_path = ROOT / ".github" / "scripts" / "disable-microsoft-apt-source.sh"
+        script_path = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
         script = script_path.read_text(encoding="utf-8")
         self.assertIn("set -euo pipefail", script)
         self.assertIn('apt_root="${APT_ROOT:-/etc/apt}"', script)
@@ -3545,7 +3587,7 @@ class WorkflowPolicyTest(unittest.TestCase):
             code = line.split("#", 1)[0]
             self.assertNotIn("apt-get", code)
             self.assertNotIn("|| true", code)
-        call = "bash .github/scripts/disable-microsoft-apt-source.sh"
+        call = "bash scripts/ci/disable-microsoft-apt-source.sh"
         validation, rest = workflow.split("\n  msrv-check:", 1)
         msrv, rest = rest.split("\n  performance-benchmarking:", 1)
         perf, report = rest.split("\n  toolchain-report:", 1)
@@ -3565,7 +3607,6 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertNotIn("||", line)
 
         forbid = "#!/bin/sh\necho 'sudo should not run' >&2\nexit 97\n"
-        allow = "#!/bin/sh\nset -eu\nexec \"$@\"\n"
         prod = (
             "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] "
             "https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
@@ -3658,14 +3699,23 @@ class WorkflowPolicyTest(unittest.TestCase):
             listed.mkdir(parents=True)
             src = listed / "microsoft-prod.list"
             src.write_text(prod, encoding="utf-8")
-            src.chmod(0o444)
-            blocked = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            expect_sudo = (
+                "#!/bin/sh\n"
+                "if [ \"$1\" = mv ] && [ \"$#\" -eq 3 ]; then\n"
+                "  case \"$3\" in\n"
+                "    \"$2.disabled\") echo 'sudo-mv' >&2; exit 97 ;;\n"
+                "  esac\n"
+                "fi\n"
+                "echo \"unexpected sudo: $*\" >&2\n"
+                "exit 96\n"
+            )
+            blocked = self._run_disable_microsoft_apt_as_nobody(
+                root, sudo_body=expect_sudo
+            )
             self.assertEqual(blocked.returncode, 97, blocked.stderr)
+            self.assertIn("sudo-mv", blocked.stderr)
             self.assertTrue(src.is_file())
-            moved = self._run_disable_microsoft_apt(root, sudo_body=allow)
-            self.assertEqual(moved.returncode, 0, moved.stderr)
-            self.assertFalse(src.exists())
-            self.assertEqual(src.with_name(src.name + ".disabled").read_text(encoding="utf-8"), prod)
+            self.assertFalse(src.with_name(src.name + ".disabled").exists())
 
     def test_scoped_workflows_keep_their_checks_and_fail_closed(self) -> None:
         scoped = {
