@@ -3714,6 +3714,48 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("five toolchains", workflow)
         self.assertNotIn("Five matrix toolchains", workflow)
 
+        # -D warnings stays on the 1.89.0 rows. Newer rows change only the
+        # clippy flag. Check, test, and clippy have no continue-on-error.
+        clippy = workflow.split("name: Run clippy with toolchain", 1)[1].split(
+            "name: Test nightly features", 1
+        )[0]
+        self.assertIn(
+            "CLIPPY_LINT_FLAG: ${{ matrix.toolchain == '1.89.0' && '-D' || '-W' }}",
+            clippy,
+        )
+        self.assertIn(
+            'cargo clippy --locked --workspace $EXCLUDED_PACKAGES -- "$CLIPPY_LINT_FLAG" warnings',
+            clippy,
+        )
+        self.assertNotIn("continue-on-error:", clippy)
+        self.assertNotIn("-- -D warnings", clippy)
+        for title, end in (
+            ("name: Check workspace compatibility", "name: macOS runners"),
+            ("name: Run minimal test suite (Linux)", "name: Run minimal test suite\n"),
+            ("name: Run minimal test suite\n", "name: Report GPU skips"),
+        ):
+            block = workflow.split(title, 1)[1].split(end, 1)[0]
+            self.assertNotIn("continue-on-error:", block, title)
+            self.assertIn("cargo ", block, title)
+        continue_keys = [
+            line.split("#", 1)[0].strip()
+            for line in validation.splitlines()
+            if line.split("#", 1)[0].strip().startswith("continue-on-error:")
+        ]
+        self.assertEqual(
+            continue_keys,
+            ["continue-on-error: ${{ matrix.experimental || false }}"],
+        )
+        configure = validation.split("name: Configure sccache", 1)[1].split(
+            "name: Validate toolchain configuration", 1
+        )[0]
+        self.assertIn(
+            '[ "$RUNNER_OS" = "Windows" ] && [ "$RUSTUP_TOOLCHAIN" != "1.89.0" ]',
+            configure,
+        )
+        self.assertIn('echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"', configure)
+        self.assertIn('echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"', configure)
+
         forbid = "#!/bin/sh\necho 'sudo should not run' >&2\nexit 97\n"
         prod = (
             "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] "

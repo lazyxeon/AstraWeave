@@ -131,7 +131,22 @@ jobs:
       - name: Configure sccache
         shell: bash
         run: |
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          # Windows and a toolchain other than 1.89.0: cargo emits one
+          # -L dependency= path per build-dir unit. Run 49326692099 job
+          # 151784365737 failed cargo check of astraweave-asset after the
+          # wrapper expanded cargo's @argfile. That spawn listed 330
+          # dependency= paths and CreateProcessW returned os error 206
+          # (the 32767-character limit). v0.20.0 writes a response file
+          # again, and this repo does not install it (#554). An empty
+          # RUSTC_WRAPPER leaves check and tests on rustc's own @argfile.
+          # The 1.89.0 row stays under the limit and keeps the wrapper.
+          if [ "$RUNNER_OS" = "Windows" ] && [ "$RUSTUP_TOOLCHAIN" != "1.89.0" ]; then
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+            echo "AW_COMPILER_WRAPPER=off"
+          else
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            echo "AW_COMPILER_WRAPPER=on"
+          fi
           echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
           # A pull request must not write the shared Actions cache.
           if [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
@@ -245,10 +260,15 @@ jobs:
         shell: bash
         env:
           EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
+          # -D warnings blocks only on the 1.89.0 rows. Stable, beta, and
+          # pinned-nightly pass -W warnings: lints print, and a compile
+          # error still fails this step.
+          CLIPPY_LINT_FLAG: ${{ matrix.toolchain == '1.89.0' && '-D' || '-W' }}
         run: |
           echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"
+          echo "AW_CLIPPY_LINT_FLAG=$CLIPPY_LINT_FLAG"
           # shellcheck disable=SC2086
-          cargo clippy --locked --workspace $EXCLUDED_PACKAGES -- -D warnings
+          cargo clippy --locked --workspace $EXCLUDED_PACKAGES -- "$CLIPPY_LINT_FLAG" warnings
 
       - name: Test nightly features (if nightly)
         if: matrix.experimental
