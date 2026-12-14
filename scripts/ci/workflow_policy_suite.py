@@ -5268,7 +5268,6 @@ class WorkflowPolicyTest(unittest.TestCase):
             "sanitizers.yml",
             "coverage.yml",
             "codeql-analysis.yml",
-            "toolchain-management.yml",
             "integration-tests.yml",
             "sdk-ci.yml",
             "pbr-pipeline-ci.yml",

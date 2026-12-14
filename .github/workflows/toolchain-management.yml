@@ -3,6 +3,11 @@ name: Rust Toolchain Management
 on:
   push:
     branches: [ main ]
+  pull_request:
+    paths:
+      - .github/workflows/toolchain-management.yml
+      - scripts/ci/disable-microsoft-apt-source.sh
+      - .github/actions/rust-ci-setup/**
   schedule:
     # Five matrix toolchains. MSRV is a separate job and stays on pull requests inside ci.yml.
     - cron: "40 5 * * *"
@@ -89,7 +94,7 @@ jobs:
 
       - name: Set up Rust toolchain
         if: ${{ !matrix.experimental }}
-        uses: dtolnay/rust-toolchain@d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa # 1.89.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
         with:
           toolchain: ${{ github.event.inputs.toolchain_version || matrix.toolchain }}
           components: rustfmt, clippy, rust-src, rust-analyzer
@@ -118,13 +123,22 @@ jobs:
           version: "v0.19.0"
 
       - name: Configure sccache
+        shell: bash
         run: |
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          # A pull request must not write the shared Actions cache.
+          if [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "SCCACHE_GHA_RW_MODE=READ_WRITE" >> "$GITHUB_ENV"
+          else
+            echo "SCCACHE_GHA_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+          fi
 
       - name: Validate toolchain configuration
+        shell: bash
         run: |
           echo "=== Rust Toolchain Information ==="
+          echo "AW_RUSTC_VERSION=$(rustc --version)"
           rustc --version
           cargo --version
           rustup show
@@ -143,10 +157,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check workspace compatibility
+        shell: bash
         env:
           EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
           # Test basic compilation with this toolchain
+          echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"
           # shellcheck disable=SC2086
           cargo check --locked --workspace $EXCLUDED_PACKAGES
 
@@ -186,9 +202,11 @@ jobs:
 
       - name: Run minimal test suite
         if: runner.os != 'Linux'
+        shell: bash
         env:
           EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
+          echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"
           # shellcheck disable=SC2086
           cargo test --locked --workspace --lib $EXCLUDED_PACKAGES
 
@@ -218,9 +236,11 @@ jobs:
         run: bash .github/scripts/fmt-check.sh
 
       - name: Run clippy with toolchain
+        shell: bash
         env:
           EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
+          echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"
           # shellcheck disable=SC2086
           cargo clippy --locked --workspace $EXCLUDED_PACKAGES -- -D warnings
 
@@ -256,9 +276,13 @@ jobs:
           echo "Detected MSRV: $MSRV"
 
       - name: Set up MSRV toolchain
-        uses: dtolnay/rust-toolchain@d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa # 1.89.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
         with:
           toolchain: ${{ env.MSRV }}
+
+      - name: Log installed rustc
+        shell: bash
+        run: echo "AW_RUSTC_VERSION=$(rustc --version)"
 
       - name: Install system dependencies
         run: |
@@ -303,9 +327,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa # 1.89.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
         with:
           toolchain: ${{ matrix.toolchain }}
+
+      - name: Log installed rustc
+        shell: bash
+        run: echo "AW_RUSTC_VERSION=$(rustc --version)"
 
       - name: Install system dependencies
         run: |
@@ -326,9 +354,16 @@ jobs:
           version: "v0.19.0"
 
       - name: Configure sccache
+        shell: bash
         run: |
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          # A pull request must not write the shared Actions cache.
+          if [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "SCCACHE_GHA_RW_MODE=READ_WRITE" >> "$GITHUB_ENV"
+          else
+            echo "SCCACHE_GHA_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+          fi
 
       - name: Set up performance cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

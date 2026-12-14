@@ -2962,7 +2962,6 @@ class WorkflowPolicyTest(unittest.TestCase):
             "sanitizers.yml",
             "coverage.yml",
             "codeql-analysis.yml",
-            "toolchain-management.yml",
             "integration-tests.yml",
             "sdk-ci.yml",
             "pbr-pipeline-ci.yml",
@@ -3616,15 +3615,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         ).read_text(encoding="utf-8")
         linux = action.split("name: Install system dependencies (Linux)", 1)[1]
         linux = linux.split("name: Install system dependencies (macOS)", 1)[0]
-        self.assertIn("disable-microsoft-apt-source.sh", linux)
-        self.assertLess(
-            linux.index("disable-microsoft-apt-source.sh"),
-            linux.index("sudo apt-get update -q"),
-        )
         self.assertIn(
             'disable_script="${AW_DISABLE_MICROSOFT_APT_SCRIPT:-scripts/ci/disable-microsoft-apt-source.sh}"',
             linux,
         )
+        linux_code = [
+            line.split("#", 1)[0].strip()
+            for line in linux.splitlines()
+            if line.split("#", 1)[0].strip()
+        ]
+        update_at = linux_code.index("sudo apt-get update -q")
+        self.assertEqual(linux_code[update_at - 1], 'bash "$disable_script"')
         for line in linux.splitlines():
             code = line.split("#", 1)[0]
             if "apt-get" in code and "update" in code:
@@ -3652,6 +3653,41 @@ class WorkflowPolicyTest(unittest.TestCase):
             if "apt-get" in line and "update" in line:
                 self.assertEqual(line.strip(), "sudo apt-get update")
                 self.assertNotIn("||", line)
+
+        # d77020bf hardcodes toolchain 1.89.0 and has no toolchain input.
+        # d915a31d (dtolnay master, 2026-12-10) declares toolchain and sets
+        # toolchain: ${{ inputs.toolchain }}.
+        pin = (
+            "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 "
+            "# master 2026-12-10"
+        )
+        self.assertEqual(workflow.count(pin), 3)
+        self.assertNotIn("d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa", workflow)
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertIn("pull_request:\n    paths:", workflow)
+        for path in (
+            ".github/workflows/toolchain-management.yml",
+            "scripts/ci/disable-microsoft-apt-source.sh",
+            ".github/actions/rust-ci-setup/**",
+        ):
+            self.assertIn(path, workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertEqual(workflow.count("persist-credentials: false"), 4)
+        self.assertIn("SCCACHE_GHA_RW_MODE=READ_ONLY", workflow)
+        self.assertIn(
+            '[ "$GITHUB_EVENT_NAME" != "pull_request" ]',
+            workflow,
+        )
+        self.assertEqual(workflow.count('echo "AW_RUSTC_VERSION=$(rustc --version)"'), 3)
+        for title, end in (
+            ("name: Check workspace compatibility", "name: macOS runners"),
+            ("name: Run minimal test suite\n", "name: Report GPU skips"),
+            ("name: Run clippy with toolchain", "name: Test nightly features"),
+        ):
+            block = workflow.split(title, 1)[1].split(end, 1)[0]
+            self.assertIn("shell: bash", block, title)
+            self.assertIn('echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"', block, title)
 
         forbid = "#!/bin/sh\necho 'sudo should not run' >&2\nexit 97\n"
         prod = (
