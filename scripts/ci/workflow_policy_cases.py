@@ -3689,6 +3689,31 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertIn("shell: bash", block, title)
             self.assertIn('echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"', block, title)
 
+        # rust-toolchain.toml overrides rustup's default. Each toolchain job
+        # sets RUSTUP_TOOLCHAIN so the row's compiler is the one that runs.
+        resolved = (
+            "github.event.inputs.toolchain_version != '' && "
+            "github.event.inputs.toolchain_version || matrix.toolchain"
+        )
+        self.assertEqual(validation.count(resolved), 2)
+        self.assertIn("\n    env:\n      RUSTUP_TOOLCHAIN: ${{ " + resolved + " }}", validation)
+        self.assertIn('echo "RUSTUP_TOOLCHAIN=$AW_NIGHTLY" >> "$GITHUB_ENV"', validation)
+        self.assertIn('echo "RUSTUP_TOOLCHAIN=$MSRV" >> "$GITHUB_ENV"', msrv)
+        self.assertIn("RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}", perf)
+        self.assertIn("github.event_name == 'pull_request'", perf)
+        upload = perf.split("name: Upload performance results", 1)[1].split("uses:", 1)[0]
+        self.assertIn("github.event_name != 'pull_request'", upload)
+        self.assertNotIn("secrets.", perf)
+        dispatch = workflow.split("toolchain_version:", 1)[1].split("test_mode:", 1)[0]
+        self.assertIn("default: ''", dispatch)
+        self.assertNotIn("default: 'stable'", dispatch)
+        self.assertNotIn('- "1.88.0"', workflow)
+        self.assertNotIn('toolchain: "1.88.0"', workflow)
+        jobs = workflow.split("\njobs:", 1)[1]
+        self.assertNotIn("1.88.0", jobs)
+        self.assertNotIn("five toolchains", workflow)
+        self.assertNotIn("Five matrix toolchains", workflow)
+
         forbid = "#!/bin/sh\necho 'sudo should not run' >&2\nexit 97\n"
         prod = (
             "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] "

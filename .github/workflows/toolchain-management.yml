@@ -9,14 +9,14 @@ on:
       - scripts/ci/disable-microsoft-apt-source.sh
       - .github/actions/rust-ci-setup/**
   schedule:
-    # Five matrix toolchains. MSRV is a separate job and stays on pull requests inside ci.yml.
+    # Rows: stable, 1.89.0, beta, pinned-nightly. 1.88.0 is below MSRV 1.89.0.
     - cron: "40 5 * * *"
   workflow_dispatch:
     inputs:
       toolchain_version:
-        description: 'Rust toolchain version to test'
+        description: 'Blank keeps each validation row. A non-empty value overrides every non-nightly validation row. It does not change pinned-nightly or the performance matrix.'
         required: false
-        default: 'stable'
+        default: ''
         type: string
       test_mode:
         description: 'Testing mode'
@@ -51,10 +51,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        toolchain: 
+        toolchain:
           - stable
           - "1.89.0"  # Pinned version
-          - "1.88.0"  # Previous stable for compatibility
           - beta
         include:
           # Dated nightly from .github/rust-nightly-channel (#560).
@@ -63,17 +62,19 @@ jobs:
             toolchain: pinned-nightly
             experimental: true
         exclude:
-          # Skip beta/older versions on Windows/macOS to reduce CI time and cost
+          # Skip beta on Windows/macOS to reduce CI time and cost.
           - os: windows-latest
             toolchain: beta
-          - os: windows-latest  
-            toolchain: "1.88.0"
-          - os: macos-latest
-            toolchain: "1.88.0"
           - os: macos-latest
             toolchain: beta
 
     continue-on-error: ${{ matrix.experimental || false }}
+    # rust-toolchain.toml pins 1.89.0 and overrides the toolchain dtolnay installs.
+    # RUSTUP_TOOLCHAIN wins over that file. A non-empty dispatch input replaces
+    # every non-nightly row. The pinned-nightly label is not a channel; the
+    # step below replaces this with the channel rust-nightly installs.
+    env:
+      RUSTUP_TOOLCHAIN: ${{ github.event.inputs.toolchain_version != '' && github.event.inputs.toolchain_version || matrix.toolchain }}
 
     steps:
       - name: Checkout repository
@@ -92,11 +93,16 @@ jobs:
         with:
           components: rustfmt, clippy, rust-src, rust-analyzer
 
+      - name: Use the installed nightly
+        if: matrix.experimental
+        shell: bash
+        run: echo "RUSTUP_TOOLCHAIN=$AW_NIGHTLY" >> "$GITHUB_ENV"
+
       - name: Set up Rust toolchain
         if: ${{ !matrix.experimental }}
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
         with:
-          toolchain: ${{ github.event.inputs.toolchain_version || matrix.toolchain }}
+          toolchain: ${{ github.event.inputs.toolchain_version != '' && github.event.inputs.toolchain_version || matrix.toolchain }}
           components: rustfmt, clippy, rust-src, rust-analyzer
 
       - name: Install system dependencies (Ubuntu)
@@ -272,7 +278,9 @@ jobs:
             # Use toolchain version as fallback
             MSRV=$(grep "channel" rust-toolchain.toml | cut -d'"' -f2)
           fi
-          echo "MSRV=$MSRV" >> $GITHUB_ENV
+          echo "MSRV=$MSRV" >> "$GITHUB_ENV"
+          # Same value as the install below, so rust-toolchain.toml does not win.
+          echo "RUSTUP_TOOLCHAIN=$MSRV" >> "$GITHUB_ENV"
           echo "Detected MSRV: $MSRV"
 
       - name: Set up MSRV toolchain
@@ -314,8 +322,12 @@ jobs:
     name: Toolchain Performance Comparison
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: github.event.inputs.test_mode == 'performance' || github.event_name == 'push'
-    
+    # Path-filtered pull_request included so each row logs its own rustc.
+    # No secrets, contents: read, and no cache or artifact publish on that event.
+    if: github.event.inputs.test_mode == 'performance' || github.event_name == 'push' || github.event_name == 'pull_request'
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+
     strategy:
       matrix:
         toolchain: [stable, "1.89.0", beta]
@@ -399,6 +411,7 @@ jobs:
               -p hello_companion 2>&1 | tail -1 >> "perf-${TOOLCHAIN}.txt"
 
       - name: Upload performance results
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: performance-${{ matrix.toolchain }}
