@@ -93,6 +93,9 @@ EXPECTED_SCCACHE_ACTION_STEPS = 10
 # sccache is a violation. The stats line is the one command the workflows run.
 _PINNED_REPO = "mozilla-actions/sccache-action"
 _PINNED_REF = "v0.0.11"
+# v0.0.11 is an annotated tag. uses: needs the commit, not the tag object.
+_PINNED_SCCACHE_SHA = "fc920bf0ec8de6ee65d409111f7ec508035751ba"
+_PINNED_REFS = frozenset({_PINNED_REF, _PINNED_SCCACHE_SHA})
 _FOLLOW_MAX = 2
 _SCRIPT_STEPS = 32
 BENIGN_ENV_NAMES = {
@@ -742,7 +745,7 @@ def _check_uses(
     if repo == _PINNED_REPO:
         if sites is not None:
             sites.append(f"{path}: {where}")
-        if ref != _PINNED_REF:
+        if ref not in _PINNED_REFS:
             _note(violations, path, where, "unpinned sccache action")
         else:
             violations.extend(_pin_problems(step, path, where))
@@ -3341,7 +3344,7 @@ class WorkflowPolicyTest(unittest.TestCase):
     def _guard_tool_path(self, root: Path, lsb_release: str | None) -> str:
         bindir = root / "bin"
         bindir.mkdir()
-        for name in ("sed", "mktemp", "cp", "rm", "dirname", "chmod"):
+        for name in ("sed", "mktemp", "cp", "rm", "dirname", "chmod", "bash"):
             source = shutil.which(name)
             self.assertIsNotNone(source, name)
             os.symlink(source, bindir / name)
@@ -3376,6 +3379,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIsNotNone(bash)
         env = os.environ.copy()
         env["PATH"] = self._guard_tool_path(root, lsb_release)
+        empty_apt = root / "empty-apt"
+        empty_apt.mkdir()
+        env["APT_ROOT"] = str(empty_apt)
+        env["AW_DISABLE_MICROSOFT_APT_SCRIPT"] = str(
+            ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        )
         env["UBUNTU_SOURCES_PATH"] = str(sources)
         env["UBUNTU_KEYRING_PATH"] = str(keyring_path)
         if os_release is None:
@@ -3595,8 +3604,32 @@ class WorkflowPolicyTest(unittest.TestCase):
         script = script_path.read_text(encoding="utf-8")
         self.assertIn("set -euo pipefail", script)
         self.assertIn('apt_root="${APT_ROOT:-/etc/apt}"', script)
-        self.assertIn("sudo grep -q", script)
+        self.assertIn("sudo grep -vE", script)
+        self.assertIn("^[[:space:]]*(#|$)", script)
+        self.assertIn(
+            r"mirror\+file:|ports\.ubuntu\.com|archive\.ubuntu\.com|security\.ubuntu\.com|ubuntu-archive-keyring",
+            script,
+        )
         self.assertIn("sudo mv", script)
+        action = (
+            ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml"
+        ).read_text(encoding="utf-8")
+        linux = action.split("name: Install system dependencies (Linux)", 1)[1]
+        linux = linux.split("name: Install system dependencies (macOS)", 1)[0]
+        self.assertIn("disable-microsoft-apt-source.sh", linux)
+        self.assertLess(
+            linux.index("disable-microsoft-apt-source.sh"),
+            linux.index("sudo apt-get update -q"),
+        )
+        self.assertIn(
+            'disable_script="${AW_DISABLE_MICROSOFT_APT_SCRIPT:-scripts/ci/disable-microsoft-apt-source.sh}"',
+            linux,
+        )
+        for line in linux.splitlines():
+            code = line.split("#", 1)[0]
+            if "apt-get" in code and "update" in code:
+                self.assertEqual(code.strip(), "sudo apt-get update -q")
+                self.assertNotIn("||", code)
         for line in script.splitlines():
             code = line.split("#", 1)[0]
             self.assertNotIn("apt-get", code)
@@ -3706,6 +3739,90 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertIn("Refusing to disable", ran.stderr)
             self.assertEqual(kept.read_text(encoding="utf-8"), mixed)
             self.assertFalse(kept.with_name("ubuntu.sources.disabled").exists())
+
+        mirror = (
+            "Types: deb\n"
+            "URIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+            "\n"
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        ports = (
+            "deb http://ports.ubuntu.com/ubuntu-ports resolute main\n"
+            "deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        security_ports = (
+            "deb http://security.ports.ubuntu.com/ubuntu-ports resolute-security main\n"
+            "deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        keyring = (
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        refusals = (
+            ("mirror.sources", mirror),
+            ("ports.list", ports),
+            ("security-ports.list", security_ports),
+            ("keyring.sources", keyring),
+        )
+        for name, text in refusals:
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                apt = root / "apt" / "sources.list.d"
+                apt.mkdir(parents=True)
+                kept = apt / name
+                kept.write_text(text, encoding="utf-8")
+                ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+                self.assertNotEqual(ran.returncode, 0, name)
+                self.assertIn("mixes packages.microsoft.com", ran.stderr)
+                self.assertIn("Refusing to disable", ran.stderr)
+                self.assertEqual(kept.read_text(encoding="utf-8"), text, name)
+                self.assertFalse(Path(str(kept) + ".disabled").exists(), name)
+
+        commented = (
+            "# https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Types: deb\n"
+            "URIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        comment_only = (
+            "# leftover https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "deb https://dl.google.com/linux/chrome/deb stable main\n"
+        )
+        comment_archive = (
+            "deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+            "# URIs: https://archive.ubuntu.com/ubuntu/\n"
+        )
+        for name, text, renamed in (
+            ("commented.sources", commented, False),
+            ("comment-only.list", comment_only, False),
+            ("comment-archive.list", comment_archive, True),
+        ):
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                apt = root / "apt" / "sources.list.d"
+                apt.mkdir(parents=True)
+                src = apt / name
+                src.write_text(text, encoding="utf-8")
+                ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+                self.assertEqual(ran.returncode, 0, (name, ran.stderr))
+                self.assertNotIn("sudo should not run", ran.stderr)
+                disabled = Path(str(src) + ".disabled")
+                if renamed:
+                    self.assertFalse(src.exists(), name)
+                    self.assertEqual(disabled.read_text(encoding="utf-8"), text, name)
+                else:
+                    self.assertEqual(src.read_text(encoding="utf-8"), text, name)
+                    self.assertFalse(disabled.exists(), name)
 
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

@@ -4,7 +4,7 @@ on:
   push:
     branches: [ main ]
   schedule:
-    # Six toolchains, nightly. MSRV stays on pull requests inside ci.yml.
+    # Five matrix toolchains. MSRV is a separate job and stays on pull requests inside ci.yml.
     - cron: "40 5 * * *"
   workflow_dispatch:
     inputs:
@@ -72,8 +72,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # #205 stores the CC0 Aravath models in Git LFS and records each
           # blob's sha256 in ASSET_MANIFEST.tsv. Without LFS the working
           # tree is the pointer, so asset_manifest_is_sorted_and_hashes_match
@@ -88,7 +89,7 @@ jobs:
 
       - name: Set up Rust toolchain
         if: ${{ !matrix.experimental }}
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa # 1.89.0
         with:
           toolchain: ${{ github.event.inputs.toolchain_version || matrix.toolchain }}
           components: rustfmt, clippy, rust-src, rust-analyzer
@@ -112,7 +113,7 @@ jobs:
 
       # Pin binary: sccache-action installs latest when version is omitted.
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: "v0.19.0"
 
@@ -135,16 +136,19 @@ jobs:
           cat rust-toolchain.toml
 
       - name: Set up toolchain-specific cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ${{ runner.os }}-astraweave
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check workspace compatibility
+        env:
+          EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
           # Test basic compilation with this toolchain
-          cargo check --locked --workspace ${{ env.EXCLUDED_PACKAGES }}
+          # shellcheck disable=SC2086
+          cargo check --locked --workspace $EXCLUDED_PACKAGES
 
       - name: macOS runners have no wgpu software adapter
         if: matrix.os == 'macos-latest'
@@ -152,6 +156,8 @@ jobs:
 
       - name: Run minimal test suite (Linux)
         if: runner.os == 'Linux'
+        env:
+          EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
           # astraweave-render's Linux tests set RUST_TEST_THREADS=1 in
           # .init_array (serialize_lib_tests.rs). libvulkan 1.4.341 SIGSEGVs
@@ -174,12 +180,17 @@ jobs:
           # the 06:50 UTC schedule, and workflow_dispatch, not on pull_request.
           # runner.os, not `uname`: windows-latest runs this file under
           # PowerShell, which does not evaluate a bash `if`.
-          cargo test --locked --workspace --lib ${{ env.EXCLUDED_PACKAGES }} --exclude aw_headless
+          # shellcheck disable=SC2086
+          cargo test --locked --workspace --lib $EXCLUDED_PACKAGES --exclude aw_headless
           RUST_TEST_THREADS=1 cargo test --locked -p aw_headless --lib
 
       - name: Run minimal test suite
         if: runner.os != 'Linux'
-        run: cargo test --locked --workspace --lib ${{ env.EXCLUDED_PACKAGES }}
+        env:
+          EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo test --locked --workspace --lib $EXCLUDED_PACKAGES
 
       - name: Report GPU skips
         if: always()
@@ -207,8 +218,11 @@ jobs:
         run: bash .github/scripts/fmt-check.sh
 
       - name: Run clippy with toolchain
+        env:
+          EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
-          cargo clippy --locked --workspace ${{ env.EXCLUDED_PACKAGES }} -- -D warnings
+          # shellcheck disable=SC2086
+          cargo clippy --locked --workspace $EXCLUDED_PACKAGES -- -D warnings
 
       - name: Test nightly features (if nightly)
         if: matrix.experimental
@@ -225,7 +239,9 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install MSRV from Cargo.toml
         run: |
@@ -240,7 +256,7 @@ jobs:
           echo "Detected MSRV: $MSRV"
 
       - name: Set up MSRV toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa # 1.89.0
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -257,15 +273,18 @@ jobs:
             mesa-vulkan-drivers libvulkan1 vulkan-tools
 
       - name: Set up MSRV cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ${{ runner.os }}-astraweave
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check MSRV compatibility
+        env:
+          EXCLUDED_PACKAGES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
-          cargo check --locked --workspace ${{ env.EXCLUDED_PACKAGES }}
+          # shellcheck disable=SC2086
+          cargo check --locked --workspace $EXCLUDED_PACKAGES
 
   performance-benchmarking:
     name: Toolchain Performance Comparison
@@ -279,10 +298,12 @@ jobs:
         
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa # 1.89.0
         with:
           toolchain: ${{ matrix.toolchain }}
 
@@ -300,7 +321,7 @@ jobs:
 
       # Pin binary: sccache-action installs latest when version is omitted.
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: "v0.19.0"
 
@@ -310,38 +331,40 @@ jobs:
           echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
 
       - name: Set up performance cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ${{ runner.os }}-astraweave
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Benchmark compilation time
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
-          echo "=== Compilation Performance for ${{ matrix.toolchain }} ===" > perf-${{ matrix.toolchain }}.txt
-          echo "" >> perf-${{ matrix.toolchain }}.txt
-          
+          echo "=== Compilation Performance for ${TOOLCHAIN} ===" > "perf-${TOOLCHAIN}.txt"
+          echo "" >> "perf-${TOOLCHAIN}.txt"
+
           # Clean build timing
           cargo clean
-          echo "Clean build:" >> perf-${{ matrix.toolchain }}.txt
+          echo "Clean build:" >> "perf-${TOOLCHAIN}.txt"
           /usr/bin/time -f "Real: %E, User: %U, System: %S, Memory: %M KB" \
             cargo build --release \
               -p astraweave-core \
               -p astraweave-ai \
               -p astraweave-physics \
-              -p hello_companion 2>&1 | tail -1 >> perf-${{ matrix.toolchain }}.txt
-          
+              -p hello_companion 2>&1 | tail -1 >> "perf-${TOOLCHAIN}.txt"
+
           # Incremental build timing
-          echo "Incremental build:" >> perf-${{ matrix.toolchain }}.txt
+          echo "Incremental build:" >> "perf-${TOOLCHAIN}.txt"
           /usr/bin/time -f "Real: %E, User: %U, System: %S, Memory: %M KB" \
             cargo build --release \
               -p astraweave-core \
               -p astraweave-ai \
               -p astraweave-physics \
-              -p hello_companion 2>&1 | tail -1 >> perf-${{ matrix.toolchain }}.txt
+              -p hello_companion 2>&1 | tail -1 >> "perf-${TOOLCHAIN}.txt"
 
       - name: Upload performance results
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: performance-${{ matrix.toolchain }}
           path: perf-${{ matrix.toolchain }}.txt
@@ -356,7 +379,9 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Generate toolchain compatibility report
         run: |
@@ -385,7 +410,7 @@ jobs:
           echo "- Monitor nightly for upcoming features" >> toolchain-report.md
 
       - name: Upload toolchain report
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: toolchain-report
           path: toolchain-report.md

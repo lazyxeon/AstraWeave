@@ -2,26 +2,36 @@
 # GitHub-hosted Ubuntu enables a packages.microsoft.com apt source. On
 # ubuntu-26.04 that repo returns 403 and apt treats the index as unsigned,
 # so apt-get update exits 100 (#859). Nothing the toolchain jobs install
-# comes from that host. Disable each source file that names it.
+# comes from that host. Disable each source file that names it on an
+# uncommented line.
 #
 # A missing source file is a no-op. APT_ROOT overrides /etc/apt in tests.
-# A file that also names the Ubuntu archive is left in place and this
-# script exits 1, so the archive source is not removed by mistake.
+# A line that is empty or whose first non-space character is # is not an
+# active source. A comment that names packages.microsoft.com does not
+# select the file, and a comment that names the archive does not protect it.
+# An uncommented line that also names an Ubuntu archive source is left in
+# place and this script exits 1. That signal is mirror+file:, archive.ubuntu.com,
+# security.ubuntu.com, ports.ubuntu.com (including security.ports.ubuntu.com),
+# or ubuntu-archive-keyring.
 # This script does not run apt-get. Callers must not mask apt-get update.
 set -euo pipefail
 
 apt_root="${APT_ROOT:-/etc/apt}"
+archive_re='mirror\+file:|ports\.ubuntu\.com|archive\.ubuntu\.com|security\.ubuntu\.com|ubuntu-archive-keyring'
 shopt -s nullglob
 
-# grep -q returns 1 when the pattern is absent. Call this from `if` so
-# that miss is not an error under `set -e`.
-file_matches() {
+# Print uncommented lines. grep -v returns 1 when every line is a comment
+# or blank. The if keeps that miss from failing under set -e.
+active_lines() {
   local src="$1"
-  shift
   if [ -r "$src" ]; then
-    grep -q "$@" "$src"
+    if grep -vE '^[[:space:]]*(#|$)' "$src"; then
+      :
+    fi
   else
-    sudo grep -q "$@" "$src"
+    if sudo grep -vE '^[[:space:]]*(#|$)' "$src"; then
+      :
+    fi
   fi
 }
 
@@ -30,9 +40,10 @@ for src in "$apt_root/sources.list" "$apt_root/sources.list.d/"*; do
   case "$src" in
     *.disabled) continue ;;
   esac
-  if file_matches "$src" -F 'packages.microsoft.com'; then
-    if file_matches "$src" -E 'archive\.ubuntu\.com|security\.ubuntu\.com'; then
-      echo "::error::${src} mixes packages.microsoft.com with the Ubuntu archive. Refusing to disable the whole file." >&2
+  body="$(active_lines "$src")"
+  if printf '%s\n' "$body" | grep -qF 'packages.microsoft.com'; then
+    if printf '%s\n' "$body" | grep -qE "$archive_re"; then
+      echo "::error::${src} mixes packages.microsoft.com with an Ubuntu archive source. Refusing to disable the whole file." >&2
       exit 1
     fi
     echo "Disabling apt source that references packages.microsoft.com: $src"

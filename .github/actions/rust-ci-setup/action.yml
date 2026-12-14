@@ -103,6 +103,11 @@ runs:
             exit 1
           fi
         fi
+        # Drop packages.microsoft.com before apt-get update (#859). A missing
+        # source is a no-op. APT_ROOT and AW_DISABLE_MICROSOFT_APT_SCRIPT are
+        # test hooks. Do not mask apt-get update.
+        disable_script="${AW_DISABLE_MICROSOFT_APT_SCRIPT:-scripts/ci/disable-microsoft-apt-source.sh}"
+        bash "$disable_script"
         sudo apt-get update -q
         sudo apt-get install -y -q \
           build-essential pkg-config cmake ninja-build \
