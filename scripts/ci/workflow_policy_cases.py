@@ -2905,6 +2905,150 @@ def assert_mutation_ai_scoring_uses_strict_eval(text: str) -> None:
         raise AssertionError("summary must require DECIDED and SCORE")
 
 
+# ci.yml marketplace actions, resolved from the tag each moving ref points at.
+# checkout v7 -> v7.0.1, upload-artifact v7 -> v7.0.2, download-artifact v8 -> v8.0.2.
+_CI_ACTION_PINS: dict[str, tuple[str, str, int]] = {
+    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1", 12),
+    "actions/upload-artifact": ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2", 3),
+    "actions/download-artifact": ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2", 3),
+}
+_CI_PINNED_USE = re.compile(
+    r"^ +uses: (?P<action>actions/(?:checkout|upload-artifact|download-artifact))"
+    r"@(?P<ref>\S+)(?: # (?P<comment>v[0-9]+\.[0-9]+\.[0-9]+))?$"
+)
+_CI_RUN_BLOCK = frozenset({"", "|", ">", "|-", ">-", "|+", ">+"})
+# Twelve expressions that used to sit inside run: blocks. One concurrency line
+# holds two ${{ tokens, so the file has 60 tokens on 59 lines.
+_CI_RUN_ENV = (
+    "EVENT_NAME: ${{ github.event_name }}",
+    "CHANGES_RESULT: ${{ needs.changes.result }}",
+    "GATE_RESULT: ${{ needs.gate.result }}",
+    "LINUX_BUILD_RESULT: ${{ needs.test-linux-build.result }}",
+    "LINUX_RESULT: ${{ needs.test-linux.result }}",
+    "WINDOWS_RESULT: ${{ needs.test-windows.result }}",
+    "MSRV_RESULT: ${{ needs.msrv.result }}",
+    "DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}",
+    "AW_FULL: ${{ needs.changes.outputs.full }}",
+    "AW_PACKAGES: ${{ needs.changes.outputs.packages }}",
+    "BUILD_RESULT: ${{ needs.test-full-windows-build.result }}",
+    "PARTS_RESULT: ${{ needs.test-full-windows-part.result }}",
+)
+_CI_QUOTED_SHELL = (
+    '"$EVENT_NAME"',
+    '"$CHANGES_RESULT"',
+    '"$GATE_RESULT"',
+    '"$LINUX_BUILD_RESULT"',
+    '"$LINUX_RESULT"',
+    '"$WINDOWS_RESULT"',
+    '"$MSRV_RESULT"',
+    '"$DOCS_ONLY"',
+    '"$AW_FULL"',
+    '"$AW_PACKAGES"',
+    '"$BUILD_RESULT"',
+    '"$PARTS_RESULT"',
+)
+
+
+def assert_ci_action_pins(text: str) -> None:
+    counts = {action: 0 for action in _CI_ACTION_PINS}
+    seen = 0
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if "uses: actions/" not in line:
+            continue
+        if not any(action in line for action in _CI_ACTION_PINS):
+            continue
+        match = _CI_PINNED_USE.match(line)
+        if match is None:
+            raise AssertionError(f"ci.yml:{line_no}: unpinned or uncommented action use")
+        action = match.group("action")
+        expect_sha, expect_tag, _count = _CI_ACTION_PINS[action]
+        if match.group("ref") != expect_sha or match.group("comment") != expect_tag:
+            raise AssertionError(
+                f"ci.yml:{line_no}: {action}@{match.group('ref')} #{match.group('comment')}"
+            )
+        counts[action] += 1
+        seen += 1
+    if seen != 18:
+        raise AssertionError(f"ci.yml pinned uses: {seen}, expected 18")
+    for action, (_sha, _tag, count) in _CI_ACTION_PINS.items():
+        if counts[action] != count:
+            raise AssertionError(f"{action} uses: {counts[action]}, expected {count}")
+
+
+def assert_ci_checkouts_drop_credentials(text: str) -> None:
+    doc = yaml.safe_load(text)
+    count = 0
+    for job_name, job in doc["jobs"].items():
+        for index, step in enumerate(job.get("steps") or [], 1):
+            uses = str(step.get("uses") or "")
+            if not uses.startswith("actions/checkout@"):
+                continue
+            count += 1
+            with_ = step.get("with") or {}
+            if with_.get("persist-credentials") is not False:
+                raise AssertionError(f"{job_name} step {index} persists credentials")
+    if count != 12:
+        raise AssertionError(f"ci.yml checkouts: {count}, expected 12")
+    if text.count("persist-credentials: false") != 12:
+        raise AssertionError("persist-credentials: false count is not 12")
+
+
+def assert_ci_permissions(text: str) -> None:
+    """contents: read at the workflow, and no per-job grant.
+
+    Checkout needs contents: read. Upload, download, sccache, and rust-cache
+    use the runner runtime token. No step pushes or calls the GitHub API.
+    """
+    if "pull_request_target" in text:
+        raise AssertionError("ci.yml must not use pull_request_target")
+    doc = yaml.safe_load(text)
+    if doc.get("permissions") != {"contents": "read"}:
+        raise AssertionError(f"workflow permissions: {doc.get('permissions')}")
+    for job_name, job in doc["jobs"].items():
+        if "permissions" in job:
+            raise AssertionError(f"{job_name} grants {job['permissions']}")
+
+
+def ci_run_expression_hits(text: str) -> list[str]:
+    hits: list[str] = []
+    in_run = False
+    run_indent = 0
+    for line_no, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if in_run:
+            if stripped and not stripped.startswith("#") and indent <= run_indent:
+                in_run = False
+            elif "${{" in line:
+                hits.append(f"{line_no}: {stripped}")
+                continue
+            else:
+                continue
+        if not stripped.startswith("run:"):
+            continue
+        rest = stripped[4:].strip()
+        if rest in _CI_RUN_BLOCK:
+            in_run = True
+            run_indent = indent
+        elif "${{" in line:
+            hits.append(f"{line_no}: {stripped}")
+    return hits
+
+
+def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
+    hits = ci_run_expression_hits(text)
+    if hits:
+        raise AssertionError("ci.yml run: contains ${{ }}: " + "; ".join(hits))
+    if text.count("${{") != 60:
+        raise AssertionError(f"ci.yml ${{{{ count: {text.count('${{')}, expected 60")
+    for line in _CI_RUN_ENV:
+        if line not in text:
+            raise AssertionError(f"missing env binding {line}")
+    for quoted in _CI_QUOTED_SHELL:
+        if quoted not in text:
+            raise AssertionError(f"shell variable is not quoted: {quoted}")
+
+
 class WorkflowPolicyTest(unittest.TestCase):
     def test_pr_workflows_cancel_only_pull_requests(self) -> None:
         offenders = []
@@ -3924,6 +4068,53 @@ class WorkflowPolicyTest(unittest.TestCase):
             mutant = mutant.replace(expr, stripped, 1)
         with self.assertRaises(AssertionError):
             assert_alert_followup_runs(mutant)
+
+    def test_ci_yml_pins_action_shas(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_action_pins(text)
+        mutant = text.replace(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "actions/checkout@v7",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_action_pins(mutant)
+
+    def test_ci_yml_checkouts_drop_credentials(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_checkouts_drop_credentials(text)
+        mutant = text.replace("          persist-credentials: false\n", "", 1)
+        with self.assertRaises(AssertionError):
+            assert_ci_checkouts_drop_credentials(mutant)
+
+    def test_ci_yml_permissions_stay_contents_read(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_permissions(text)
+        mutant = text.replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: read\n  actions: write\n",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_permissions(mutant)
+        job_grant = text.replace(
+            "  changes:\n    name: Detect affected crates\n",
+            "  changes:\n    permissions:\n      contents: write\n    name: Detect affected crates\n",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_permissions(job_grant)
+
+    def test_ci_yml_run_blocks_have_no_expressions(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_run_blocks_have_no_expressions(text)
+        mutant = text.replace(
+            'if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'if [ "${{ github.event_name }}" != "pull_request" ]; then',
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(mutant)
 
 
 if __name__ == "__main__":
