@@ -9,6 +9,9 @@
 
 use super::*;
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+// Direct dependency so resolution stays on curve25519-dalek 5.1 or newer.
+// ed25519-dalek 3.0.0 allows ^5.0.0, which includes the unpatched minor.
+use curve25519_dalek as _;
 
 // ============================================================================
 // Test Suite 1: Basic Signature Operations (5 tests)
