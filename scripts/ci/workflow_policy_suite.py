@@ -9091,5 +9091,12 @@ jobs:
             "test_ci_yml_run_blocks_have_no_expressions"
         ).test_ci_yml_run_blocks_have_no_expressions()
 
+    def test_ui_trace_names_release_build(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_ui_trace_names_release_build"
+        ).test_ui_trace_names_release_build()
+
 if __name__ == "__main__":
     unittest.main()

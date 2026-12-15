@@ -3002,8 +3002,54 @@ def _ci_yaml_uses(doc: dict) -> list[str]:
     return found
 
 
+_CI_DIGEST = re.compile(r"@sha256:([0-9a-fA-F]{64})(?![0-9a-fA-F])")
+_CI_ONLY_WORKSPACE_CLAIM = "only through the workspace test runs"
+_CI_RELEASE_UI_PACKAGE = "-p astraweave-ui"
+# with.script is the executed input of actions/github-script and of actions
+# that take the same input name.
+_CI_SCRIPT_INPUTS = frozenset({"script"})
+
+
 def _ci_third_party(uses: str) -> bool:
     return "/" in uses and not uses.startswith(("./", "docker://"))
+
+
+def _ci_require_digest(ref: str, where: str) -> None:
+    if _CI_DIGEST.search(ref) is None:
+        raise AssertionError(f"{where}: container ref {ref!r} has no @sha256 digest")
+
+
+def _ci_container_image(container: object) -> str | None:
+    if isinstance(container, str):
+        return container
+    if isinstance(container, dict) and container.get("image") is not None:
+        return str(container["image"])
+    return None
+
+
+def _ci_container_refs(doc: dict) -> list[tuple[str, str]]:
+    """Job container: and services: images. Absent on the current ci.yml."""
+    refs: list[tuple[str, str]] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        image = _ci_container_image(job.get("container"))
+        if image is not None:
+            refs.append((f"{job_name} container", image))
+        services = job.get("services") or {}
+        if not isinstance(services, dict):
+            continue
+        for svc_name, svc in services.items():
+            where = f"{job_name} services.{svc_name}"
+            if isinstance(svc, str):
+                refs.append((where, svc))
+            elif isinstance(svc, dict):
+                if svc.get("image") is not None:
+                    refs.append((f"{where}.image", str(svc["image"])))
+                nested = _ci_container_image(svc.get("container"))
+                if nested is not None:
+                    refs.append((f"{where}.container", nested))
+    return refs
 
 
 def assert_ci_action_pins(text: str) -> None:
@@ -3044,6 +3090,11 @@ def assert_ci_action_pins(text: str) -> None:
     for action, (_sha, _tag, count) in _CI_ACTION_PINS.items():
         if counts[action] != count:
             raise AssertionError(f"{action} uses: {counts[action]}, expected {count}")
+    for uses in line_uses:
+        if uses.startswith("docker://"):
+            _ci_require_digest(uses, "uses")
+    for where, image in _ci_container_refs(doc):
+        _ci_require_digest(image, where)
 
 
 def assert_ci_checkouts_drop_credentials(text: str) -> None:
@@ -3080,27 +3131,54 @@ def assert_ci_permissions(text: str) -> None:
             raise AssertionError(f"{job_name} grants {job['permissions']}")
 
 
-def _ci_run_scripts(doc: dict) -> list[tuple[str, int, str]]:
-    scripts: list[tuple[str, int, str]] = []
+def _ci_add_shell(found: list[tuple[str, str]], where: str, shell: object) -> None:
+    if isinstance(shell, str):
+        found.append((where, shell))
+
+
+def _ci_executed_texts(doc: dict) -> list[tuple[str, str]]:
+    """run, shell, defaults.run.shell, and with.script values.
+
+    Actions interpolates shell and script inputs before execution. A with
+    value that is not a script input stays out of this list.
+    """
+    found: list[tuple[str, str]] = []
+    defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    workflow_run = defaults.get("run") if isinstance(defaults, dict) else None
+    if isinstance(workflow_run, dict):
+        _ci_add_shell(found, "defaults.run.shell", workflow_run.get("shell"))
     for job_name, job in (doc.get("jobs") or {}).items():
         if not isinstance(job, dict):
             continue
+        job_defaults = job.get("defaults") if isinstance(job.get("defaults"), dict) else {}
+        job_run = job_defaults.get("run") if isinstance(job_defaults, dict) else None
+        if isinstance(job_run, dict):
+            _ci_add_shell(
+                found, f"{job_name} defaults.run.shell", job_run.get("shell")
+            )
         for index, step in enumerate(job.get("steps") or [], 1):
-            if not isinstance(step, dict) or "run" not in step:
+            if not isinstance(step, dict):
                 continue
+            where = f"{job_name} step {index}"
             run = step.get("run")
-            if not isinstance(run, str):
-                raise AssertionError(f"{job_name} step {index} run is not a string")
-            scripts.append((str(job_name), index, run))
-    return scripts
+            if isinstance(run, str):
+                found.append((f"{where} run", run))
+            _ci_add_shell(found, f"{where} shell", step.get("shell"))
+            with_ = step.get("with")
+            if not isinstance(with_, dict):
+                continue
+            for key, value in with_.items():
+                if key in _CI_SCRIPT_INPUTS and isinstance(value, str):
+                    found.append((f"{where} with.{key}", value))
+    return found
 
 
 def ci_run_expression_hits(text: str) -> list[str]:
-    """Expressions inside run scripts. The YAML loader reads every run spelling."""
+    """Expressions in run, shell, defaults.run.shell, and with.script."""
     hits: list[str] = []
-    for job_name, index, run in _ci_run_scripts(_ci_load(text)):
-        if "${{" in run:
-            hits.append(f"{job_name} step {index}")
+    for where, body in _ci_executed_texts(_ci_load(text)):
+        if "${{" in body:
+            hits.append(where)
     return hits
 
 
@@ -3113,13 +3191,138 @@ def _ci_shell_names() -> tuple[str, ...]:
     return tuple(names)
 
 
+def _names_anywhere(text: str, names: tuple[str, ...]) -> list[str]:
+    """Watched `$NAME` / `${NAME}` tokens, including inside quotes."""
+    hits: list[str] = []
+    for name in names:
+        if re.search(rf"\$(?:{re.escape(name)}\b|{{\s*{re.escape(name)}\b)", text):
+            hits.append(name)
+    return hits
+
+
+def _skip_shell_ws(script: str, i: int) -> int:
+    while i < len(script) and script[i] in " \t":
+        i += 1
+    return i
+
+
+def _at_shell_word(script: str, i: int, word: str) -> bool:
+    if not script.startswith(word, i):
+        return False
+    if i > 0 and (script[i - 1].isalnum() or script[i - 1] == "_"):
+        return False
+    after = i + len(word)
+    if after < len(script) and (script[after].isalnum() or script[after] == "_"):
+        return False
+    return True
+
+
+def _extract_command_sub(script: str, i: int) -> tuple[str, int]:
+    """i points at `$` of `$(`. Return the body and the index after the `)`."""
+    depth = 1
+    j = i + 2
+    state = "bare"
+    length = len(script)
+    while j < length:
+        ch = script[j]
+        if state == "single":
+            if ch == "'":
+                state = "bare"
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < length and state != "single":
+            j += 2
+            continue
+        if state == "double":
+            if ch == '"':
+                state = "bare"
+            elif script.startswith("$(", j):
+                depth += 1
+                j += 2
+                continue
+            j += 1
+            continue
+        if ch == "'":
+            state = "single"
+            j += 1
+            continue
+        if ch == '"':
+            state = "double"
+            j += 1
+            continue
+        if script.startswith("$(", j):
+            depth += 1
+            j += 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return script[i + 2 : j], j + 1
+        j += 1
+    return script[i + 2 :], length
+
+
+def _extract_backtick(script: str, i: int) -> tuple[str, int]:
+    """i points at the opening backtick. Return the body and the index after."""
+    j = i + 1
+    length = len(script)
+    while j < length:
+        if script[j] == "\\" and j + 1 < length:
+            j += 2
+            continue
+        if script[j] == "`":
+            return script[i + 1 : j], j + 1
+        j += 1
+    return script[i + 1 :], length
+
+
+def _read_shell_arg(script: str, i: int) -> tuple[str, int]:
+    """One shell word. Quotes are stripped so the caller re-parses the text."""
+    i = _skip_shell_ws(script, i)
+    if i >= len(script):
+        return "", i
+    quote = script[i]
+    if quote in "\"'":
+        j = i + 1
+        chars: list[str] = []
+        while j < len(script):
+            if script[j] == "\\" and quote == '"' and j + 1 < len(script):
+                chars.append(script[j + 1])
+                j += 2
+                continue
+            if script[j] == quote:
+                return "".join(chars), j + 1
+            chars.append(script[j])
+            j += 1
+        return "".join(chars), len(script)
+    j = i
+    while j < len(script) and script[j] not in " \t\n;&|":
+        j += 1
+    return script[i:j], j
+
+
 def _unquoted_shell_expansions(script: str, names: tuple[str, ...]) -> list[str]:
-    """Names expanded outside quotes. A double-quoted `$NAME` is not a hit."""
+    """Watched names expanded outside a plain double-quoted use.
+
+    A `$NAME` inside `$(...)` or backticks is a hit even when that region is
+    double-quoted or the name itself is single-quoted. `eval`, `bash -c`, and
+    `sh -c` re-parse their argument, so that argument is scanned again.
+    """
     wanted = set(names)
     hits: list[str] = []
     state = "bare"
     i = 0
     length = len(script)
+
+    def take_reparsed(word: str, start: int) -> int:
+        arg, end = _read_shell_arg(script, start)
+        if word != "eval" and not arg:
+            return start
+        hits.extend(_unquoted_shell_expansions(arg, names))
+        return end
+
     while i < length:
         ch = script[i]
         if state == "single":
@@ -3130,12 +3333,22 @@ def _unquoted_shell_expansions(script: str, names: tuple[str, ...]) -> list[str]
         if ch == "\\" and i + 1 < length:
             i += 2
             continue
-        if state == "double":
-            if ch == '"':
-                state = "bare"
-            elif ch == "$":
-                _name, i = _read_shell_expansion(script, i)
+        if state == "bare":
+            if _at_shell_word(script, i, "eval"):
+                i = take_reparsed("eval", _skip_shell_ws(script, i + 4))
                 continue
+            for word in ("bash", "sh"):
+                if _at_shell_word(script, i, word):
+                    nxt = _skip_shell_ws(script, i + len(word))
+                    if _at_shell_word(script, nxt, "-c"):
+                        i = take_reparsed(word, _skip_shell_ws(script, nxt + 2))
+                        break
+            else:
+                word = ""
+            if word:
+                continue
+        if state == "double" and ch == '"':
+            state = "bare"
             i += 1
             continue
         if ch == '"':
@@ -3146,9 +3359,17 @@ def _unquoted_shell_expansions(script: str, names: tuple[str, ...]) -> list[str]
             state = "single"
             i += 1
             continue
+        if script.startswith("$(", i):
+            body, i = _extract_command_sub(script, i)
+            hits.extend(_names_anywhere(body, names))
+            continue
+        if ch == "`":
+            body, i = _extract_backtick(script, i)
+            hits.extend(_names_anywhere(body, names))
+            continue
         if ch == "$":
             name, i = _read_shell_expansion(script, i)
-            if name in wanted:
+            if state == "bare" and name in wanted:
                 hits.append(name)
             continue
         i += 1
@@ -3187,12 +3408,25 @@ def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
         if quoted not in text:
             raise AssertionError(f"shell variable is not quoted: {quoted}")
     names = _ci_shell_names()
-    for job_name, index, run in _ci_run_scripts(_ci_load(text)):
-        bare = _unquoted_shell_expansions(run, names)
+    for where, body in _ci_executed_texts(_ci_load(text)):
+        bare = _unquoted_shell_expansions(body, names)
         if bare:
-            raise AssertionError(
-                f"{job_name} step {index} expands unquoted: {', '.join(bare)}"
-            )
+            raise AssertionError(f"{where} expands unquoted: {', '.join(bare)}")
+
+
+def assert_ui_trace_names_release_build(ui_text: str, release_text: str) -> None:
+    """The ui trace must not call workspace tests the only build of astraweave-ui.
+
+    release.yml names `-p astraweave-ui` in the release build. The claim is
+    only a contradiction while that package flag is still there.
+    """
+    if _CI_RELEASE_UI_PACKAGE not in release_text:
+        return
+    if _CI_ONLY_WORKSPACE_CLAIM in ui_text:
+        raise AssertionError(
+            "ui.md says the crate is built only through the workspace test runs "
+            "while release.yml names -p astraweave-ui"
+        )
 
 
 class WorkflowPolicyTest(unittest.TestCase):
@@ -4256,6 +4490,56 @@ class WorkflowPolicyTest(unittest.TestCase):
             1,
         )
         assert_ci_action_pins(pinned_new)
+        hex64 = "0123456789abcdef" * 4
+        self.assertEqual(len(hex64), 64)
+        digest = "sha256:" + hex64
+        container_misses = [
+            text.replace(
+                "    steps:\n      - name: Checkout\n",
+                "    steps:\n      - uses: docker://alpine:3.19\n      - name: Checkout\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    container: ubuntu:22.04\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    container:\n      image: node:14\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7\n",
+                1,
+            ),
+        ]
+        for mutant in container_misses:
+            with self.assertRaises(AssertionError):
+                assert_ci_action_pins(mutant)
+        container_hits = [
+            text.replace(
+                "    steps:\n      - name: Checkout\n",
+                "    steps:\n"
+                f"      - uses: docker://alpine@{digest}\n"
+                "      - name: Checkout\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                f"    runs-on: ubuntu-latest\n    container: ubuntu@{digest}\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    services:\n      redis:\n"
+                f"        image: redis@{digest}\n",
+                1,
+            ),
+        ]
+        for pinned in container_hits:
+            assert_ci_action_pins(pinned)
 
     def test_ci_yml_checkouts_drop_credentials(self) -> None:
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
@@ -4337,6 +4621,73 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             assert_ci_run_blocks_have_no_expressions(unquoted_full)
+        self.assertEqual(
+            _unquoted_shell_expansions(
+                'full="$AW_FULL"\n[ "$EVENT_NAME" != "pull_request" ]\n',
+                _ci_shell_names(),
+            ),
+            [],
+        )
+        nested = [
+            'echo "$(echo $EVENT_NAME)"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo "$(echo ${EVENT_NAME})"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "echo \"$(echo '$EVENT_NAME')\"\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            'echo "`echo $EVENT_NAME`"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'eval "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'sh -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+        ]
+        for bare in nested:
+            unquoted = text.replace(
+                'if [ "$EVENT_NAME" != "pull_request" ]; then',
+                bare,
+                1,
+            )
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(unquoted)
+        sink = 'bash -c "${{ github.event.pull_request.title }}"'
+        sinks = [
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "          EVENT_NAME: ${{ github.event_name }}\n        run: |\n",
+                "          EVENT_NAME: ${{ github.event_name }}\n"
+                f"        shell: {sink}\n        run: |\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n"
+                "    defaults:\n      run:\n"
+                f"        shell: {sink}\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                f'          script: console.log("{sink}")\n',
+                1,
+            ),
+        ]
+        for moved in sinks:
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+
+    def test_ui_trace_names_release_build(self) -> None:
+        ui = (ROOT / "docs/architecture/ui.md").read_text(encoding="utf-8")
+        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        assert_ui_trace_names_release_build(ui, release)
+        self.assertIn(_CI_RELEASE_UI_PACKAGE, release)
+        mutant = ui.replace(
+            "The crate is built and tested through the workspace test runs.",
+            "The crate is built and tested only through the workspace test runs.",
+            1,
+        )
+        self.assertNotEqual(mutant, ui)
+        with self.assertRaises(AssertionError):
+            assert_ui_trace_names_release_build(mutant, release)
 
 
 if __name__ == "__main__":
