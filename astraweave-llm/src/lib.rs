@@ -3015,7 +3015,7 @@ mod tests {
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
-        let prod = source_before_test_module(src);
+        let prod = source_outside_test_modules(src);
         let prompt_banner = format!("{}{}", "PROMPT SENT TO ", "LOCAL LLM");
         let response_banner = format!("{}{}", "LOCAL LLM RAW ", "RESPONSE");
         assert!(!prod.contains(prompt_banner.as_str()));
@@ -3027,25 +3027,31 @@ mod tests {
     /// struct has to carry the same gate. Without it, clippy of a default
     /// build (`-D warnings`) rejects the struct as dead code.
     ///
-    /// Comments and string literals are not definitions. The checker masks
-    /// those first (`//`, `///`, block comments, ordinary strings, and raw
-    /// strings), then cuts at the `#[cfg(test)]` `mod tests` item that
-    /// mask left in place. A `mod tests` inside a string or a comment does
-    /// not end the scan. In the prefix it requires exactly one
-    /// `struct ReadWait` and one `fn next_read_wait`, including a `pub` or
-    /// `pub(crate)` prefix. The original line immediately above that hit
-    /// has to be `#[cfg(feature = "ollama")]`.
+    /// Comments and string literals are not definitions. The item search
+    /// masks those first: `//` and `///` lines, block comments, raw
+    /// strings, and ordinary strings. An ordinary string runs to its
+    /// closing quote, so a real line break inside it is still the string,
+    /// and `\"` does not end it. After that mask, the checker blanks the
+    /// brace-matched body of every `#[cfg(test)] mod tests` and keeps
+    /// scanning. An earlier test module does not hide a later item, and a
+    /// `mod tests` inside a string or a comment does not either. In what
+    /// remains it requires exactly one `struct ReadWait` and one
+    /// `fn next_read_wait`, including a `pub` or `pub(crate)` prefix. The
+    /// line immediately above that hit is read from the source with those
+    /// bodies blanked, and it has to be `#[cfg(feature = "ollama")]`.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
-        let prod = source_before_test_module(src);
-        assert_eq!(ollama_gate_error(prod, "struct ReadWait"), None);
-        assert_eq!(ollama_gate_error(prod, "fn next_read_wait"), None);
+        let prod = source_outside_test_modules(src);
+        assert_eq!(ollama_gate_error(&prod, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(&prod, "fn next_read_wait"), None);
     }
 
-    /// A definition inside a comment, a raw string, or a normal string is
-    /// not the struct. `pub` and `pub(crate)` are. A `mod tests` in a
-    /// string or a comment does not hide a later struct.
+    /// A definition inside a comment, a raw string, or an ordinary string
+    /// is not the struct, including an ordinary string that spans lines.
+    /// `pub` and `pub(crate)` are. Blanking a `#[cfg(test)] mod tests` body
+    /// does not hide a later struct. A `mod tests` in a string or a comment
+    /// does not hide one either.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3103,8 +3109,8 @@ mod tests {
         let mut hidden = Vec::new();
         for (label, decoy) in cut_decoys {
             let src = ungated_after_mod_tests_decoy(decoy);
-            let prod = source_before_test_module(&src);
-            match ollama_gate_error(prod, "struct ReadWait") {
+            let prod = source_outside_test_modules(&src);
+            match ollama_gate_error(&prod, "struct ReadWait") {
                 Some(err) => assert!(
                     err.contains("found 2"),
                     "{label} decoy did not count the ungated struct: {err}"
@@ -3119,31 +3125,240 @@ mod tests {
         );
     }
 
+    fn read_wait_fixture(tail: &str) -> String {
+        format!(
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {{\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n{tail}"
+        )
+    }
+
+    fn assert_second_struct(src: &str) {
+        let prod = source_outside_test_modules(src);
+        let err = ollama_gate_error(&prod, "struct ReadWait").expect("ungated struct was hidden");
+        assert!(err.contains("found 2"), "{err}");
+    }
+
+    fn prompt_banner() -> String {
+        format!("{}{}", "PROMPT SENT TO ", "LOCAL LLM")
+    }
+
+    fn assert_prompt_visible(src: &str) {
+        let prod = source_outside_test_modules(src);
+        assert!(
+            prod.contains(&prompt_banner()),
+            "prompt text was hidden by the scan"
+        );
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_nested_test_module() {
+        let src = read_wait_fixture(
+            "mod outer {\n#[cfg(test)]\nmod tests {}\npub struct ReadWait {\n}\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    /// `#[cfg(any())]` is the line above that attribute.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_cfg_any_test_module() {
+        let src =
+            read_wait_fixture("#[cfg(any())]\n#[cfg(test)]\nmod tests {}\npub struct ReadWait {\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_marked_raw_string() {
+        let src = read_wait_fixture(
+            "const MARK: &str = r#\"\n#[cfg(test)]\nmod tests {\n\"#;\npub struct ReadWait {\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_marked_block_comment() {
+        let src = read_wait_fixture("/*\n#[cfg(test)]\nmod tests {\n*/\npub struct ReadWait {\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_marked_nested_block_comment() {
+        let src = read_wait_fixture(
+            "/* outer\n/*\n#[cfg(test)]\nmod tests {\n*/\n*/\npub struct ReadWait {\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills an ordinary-string mask that stops at the newline. The quotes
+    /// contain real line breaks, not the two-character `\\n` escape.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_multiline_string() {
+        let src = read_wait_fixture(
+            "const MARK: &str = \"\n#[cfg(test)]\nmod tests {\n\";\npub struct ReadWait {\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that treats every `mod tests` as a test module.
+    #[test]
+    fn ollama_gate_keeps_a_struct_inside_a_plain_mod_tests() {
+        let src = read_wait_fixture("mod tests {\npub struct ReadWait {\n}\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that treats `mod tests_x` as `mod tests`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_inside_mod_tests_x() {
+        let src = read_wait_fixture("#[cfg(test)]\nmod tests_x {\npub struct ReadWait {\n}\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_nested_test_module() {
+        let src = format!(
+            "mod outer {{\n#[cfg(test)]\nmod tests {{}}\n}}\nfn leak() {{ eprintln!(\"{}\"); }}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    #[test]
+    fn prompt_dump_keeps_text_after_cfg_any_test_module() {
+        let src = format!(
+            "#[cfg(any())]\n#[cfg(test)]\nmod tests {{}}\nfn leak() {{ eprintln!(\"{}\"); }}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn prompt_dump_keeps_text_after_marked_decoys() {
+        let banner = prompt_banner();
+        let tails = [
+            format!(
+                "const MARK: &str = r#\"\n#[cfg(test)]\nmod tests {{\n\"#;\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+            format!(
+                "/*\n#[cfg(test)]\nmod tests {{\n*/\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+            format!(
+                "/* outer\n/*\n#[cfg(test)]\nmod tests {{\n*/\n*/\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+            format!(
+                "const MARK: &str = \"\n#[cfg(test)]\nmod tests {{\n\";\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+        ];
+        for tail in &tails {
+            assert_prompt_visible(tail);
+        }
+    }
+
+    /// Kills a cut that treats every `mod tests` as a test module.
+    #[test]
+    fn prompt_dump_keeps_text_inside_a_plain_mod_tests() {
+        let src = format!(
+            "mod tests {{\nfn leak() {{ eprintln!(\"{}\"); }}\n}}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a cut that treats `mod tests_x` as `mod tests`.
+    #[test]
+    fn prompt_dump_keeps_text_inside_mod_tests_x() {
+        let src = format!(
+            "#[cfg(test)]\nmod tests_x {{\nfn leak() {{ eprintln!(\"{}\"); }}\n}}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
     fn ungated_after_mod_tests_decoy(decoy: &str) -> String {
         format!(
             "#[cfg(feature = \"ollama\")]\nstruct ReadWait {{\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n{decoy}\npub struct ReadWait {{\n#[cfg(test)]\nmod tests {{\n"
         )
     }
 
-    /// Source before the `#[cfg(test)] mod tests` item that remains after
-    /// strings and comments are masked. The cut index is into `src`.
-    fn source_before_test_module(src: &str) -> &str {
+    /// `src` with every `#[cfg(test)] mod tests` body blanked. The bodies are
+    /// located after comments and strings are masked, then blanked in `src`.
+    /// Newlines stay, so a later item keeps its line.
+    fn source_outside_test_modules(src: &str) -> String {
         let masked = mask_strings_and_comments(src);
-        let cut = test_module_cut(&masked).expect("test module");
-        &src[..cut]
+        let mut out = src.as_bytes().to_vec();
+        blank_cfg_test_module_bodies(&masked, &mut out);
+        String::from_utf8(out).expect("blank kept utf-8")
     }
 
-    fn test_module_cut(masked: &str) -> Option<usize> {
-        let needle = "mod tests";
+    fn blank_cfg_test_module_bodies(snapshot: &str, out: &mut [u8]) {
         let mut from = 0usize;
-        while let Some(rel) = masked[from..].find(needle) {
+        while let Some(rel) = snapshot[from..].find("mod") {
             let at = from + rel;
-            if item_boundary(masked, at, needle.len()) && cfg_test_introduces(masked, at) {
-                return Some(at);
+            if let Some(end) = cfg_test_mod_tests_body(snapshot, at) {
+                blank_except_newlines(out, at, end);
+                from = end;
+                continue;
             }
-            from = at + needle.len();
+            from = at + 1;
         }
-        None
+    }
+
+    /// End index of a `#[cfg(test)] mod tests` body that starts at `at`
+    /// (`mod`). `tests_x` is not that name. An unclosed body runs to the
+    /// end of `src`.
+    fn cfg_test_mod_tests_body(src: &str, at: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if !src[at..].starts_with("mod") || !item_boundary(src, at, 3) {
+            return None;
+        }
+        let mut i = at + 3;
+        if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !src[i..].starts_with("tests") || !item_boundary(src, i, 5) {
+            return None;
+        }
+        if !cfg_test_introduces(src, at) {
+            return None;
+        }
+        module_body_end(src, i + 5)
+    }
+
+    /// Index just past the `{ ... }` after `from`. A name suffix is skipped
+    /// so `tests_x` is rejected only by the name boundary. An unclosed body
+    /// runs to the end of `src`.
+    fn module_body_end(src: &str, from: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let mut i = from;
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || ident_byte(bytes[i])) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'{') {
+            return None;
+        }
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Some(bytes.len())
     }
 
     fn item_boundary(src: &str, at: usize, len: usize) -> bool {
@@ -3292,8 +3507,10 @@ mod tests {
 
     /// End index, exclusive, of a string or raw string that starts at `i`.
     ///
-    /// `b"..."`, `c"..."`, `r#"..."#`, and `br#"..."#` count. A lifetime or
-    /// an identifier that merely starts with `r` does not.
+    /// `b"..."`, `c"..."`, `r#"..."#`, and `br#"..."#` count. An ordinary
+    /// string runs to its closing quote and may contain newlines. `\"`
+    /// does not close it. A lifetime or an identifier that merely starts
+    /// with `r` does not.
     fn string_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
         if i > 0 && ident_byte(bytes[i - 1]) {
             return None;
@@ -3326,7 +3543,7 @@ mod tests {
             return None;
         }
         let mut n = j + 1;
-        while n < bytes.len() && bytes[n] != b'\n' {
+        while n < bytes.len() {
             if bytes[n] == b'\\' {
                 n += 2;
                 continue;
@@ -3336,7 +3553,7 @@ mod tests {
             }
             n += 1;
         }
-        Some(n.min(bytes.len()))
+        Some(bytes.len())
     }
 
     #[cfg(feature = "ollama")]
