@@ -2912,11 +2912,8 @@ _CI_ACTION_PINS: dict[str, tuple[str, str, int]] = {
     "actions/upload-artifact": ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2", 3),
     "actions/download-artifact": ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2", 3),
 }
-_CI_PINNED_USE = re.compile(
-    r"^ +uses: (?P<action>actions/(?:checkout|upload-artifact|download-artifact))"
-    r"@(?P<ref>\S+)(?: # (?P<comment>v[0-9]+\.[0-9]+\.[0-9]+))?$"
-)
-_CI_RUN_BLOCK = frozenset({"", "|", ">", "|-", ">-", "|+", ">+"})
+_CI_SHA = re.compile(r"^[0-9a-f]{40}$")
+_CI_VERSION_COMMENT = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 # Twelve expressions that used to sit inside run: blocks. One concurrency line
 # holds two ${{ tokens, so the file has 60 tokens on 59 lines.
 _CI_RUN_ENV = (
@@ -2949,27 +2946,101 @@ _CI_QUOTED_SHELL = (
 )
 
 
+def _ci_load(text: str) -> dict:
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise AssertionError(f"ci.yml did not parse: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise AssertionError("ci.yml did not parse to a mapping")
+    return doc
+
+
+def _ci_uses_line(line: str) -> tuple[str, str] | None:
+    """Return (uses value, version comment) for every spelling of a uses key.
+
+    Accepts a list-item key (`- uses:`), a quoted key (`"uses":`), a space
+    before the colon (`uses :`), and a quoted value. A block scalar is left
+    for the YAML walk, which fails closed when the line parse misses it.
+    """
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    body = stripped[2:].strip() if stripped.startswith("- ") else stripped
+    key, sep, rest = body.partition(":")
+    if sep != ":":
+        return None
+    if key.strip().strip("\"'") != "uses":
+        return None
+    rest = rest.strip()
+    if not rest or rest[0] in "|>":
+        return None
+    if rest[0] in "\"'":
+        quote = rest[0]
+        end = rest.find(quote, 1)
+        if end < 0:
+            raise AssertionError(f"unclosed uses quote: {stripped}")
+        value = rest[1:end]
+        tail = rest[end + 1 :].strip()
+        if tail.startswith("#"):
+            tail = tail[1:].strip()
+        elif tail:
+            raise AssertionError(f"ci.yml uses value has trailing text: {stripped}")
+        return value, tail
+    value, marker, comment = rest.partition(" #")
+    return value.strip(), comment.strip() if marker else ""
+
+
+def _ci_yaml_uses(doc: dict) -> list[str]:
+    found: list[str] = []
+    for job in (doc.get("jobs") or {}).values():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if isinstance(step, dict) and step.get("uses") is not None:
+                found.append(str(step["uses"]))
+    return found
+
+
+def _ci_third_party(uses: str) -> bool:
+    return "/" in uses and not uses.startswith(("./", "docker://"))
+
+
 def assert_ci_action_pins(text: str) -> None:
+    """Every third-party uses is a full SHA with a version comment.
+
+    The three marketplace actions also keep the SHA and tag resolved for this
+    tree, at the counts in _CI_ACTION_PINS. Local `./` actions are not pinned
+    here. Quoted keys, quoted values, `- uses:`, and `uses :` all count.
+    """
+    doc = _ci_load(text)
+    yaml_uses = _ci_yaml_uses(doc)
+    line_uses: list[str] = []
     counts = {action: 0 for action in _CI_ACTION_PINS}
-    seen = 0
     for line_no, line in enumerate(text.splitlines(), 1):
-        if "uses: actions/" not in line:
+        parsed = _ci_uses_line(line)
+        if parsed is None:
             continue
-        if not any(action in line for action in _CI_ACTION_PINS):
+        uses, comment = parsed
+        line_uses.append(uses)
+        if not _ci_third_party(uses):
             continue
-        match = _CI_PINNED_USE.match(line)
-        if match is None:
-            raise AssertionError(f"ci.yml:{line_no}: unpinned or uncommented action use")
-        action = match.group("action")
-        expect_sha, expect_tag, _count = _CI_ACTION_PINS[action]
-        if match.group("ref") != expect_sha or match.group("comment") != expect_tag:
+        if "@" not in uses:
+            raise AssertionError(f"ci.yml:{line_no}: third-party action has no ref")
+        action, ref = uses.rsplit("@", 1)
+        if _CI_SHA.fullmatch(ref) is None or _CI_VERSION_COMMENT.fullmatch(comment) is None:
             raise AssertionError(
-                f"ci.yml:{line_no}: {action}@{match.group('ref')} #{match.group('comment')}"
+                f"ci.yml:{line_no}: {uses} comment {comment!r} is not a SHA pin"
             )
-        counts[action] += 1
-        seen += 1
-    if seen != 18:
-        raise AssertionError(f"ci.yml pinned uses: {seen}, expected 18")
+        if action in _CI_ACTION_PINS:
+            expect_sha, expect_tag, _count = _CI_ACTION_PINS[action]
+            if ref != expect_sha or comment != expect_tag:
+                raise AssertionError(
+                    f"ci.yml:{line_no}: {action}@{ref} #{comment}"
+                )
+            counts[action] += 1
+    if sorted(line_uses) != sorted(yaml_uses):
+        raise AssertionError("ci.yml uses: line scan does not match the YAML walk")
     for action, (_sha, _tag, count) in _CI_ACTION_PINS.items():
         if counts[action] != count:
             raise AssertionError(f"{action} uses: {counts[action]}, expected {count}")
@@ -3009,30 +3080,98 @@ def assert_ci_permissions(text: str) -> None:
             raise AssertionError(f"{job_name} grants {job['permissions']}")
 
 
-def ci_run_expression_hits(text: str) -> list[str]:
-    hits: list[str] = []
-    in_run = False
-    run_indent = 0
-    for line_no, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip(" "))
-        if in_run:
-            if stripped and not stripped.startswith("#") and indent <= run_indent:
-                in_run = False
-            elif "${{" in line:
-                hits.append(f"{line_no}: {stripped}")
-                continue
-            else:
-                continue
-        if not stripped.startswith("run:"):
+def _ci_run_scripts(doc: dict) -> list[tuple[str, int, str]]:
+    scripts: list[tuple[str, int, str]] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
             continue
-        rest = stripped[4:].strip()
-        if rest in _CI_RUN_BLOCK:
-            in_run = True
-            run_indent = indent
-        elif "${{" in line:
-            hits.append(f"{line_no}: {stripped}")
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if not isinstance(step, dict) or "run" not in step:
+                continue
+            run = step.get("run")
+            if not isinstance(run, str):
+                raise AssertionError(f"{job_name} step {index} run is not a string")
+            scripts.append((str(job_name), index, run))
+    return scripts
+
+
+def ci_run_expression_hits(text: str) -> list[str]:
+    """Expressions inside run scripts. The YAML loader reads every run spelling."""
+    hits: list[str] = []
+    for job_name, index, run in _ci_run_scripts(_ci_load(text)):
+        if "${{" in run:
+            hits.append(f"{job_name} step {index}")
     return hits
+
+
+def _ci_shell_names() -> tuple[str, ...]:
+    names = []
+    for quoted in _CI_QUOTED_SHELL:
+        if not (quoted.startswith('"$') and quoted.endswith('"')):
+            raise AssertionError(f"quoted shell form is not \"$NAME\": {quoted}")
+        names.append(quoted[2:-1])
+    return tuple(names)
+
+
+def _unquoted_shell_expansions(script: str, names: tuple[str, ...]) -> list[str]:
+    """Names expanded outside quotes. A double-quoted `$NAME` is not a hit."""
+    wanted = set(names)
+    hits: list[str] = []
+    state = "bare"
+    i = 0
+    length = len(script)
+    while i < length:
+        ch = script[i]
+        if state == "single":
+            if ch == "'":
+                state = "bare"
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < length:
+            i += 2
+            continue
+        if state == "double":
+            if ch == '"':
+                state = "bare"
+            elif ch == "$":
+                _name, i = _read_shell_expansion(script, i)
+                continue
+            i += 1
+            continue
+        if ch == '"':
+            state = "double"
+            i += 1
+            continue
+        if ch == "'":
+            state = "single"
+            i += 1
+            continue
+        if ch == "$":
+            name, i = _read_shell_expansion(script, i)
+            if name in wanted:
+                hits.append(name)
+            continue
+        i += 1
+    return hits
+
+
+def _read_shell_expansion(script: str, i: int) -> tuple[str, int]:
+    """i points at `$`. Return (name or "", index after the expansion)."""
+    if i + 1 >= len(script):
+        return "", i + 1
+    if script[i + 1] == "{":
+        end = script.find("}", i + 2)
+        if end < 0:
+            return "", i + 1
+        body = script[i + 2 : end]
+        name = re.split(r"[:%#/^,]", body, maxsplit=1)[0]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return name, end + 1
+        return "", end + 1
+    match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", script[i + 1 :])
+    if match is None:
+        return "", i + 1
+    return match.group(0), i + 1 + match.end()
 
 
 def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
@@ -3047,6 +3186,13 @@ def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
     for quoted in _CI_QUOTED_SHELL:
         if quoted not in text:
             raise AssertionError(f"shell variable is not quoted: {quoted}")
+    names = _ci_shell_names()
+    for job_name, index, run in _ci_run_scripts(_ci_load(text)):
+        bare = _unquoted_shell_expansions(run, names)
+        if bare:
+            raise AssertionError(
+                f"{job_name} step {index} expands unquoted: {', '.join(bare)}"
+            )
 
 
 class WorkflowPolicyTest(unittest.TestCase):
@@ -4072,13 +4218,44 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_ci_yml_pins_action_shas(self) -> None:
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         assert_ci_action_pins(text)
-        mutant = text.replace(
-            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-            "actions/checkout@v7",
+        pin = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+        sha = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        keyed = "        uses: " + pin
+        mutants = [
+            text.replace(pin, "actions/checkout@v7", 1),
+            text.replace(keyed, '        uses: "actions/checkout@v7"', 1),
+            text.replace(keyed, '        "uses": "actions/checkout@v7"', 1),
+            text.replace(keyed, "        uses : actions/checkout@v7", 1),
+            text.replace(keyed, "        uses: " + sha, 1),
+            text.replace(
+                "    steps:\n      - name: Checkout\n",
+                "    steps:\n      - uses: example/unpinned@v1\n      - name: Checkout\n",
+                1,
+            ),
+        ]
+        for mutant in mutants:
+            with self.assertRaises(AssertionError):
+                assert_ci_action_pins(mutant)
+        quoted_pin = text.replace(
+            "        uses: " + pin,
+            '        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1',
             1,
         )
-        with self.assertRaises(AssertionError):
-            assert_ci_action_pins(mutant)
+        assert_ci_action_pins(quoted_pin)
+        dashed_pin = text.replace(
+            "        uses: " + pin,
+            "      - uses: " + pin,
+            1,
+        )
+        assert_ci_action_pins(dashed_pin)
+        pinned_new = text.replace(
+            "    steps:\n      - name: Checkout\n",
+            "    steps:\n"
+            "      - uses: example/pinned@0123456789abcdef0123456789abcdef01234567 # v1.2.3\n"
+            "      - name: Checkout\n",
+            1,
+        )
+        assert_ci_action_pins(pinned_new)
 
     def test_ci_yml_checkouts_drop_credentials(self) -> None:
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
@@ -4115,6 +4292,51 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             assert_ci_run_blocks_have_no_expressions(mutant)
+        anchor = "        run: |\n          set -euo pipefail\n"
+        token = "name: Test full (${{ matrix.os }})"
+        for header in ("|2", "| # note", ">2-", "|- # n", "|2-"):
+            moved = text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                anchor,
+                f"        run: {header}\n          set -euo pipefail\n"
+                '          echo "${{ github.sha }}"\n',
+                1,
+            )
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+        insertions = [
+            '    steps:\n      - run: |\n          echo "${{ github.sha }}"\n',
+            '    steps:\n      - run: echo "${{ github.sha }}"\n',
+            '    steps:\n      - name: mutant\n        "run": echo "${{ github.sha }}"\n',
+            '    steps:\n      - name: mutant\n        run : echo "${{ github.sha }}"\n',
+        ]
+        for inserted in insertions:
+            moved = text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                inserted,
+                1,
+            )
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+        for bare in (
+            'echo $EVENT_NAME\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+        ):
+            unquoted = text.replace(
+                'if [ "$EVENT_NAME" != "pull_request" ]; then',
+                bare,
+                1,
+            )
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(unquoted)
+        unquoted_full = text.replace(
+            'full="$AW_FULL"\n',
+            'full="$AW_FULL"\n          echo $AW_FULL\n',
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(unquoted_full)
 
 
 if __name__ == "__main__":
