@@ -3597,6 +3597,50 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertFalse(copy_dir.exists())
         return result
 
+    def test_composite_actions_pin_third_party_shas(self) -> None:
+        dtolnay = (
+            "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 "
+            "# master 2026-12-10"
+        )
+        pins = {
+            "rust-nightly": (
+                ROOT / ".github" / "actions" / "rust-nightly" / "action.yml",
+                (dtolnay,),
+            ),
+            "rust-ci-setup": (
+                ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml",
+                (
+                    dtolnay,
+                    "mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba "
+                    "# v0.0.11",
+                    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3",
+                    "taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1",
+                ),
+            ),
+        }
+        sha_uses = re.compile(r"uses:\s+\S+@[0-9a-f]{40}\s+#\s+\S+")
+        for name, (path, required) in pins.items():
+            text = path.read_text(encoding="utf-8")
+            for pin in required:
+                self.assertIn(pin, text, name)
+            uses_lines = [
+                line
+                for line in text.splitlines()
+                if re.search(r"^\s*uses:\s+\S+@", line)
+            ]
+            self.assertTrue(uses_lines, name)
+            for line in uses_lines:
+                code = line.split("#", 1)[0]
+                self.assertRegex(line, sha_uses, name)
+                self.assertRegex(code, r"@[0-9a-f]{40}\s*$", name)
+                for bad in ("@master", "@main", "@v2", "@nextest", "@v0.0.11"):
+                    self.assertNotIn(bad, code, name)
+        setup = pins["rust-ci-setup"][0].read_text(encoding="utf-8")
+        self.assertIn('version: "v0.19.0"', setup)
+        nextest = setup.split("name: Install cargo-nextest", 1)[1]
+        self.assertIn("tool: nextest", nextest)
+        self.assertNotIn("@nextest", nextest.split("#", 1)[0])
+
     def test_toolchain_disables_microsoft_apt_source(self) -> None:
         workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
         script_path = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"

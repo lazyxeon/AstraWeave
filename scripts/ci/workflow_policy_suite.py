@@ -9062,6 +9062,13 @@ jobs:
             "test_rust_ci_setup_rewrites_empty_ubuntu_sources"
         ).test_rust_ci_setup_rewrites_empty_ubuntu_sources()
 
+    def test_composite_actions_pin_third_party_shas(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_composite_actions_pin_third_party_shas"
+        ).test_composite_actions_pin_third_party_shas()
+
     def test_toolchain_disables_microsoft_apt_source(self) -> None:
         import workflow_policy_cases
 
