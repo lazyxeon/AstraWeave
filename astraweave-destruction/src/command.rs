@@ -106,6 +106,8 @@ pub enum CommandError {
     ZeroExtent,
     BrushTooLarge,
     LogFull,
+    /// Saved tick is above [`crate::budget::restore_tick_limit`].
+    TickTooLarge,
 }
 
 pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {

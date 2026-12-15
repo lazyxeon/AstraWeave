@@ -502,6 +502,27 @@ impl Greybox {
         &mut self,
         checkpoint: crate::save::Checkpoint,
     ) -> anyhow::Result<Vec<ChunkUpload>> {
+        // Stage and check first. A failed load does not write the live world.
+        validate_checkpoint(&checkpoint)?;
+        validate_enemy_bodies(self, &checkpoint.enemies)?;
+        let same_ground =
+            checkpoint.edits.is_empty() && checkpoint.demolition == self.ground.demolition_log();
+        let staged = if same_ground {
+            None
+        } else {
+            Some(Ground::stage_demolition(&checkpoint.demolition)?)
+        };
+        self.commit_fight(&checkpoint);
+        if let Some(world) = staged {
+            self.ground.commit_dug(checkpoint.edits, world);
+            let uploads = self.ground.sync_dirty(&mut self.physics);
+            self.physics.step();
+            return Ok(uploads);
+        }
+        Ok(Vec::new())
+    }
+
+    fn commit_fight(&mut self, checkpoint: &crate::save::Checkpoint) {
         self.tick = checkpoint.tick;
         self.motor.stamina = checkpoint.stamina.clamp(0.0, self.motor.stamina_max);
         self.motor.mode = checkpoint.motor_mode;
@@ -512,7 +533,7 @@ impl Greybox {
         self.combat.lock = checkpoint.lock;
         self.combat.cover_broken = checkpoint.cover_broken;
         self.combat.enemies.clear();
-        for saved in checkpoint.enemies {
+        for saved in &checkpoint.enemies {
             let body = if self.physics.get_velocity(saved.body).is_some() {
                 saved.body
             } else {
@@ -532,18 +553,10 @@ impl Greybox {
             self.combat.enemies.push(enemy);
         }
         self.player.facing_yaw = checkpoint.yaw;
-        self.scars = checkpoint.scars;
+        self.scars = checkpoint.scars.clone();
         self.physics
             .set_body_position(self.player.body, checkpoint.position);
         self.camera.pivot = checkpoint.position;
-        if checkpoint.edits.is_empty() && checkpoint.demolition == self.ground.demolition_log() {
-            return Ok(Vec::new());
-        }
-        self.ground
-            .restore_dug(checkpoint.edits, &checkpoint.demolition)?;
-        let uploads = self.ground.sync_dirty(&mut self.physics);
-        self.physics.step();
-        Ok(uploads)
     }
 
     /// Full health at the original spawn. The edit log stays.
@@ -619,6 +632,61 @@ impl Greybox {
             .map(|(_, _, _, toi)| toi);
         self.camera.distance_after_hit(hit)
     }
+}
+
+fn validate_checkpoint(checkpoint: &crate::save::Checkpoint) -> anyhow::Result<()> {
+    if checkpoint.tick > crate::save::MAX_CHECKPOINT_TICK {
+        return Err(anyhow::anyhow!("tick is out of range"));
+    }
+    if checkpoint.enemies.len() > crate::combat::MAX_ENEMIES {
+        return Err(anyhow::anyhow!(
+            "enemy count is above {}",
+            crate::combat::MAX_ENEMIES
+        ));
+    }
+    if let Some(index) = checkpoint.lock {
+        if index >= checkpoint.enemies.len() {
+            return Err(anyhow::anyhow!("lock is out of range"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_enemy_bodies(sim: &Greybox, enemies: &[crate::save::SavedEnemy]) -> anyhow::Result<()> {
+    let mut claimed = [0u64; crate::combat::MAX_ENEMIES * 2];
+    let mut claimed_len = 0usize;
+    let mut next = sim.physics.next_body_id();
+    for enemy in enemies {
+        if enemy.body == 0 {
+            return Err(anyhow::anyhow!("enemy body is out of range"));
+        }
+        if enemy.body == sim.player.body {
+            return Err(anyhow::anyhow!("enemy body aliases another body"));
+        }
+        if claimed[..claimed_len].contains(&enemy.body) {
+            return Err(anyhow::anyhow!("enemy body is duplicated"));
+        }
+        let exists = sim.physics.get_velocity(enemy.body).is_some();
+        if exists {
+            if !sim.physics.char_map.contains_key(&enemy.body) {
+                return Err(anyhow::anyhow!("enemy body aliases another body"));
+            }
+            claimed[claimed_len] = enemy.body;
+            claimed_len += 1;
+            continue;
+        }
+        if next == sim.player.body || claimed[..claimed_len].contains(&next) {
+            return Err(anyhow::anyhow!("enemy body aliases another body"));
+        }
+        claimed[claimed_len] = enemy.body;
+        claimed_len += 1;
+        if next != enemy.body {
+            claimed[claimed_len] = next;
+            claimed_len += 1;
+        }
+        next = next.saturating_add(1);
+    }
+    Ok(())
 }
 
 fn mode_tag(mode: crate::motor::MotorMode) -> u8 {
@@ -1277,5 +1345,175 @@ mod tests {
         let loaded = crate::save::load_checkpoint(dir.path()).unwrap();
         sim.restore(loaded).unwrap();
         assert_eq!(sim.scars.state_hash(), hash);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct WorldBytes {
+        hash: u64,
+        scars: u64,
+        tick: u64,
+        log: Vec<u8>,
+        edits: Vec<(i32, i32, i32, u32, u16)>,
+        next_body: u64,
+        enemies: Vec<(u64, u32)>,
+        lock: Option<usize>,
+        pivot: [u32; 3],
+        pos: [u32; 3],
+        yaw: u32,
+        hp: u32,
+        stamina: u32,
+        mode: crate::motor::MotorMode,
+    }
+
+    fn world_bytes(sim: &Greybox) -> WorldBytes {
+        let pos = sim.player_pos();
+        let pivot = sim.camera.pivot;
+        WorldBytes {
+            hash: sim.state_hash(),
+            scars: sim.scars.state_hash(),
+            tick: sim.tick,
+            log: sim.ground.demolition_log(),
+            edits: sim
+                .ground
+                .edits
+                .iter()
+                .map(|edit| {
+                    (
+                        edit.x,
+                        edit.y,
+                        edit.z,
+                        edit.density.to_bits(),
+                        edit.material,
+                    )
+                })
+                .collect(),
+            next_body: sim.physics.next_body_id(),
+            enemies: sim
+                .combat
+                .enemies
+                .iter()
+                .map(|enemy| (enemy.body, enemy.health.to_bits()))
+                .collect(),
+            lock: sim.combat.lock,
+            pivot: [pivot.x.to_bits(), pivot.y.to_bits(), pivot.z.to_bits()],
+            pos: [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()],
+            yaw: sim.player.facing_yaw.to_bits(),
+            hp: sim.combat.player_hp.to_bits(),
+            stamina: sim.motor.stamina.to_bits(),
+            mode: sim.motor.mode,
+        }
+    }
+
+    fn restore_message(sim: &mut Greybox, checkpoint: crate::save::Checkpoint) -> String {
+        match sim.restore(checkpoint) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("restore returned uploads"),
+        }
+    }
+
+    fn saved_enemy(body: u64) -> crate::save::SavedEnemy {
+        crate::save::SavedEnemy {
+            body,
+            health: 11.0,
+            stagger: 0.0,
+            windup: 0.0,
+            attack_cooldown: 0.0,
+            attack_time: 0.0,
+            swinging: false,
+            hit_landed: false,
+            closing: false,
+            position: Vec3::new(4.0, 2.0, 6.0),
+        }
+    }
+
+    #[test]
+    fn restore_rejects_out_of_range_fight_state_without_changing_the_world() {
+        use crate::combat::MAX_ENEMIES;
+        use crate::save::MAX_CHECKPOINT_TICK;
+
+        let mut sim = Greybox::island();
+        sim.tick = 7;
+        sim.combat.player_hp = 90.0;
+        let chunk_body = sim.ground.sorted_body_ids()[0].3;
+        assert_ne!(chunk_body, sim.player.body);
+        let before = world_bytes(&sim);
+        let next = sim.physics.next_body_id();
+
+        let mut rejected = sim.checkpoint();
+        rejected.tick = 50;
+        rejected.player_hp = 3.0;
+        rejected.lock = Some(usize::MAX);
+        rejected.enemies = vec![saved_enemy(next)];
+        assert!(sim.restore(rejected).is_err());
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.tick = MAX_CHECKPOINT_TICK + 1;
+        assert!(restore_message(&mut sim, rejected).contains("tick"));
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.tick = u64::MAX;
+        assert!(sim.restore(rejected).is_err());
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.enemies = vec![saved_enemy(next), saved_enemy(next)];
+        assert!(restore_message(&mut sim, rejected).contains("duplicated"));
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.enemies = vec![saved_enemy(sim.player.body)];
+        assert!(restore_message(&mut sim, rejected).contains("aliases"));
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.enemies = vec![saved_enemy(chunk_body)];
+        assert!(restore_message(&mut sim, rejected).contains("aliases"));
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.enemies = vec![saved_enemy(next + 5), saved_enemy(next)];
+        assert!(sim.restore(rejected).is_err());
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.enemies = (0..MAX_ENEMIES as u64 + 1)
+            .map(|offset| saved_enemy(next + offset))
+            .collect();
+        assert!(restore_message(&mut sim, rejected).contains("enemy count"));
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut rejected = sim.checkpoint();
+        rejected.tick = 50;
+        rejected.player_hp = 3.0;
+        assert!(rejected.demolition.len() >= 29);
+        rejected.demolition[21..29].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(sim.restore(rejected).is_err());
+        assert_eq!(world_bytes(&sim), before);
+
+        let mut accepted = sim.checkpoint();
+        accepted.tick = MAX_CHECKPOINT_TICK;
+        accepted.enemies = (0..MAX_ENEMIES as u64)
+            .map(|offset| saved_enemy(next + offset))
+            .collect();
+        accepted.lock = Some(MAX_ENEMIES - 1);
+        sim.restore(accepted).unwrap();
+        assert_eq!(sim.tick, MAX_CHECKPOINT_TICK);
+        assert_eq!(sim.combat.enemies.len(), MAX_ENEMIES);
+        assert_eq!(sim.combat.lock, Some(MAX_ENEMIES - 1));
+        assert_eq!(sim.combat.enemies[0].body, next);
+        assert_eq!(
+            sim.combat.enemies[MAX_ENEMIES - 1].body,
+            next + MAX_ENEMIES as u64 - 1
+        );
+
+        let mut over = sim.checkpoint();
+        over.lock = Some(MAX_ENEMIES);
+        let err = restore_message(&mut sim, over);
+        assert!(err.contains("lock"), "{err}");
+        assert_eq!(sim.tick, MAX_CHECKPOINT_TICK);
+        assert_eq!(sim.combat.enemies.len(), MAX_ENEMIES);
+        assert_eq!(sim.combat.lock, Some(MAX_ENEMIES - 1));
     }
 }

@@ -348,20 +348,31 @@ impl Ground {
 
     /// Rebuild voxels from `edits` and the demolition command log.
     /// An empty log starts a new column world. A log that does not restore is an error.
+    /// The live grid changes only after that restore returns.
     pub fn restore_dug(&mut self, edits: Vec<VoxelEdit>, log: &[u8]) -> anyhow::Result<()> {
-        self.edits = edits;
-        self.demolition = Box::new(if log.is_empty() {
-            column_demolition()
-        } else {
-            let mut world = DestructionWorld::restore(log)
-                .map_err(|err| anyhow::anyhow!("demolition log did not restore: {err:?}"))?;
-            world.bind_column_fns(ColumnFns {
-                top: column_gen::surface_height,
-                material: seed_column_material,
-            });
-            world.reload_logged_brushes();
-            world
+        let demolition = Self::stage_demolition(log)?;
+        self.commit_dug(edits, demolition);
+        Ok(())
+    }
+
+    /// Replay `log` into a new demolition world. Does not change `self`.
+    pub(crate) fn stage_demolition(log: &[u8]) -> anyhow::Result<Box<DestructionWorld>> {
+        if log.is_empty() {
+            return Ok(Box::new(column_demolition()));
+        }
+        let mut world = DestructionWorld::restore(log)
+            .map_err(|err| anyhow::anyhow!("demolition log did not restore: {err:?}"))?;
+        world.bind_column_fns(ColumnFns {
+            top: column_gen::surface_height,
+            material: seed_column_material,
         });
+        world.reload_logged_brushes();
+        Ok(Box::new(world))
+    }
+
+    pub(crate) fn commit_dug(&mut self, edits: Vec<VoxelEdit>, demolition: Box<DestructionWorld>) {
+        self.edits = edits;
+        self.demolition = demolition;
         let mut coords: Vec<ChunkCoord> = self.generated.iter().copied().collect();
         sort_coords(&mut coords);
         for coord in coords {
@@ -369,7 +380,6 @@ impl Ground {
             fill_height_chunk(&mut self.grid, coord);
             self.reapply_edits(coord);
         }
-        Ok(())
     }
 
     fn visible_props(&self, coord: ChunkCoord) -> Vec<PropSpot> {

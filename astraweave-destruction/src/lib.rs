@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use astraweave_math::Fixed64;
 
-use budget::{DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK};
+use budget::{restore_tick_limit, DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK};
 use command::{
     command_ord, push_command, validate, Anchor, Brush, BrushOp, BrushShape, CommandError,
     CommandKind, DestructionCommand, Detach, Explosion, Impact, SpawnBond, SpawnNode, Weave,
@@ -328,6 +328,12 @@ impl DestructionWorld {
         let ground = i32::from_le_bytes(bytes[17..21].try_into().unwrap_or([0; 4]));
         let saved_tick = u64::from_le_bytes(bytes[21..29].try_into().unwrap_or([0; 8]));
         let count = u32::from_le_bytes(bytes[29..33].try_into().unwrap_or([0; 4])) as usize;
+        // The bound comes from command ticks already in the log. Reject before
+        // the world exists so a saved tick above the limit does not replay.
+        let max_command_tick = max_command_tick(bytes, count)?;
+        if saved_tick > restore_tick_limit(max_command_tick) {
+            return Err(CommandError::TickTooLarge);
+        }
         let mut world = Self::new(seed, ground);
         let mut cursor = 33;
         for index in 0..count {
@@ -786,6 +792,24 @@ fn spawn_bond(tick: u64, a: u64, b: u64, strength: Fixed64, area: Fixed64) -> De
     }
 }
 
+/// Latest command tick in the log. `None` when the log has no commands.
+fn max_command_tick(bytes: &[u8], count: usize) -> Result<Option<u64>, CommandError> {
+    let mut cursor = 33;
+    let mut max_tick: Option<u64> = None;
+    for index in 0..count {
+        if cursor >= bytes.len() {
+            break;
+        }
+        let (cmd, next) = read_command(&bytes[cursor..], index as u32)?;
+        cursor += next;
+        max_tick = Some(match max_tick {
+            Some(tick) => tick.max(cmd.tick),
+            None => cmd.tick,
+        });
+    }
+    Ok(max_tick)
+}
+
 fn read_command(bytes: &[u8], seq: u32) -> Result<(DestructionCommand, usize), CommandError> {
     if bytes.len() < 8 + 4 + 8 + 1 {
         return Err(CommandError::ZeroExtent);
@@ -1240,5 +1264,94 @@ mod tests {
             .solid_at(16, 2, 16, |_, _, _| true);
         assert!(!solid);
         assert_eq!(world.query_marks[0], 1);
+    }
+
+    fn with_saved_tick(bytes: &[u8], tick: u64) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out[21..29].copy_from_slice(&tick.to_le_bytes());
+        out
+    }
+
+    fn restore_err(bytes: &[u8]) -> CommandError {
+        match DestructionWorld::restore(bytes) {
+            Err(err) => err,
+            Ok(_) => panic!("restore returned a world"),
+        }
+    }
+
+    #[test]
+    fn restore_rejects_a_saved_tick_past_the_limit() {
+        use budget::{restore_tick_limit, MAX_RESTORE_TICKS, MAX_RESTORE_TICK_LIMIT};
+
+        let mut live = DestructionWorld::new(7, 0);
+        live.enqueue(impact(0, 1, Fixed64::from_int(1), Fixed64::from_int(2)))
+            .unwrap();
+        live.tick();
+        let bytes = live.persist_bytes();
+        let mut restored = DestructionWorld::restore(&bytes).expect("in-range log");
+        assert_eq!(restored.state_hash(), live.state_hash());
+
+        let empty = DestructionWorld::new(1, 0).persist_bytes();
+        let empty_limit = restore_tick_limit(None);
+        assert_eq!(empty_limit, MAX_RESTORE_TICKS);
+        assert_eq!(
+            restore_err(&with_saved_tick(&empty, u64::MAX)),
+            CommandError::TickTooLarge
+        );
+        assert_eq!(
+            restore_err(&with_saved_tick(&empty, empty_limit + 1)),
+            CommandError::TickTooLarge
+        );
+        let at_empty_limit =
+            DestructionWorld::restore(&with_saved_tick(&empty, empty_limit)).unwrap();
+        assert_eq!(at_empty_limit.tick_index(), empty_limit);
+
+        let mut scheduled = DestructionWorld::new(3, 0);
+        scheduled
+            .enqueue_preserving_seq(impact(4, 1, Fixed64::ZERO, Fixed64::from_int(1)))
+            .unwrap();
+        let scheduled_bytes = scheduled.persist_bytes();
+        let scheduled_limit = restore_tick_limit(Some(4));
+        assert_eq!(scheduled_limit, 4 + budget::RESTORE_TICK_SLACK);
+        assert_eq!(
+            restore_err(&with_saved_tick(&scheduled_bytes, u64::MAX)),
+            CommandError::TickTooLarge
+        );
+        assert_eq!(
+            restore_err(&with_saved_tick(&scheduled_bytes, scheduled_limit + 1)),
+            CommandError::TickTooLarge
+        );
+        let at_scheduled_limit =
+            DestructionWorld::restore(&with_saved_tick(&scheduled_bytes, scheduled_limit)).unwrap();
+        assert_eq!(at_scheduled_limit.tick_index(), scheduled_limit);
+        let just_under =
+            DestructionWorld::restore(&with_saved_tick(&scheduled_bytes, scheduled_limit - 1))
+                .unwrap();
+        assert_eq!(just_under.tick_index(), scheduled_limit - 1);
+
+        let mut high = DestructionWorld::new(9, 0);
+        high.enqueue_preserving_seq(impact(u64::MAX, 1, Fixed64::ZERO, Fixed64::from_int(1)))
+            .unwrap();
+        let high_bytes = high.persist_bytes();
+        assert_eq!(
+            restore_err(&with_saved_tick(&high_bytes, u64::MAX)),
+            CommandError::TickTooLarge
+        );
+        assert_eq!(
+            restore_err(&with_saved_tick(
+                &high_bytes,
+                MAX_RESTORE_TICK_LIMIT.saturating_add(1)
+            )),
+            CommandError::TickTooLarge
+        );
+        assert_eq!(restore_tick_limit(Some(u64::MAX)), MAX_RESTORE_TICK_LIMIT);
+        let at_ceiling =
+            DestructionWorld::restore(&with_saved_tick(&high_bytes, MAX_RESTORE_TICK_LIMIT))
+                .unwrap();
+        assert_eq!(at_ceiling.tick_index(), MAX_RESTORE_TICK_LIMIT);
+        let mut high_kept = DestructionWorld::restore(&high_bytes).unwrap();
+        assert_eq!(high_kept.tick_index(), 0);
+        assert_eq!(high_kept.state_hash(), high.state_hash());
+        assert_eq!(high_kept.persist_bytes(), high.persist_bytes());
     }
 }
