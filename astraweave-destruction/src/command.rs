@@ -106,8 +106,70 @@ pub enum CommandError {
     ZeroExtent,
     BrushTooLarge,
     LogFull,
-    /// Saved tick is above [`crate::budget::restore_tick_limit`].
+    /// A log with no state section asks for more replay ticks than
+    /// [`crate::budget::MAX_REPLAY_TICKS`].
     TickTooLarge,
+    /// The saved state does not fit the world, or it does not match the header.
+    BadSnapshot,
+}
+
+pub(crate) fn take_bytes(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), CommandError> {
+    if bytes.len() < len {
+        return Err(CommandError::BadSnapshot);
+    }
+    Ok(bytes.split_at(len))
+}
+
+pub(crate) fn take_u64(bytes: &[u8]) -> Result<(u64, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 8)?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(head);
+    Ok((u64::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 4)?;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(head);
+    Ok((u32::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_u16(bytes: &[u8]) -> Result<(u16, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 2)?;
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(head);
+    Ok((u16::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_u8(bytes: &[u8]) -> Result<(u8, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 1)?;
+    Ok((head[0], rest))
+}
+
+pub(crate) fn take_i64(bytes: &[u8]) -> Result<(i64, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 8)?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(head);
+    Ok((i64::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_i32(bytes: &[u8]) -> Result<(i32, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 4)?;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(head);
+    Ok((i32::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_i16(bytes: &[u8]) -> Result<(i16, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 2)?;
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(head);
+    Ok((i16::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_i8(bytes: &[u8]) -> Result<(i8, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 1)?;
+    Ok((i8::from_le_bytes([head[0]]), rest))
 }
 
 pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {

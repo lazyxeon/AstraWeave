@@ -21,10 +21,13 @@ use sha2::{Digest, Sha256};
 
 use astraweave_math::Fixed64;
 
-use budget::{restore_tick_limit, DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK};
+use budget::{
+    DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK, MAX_REPLAY_TICKS, MAX_SNAPSHOT_NODES,
+};
 use command::{
-    command_ord, push_command, validate, Anchor, Brush, BrushOp, BrushShape, CommandError,
-    CommandKind, DestructionCommand, Detach, Explosion, Impact, SpawnBond, SpawnNode, Weave,
+    command_ord, push_command, take_bytes, take_i32, take_u32, take_u64, take_u8, validate, Anchor,
+    Brush, BrushOp, BrushShape, CommandError, CommandKind, DestructionCommand, Detach, Explosion,
+    Impact, SpawnBond, SpawnNode, Weave,
 };
 use debris::DebrisPool;
 use graph::{dist2, mul_div, Graph, PieceFlags, SupportNode};
@@ -57,6 +60,10 @@ pub struct GeometryNotice {
 
 const MAX_DUE: usize = 16;
 const NOTICE_CAP: usize = 32;
+const LOG_HEADER: usize = 33;
+const STATE_MAGIC: &[u8] = b"AWDESTSTATE";
+/// `node_count` measured from the first byte of [`STATE_MAGIC`].
+const NODE_COUNT_FROM_MAGIC: usize = 67;
 
 pub struct DestructionWorld {
     seed: u64,
@@ -305,9 +312,9 @@ impl DestructionWorld {
         count
     }
 
-    /// Command log plus the seed and tick. Replaying it restores every structure.
+    /// Command log followed by the post-tick state. `restore` copies that state.
     pub fn persist_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + (self.log.len() + self.pending.len()) * 64);
+        let mut out = Vec::with_capacity(64 + (self.log.len() + self.pending.len()) * 64 + 48_000);
         out.extend_from_slice(b"AWDESTLOG");
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.ground_top.to_le_bytes());
@@ -317,37 +324,137 @@ impl DestructionWorld {
         for cmd in self.log.iter().chain(self.pending.iter()) {
             push_command(&mut out, cmd);
         }
+        self.write_state(&mut out);
         out
     }
 
     pub fn restore(bytes: &[u8]) -> Result<Self, CommandError> {
-        if bytes.len() < 9 + 8 + 4 + 8 + 4 || &bytes[..9] != b"AWDESTLOG" {
-            return Err(CommandError::ZeroExtent);
+        let (seed, ground, saved_tick, commands, cursor) = read_log(bytes)?;
+        let state = &bytes[cursor..];
+        if state.is_empty() {
+            return replay_log(seed, ground, saved_tick, commands);
         }
-        let seed = u64::from_le_bytes(bytes[9..17].try_into().unwrap_or([0; 8]));
-        let ground = i32::from_le_bytes(bytes[17..21].try_into().unwrap_or([0; 4]));
-        let saved_tick = u64::from_le_bytes(bytes[21..29].try_into().unwrap_or([0; 8]));
-        let count = u32::from_le_bytes(bytes[29..33].try_into().unwrap_or([0; 4])) as usize;
-        // The bound comes from command ticks already in the log. Reject before
-        // the world exists so a saved tick above the limit does not replay.
-        let max_command_tick = max_command_tick(bytes, count)?;
-        if saved_tick > restore_tick_limit(max_command_tick) {
-            return Err(CommandError::TickTooLarge);
+        if !state.starts_with(STATE_MAGIC) {
+            return Err(CommandError::BadSnapshot);
         }
+        check_state_prefix(state, saved_tick, commands.len())?;
         let mut world = Self::new(seed, ground);
-        let mut cursor = 33;
-        for index in 0..count {
-            if cursor >= bytes.len() {
-                break;
-            }
-            let (cmd, next) = read_command(&bytes[cursor..], index as u32)?;
-            cursor += next;
-            world.enqueue_preserving_seq(cmd)?;
-        }
-        while world.tick < saved_tick {
-            world.tick();
-        }
+        world.install_state(state, commands)?;
         Ok(world)
+    }
+
+    fn write_state(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(STATE_MAGIC);
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.next_seq.to_le_bytes());
+        match self.reload_chunk_on_tick {
+            Some(tick) => {
+                out.push(1);
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        out.push(u8::from(self.late_join_closed));
+        out.extend_from_slice(&(self.log.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.applied_len as u32).to_le_bytes());
+        out.extend_from_slice(&(self.notice_len as u32).to_le_bytes());
+        out.push(self.fractured_len as u8);
+        out.extend_from_slice(&self.query_marks);
+        self.graph.write_saved(out);
+        for cmd in &self.applied[..self.applied_len] {
+            push_command(out, cmd);
+        }
+        for notice in &self.notices[..self.notice_len] {
+            out.extend_from_slice(&notice.tick.to_le_bytes());
+            out.extend_from_slice(&notice.x0.to_le_bytes());
+            out.extend_from_slice(&notice.y0.to_le_bytes());
+            out.extend_from_slice(&notice.z0.to_le_bytes());
+            out.extend_from_slice(&notice.x1.to_le_bytes());
+            out.extend_from_slice(&notice.y1.to_le_bytes());
+            out.extend_from_slice(&notice.z1.to_le_bytes());
+            out.push(notice.reason);
+        }
+        for id in &self.fractured[..self.fractured_len] {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        self.debris.write_saved(out);
+        self.terrain.write_saved(out);
+    }
+
+    fn install_state(
+        &mut self,
+        state: &[u8],
+        commands: Vec<DestructionCommand>,
+    ) -> Result<(), CommandError> {
+        let bytes = &state[STATE_MAGIC.len()..];
+        let (tick, bytes) = take_u64(bytes)?;
+        let (next_seq, bytes) = take_u32(bytes)?;
+        let (reload, bytes) = take_u8(bytes)?;
+        let (reload_tick, bytes) = take_u64(bytes)?;
+        let (late, bytes) = take_u8(bytes)?;
+        let (log_len, bytes) = take_u32(bytes)?;
+        let (applied_len, bytes) = take_u32(bytes)?;
+        let (notice_len, bytes) = take_u32(bytes)?;
+        let (fractured_len, bytes) = take_u8(bytes)?;
+        let (mark_bytes, bytes) = take_bytes(bytes, 4)?;
+        let mut query_marks = [0u8; 4];
+        query_marks.copy_from_slice(mark_bytes);
+        let mut bytes = self.graph.read_saved(bytes)?;
+        let applied_len = applied_len as usize;
+        for index in 0..applied_len {
+            let (cmd, next) = read_command(bytes, index as u32)?;
+            validate(&cmd)?;
+            self.applied[index] = cmd;
+            bytes = &bytes[next..];
+        }
+        let notice_len = notice_len as usize;
+        for index in 0..notice_len {
+            let (notice_tick, rest) = take_u64(bytes)?;
+            let (x0, rest) = take_i32(rest)?;
+            let (y0, rest) = take_i32(rest)?;
+            let (z0, rest) = take_i32(rest)?;
+            let (x1, rest) = take_i32(rest)?;
+            let (y1, rest) = take_i32(rest)?;
+            let (z1, rest) = take_i32(rest)?;
+            let (reason, rest) = take_u8(rest)?;
+            self.notices[index] = GeometryNotice {
+                tick: notice_tick,
+                x0,
+                y0,
+                z0,
+                x1,
+                y1,
+                z1,
+                reason,
+            };
+            bytes = rest;
+        }
+        let fractured_len = fractured_len as usize;
+        for index in 0..fractured_len {
+            let (id, rest) = take_u64(bytes)?;
+            self.fractured[index] = id;
+            bytes = rest;
+        }
+        bytes = self.debris.read_saved(bytes)?;
+        bytes = self.terrain.read_saved(bytes)?;
+        if !bytes.is_empty() {
+            return Err(CommandError::BadSnapshot);
+        }
+        let log_len = log_len as usize;
+        self.log = commands[..log_len].to_vec();
+        self.pending = commands[log_len..].to_vec();
+        self.tick = tick;
+        self.next_seq = next_seq;
+        self.reload_chunk_on_tick = if reload == 1 { Some(reload_tick) } else { None };
+        self.late_join_closed = late == 1;
+        self.applied_len = applied_len;
+        self.notice_len = notice_len;
+        self.fractured_len = fractured_len;
+        self.query_marks = query_marks;
+        Ok(())
     }
 
     pub fn tick(&mut self) {
@@ -792,22 +899,98 @@ fn spawn_bond(tick: u64, a: u64, b: u64, strength: Fixed64, area: Fixed64) -> De
     }
 }
 
-/// Latest command tick in the log. `None` when the log has no commands.
-fn max_command_tick(bytes: &[u8], count: usize) -> Result<Option<u64>, CommandError> {
-    let mut cursor = 33;
-    let mut max_tick: Option<u64> = None;
-    for index in 0..count {
-        if cursor >= bytes.len() {
-            break;
-        }
-        let (cmd, next) = read_command(&bytes[cursor..], index as u32)?;
-        cursor += next;
-        max_tick = Some(match max_tick {
-            Some(tick) => tick.max(cmd.tick),
-            None => cmd.tick,
-        });
+fn read_log(bytes: &[u8]) -> Result<(u64, i32, u64, Vec<DestructionCommand>, usize), CommandError> {
+    if bytes.len() < LOG_HEADER || &bytes[..9] != b"AWDESTLOG" {
+        return Err(CommandError::ZeroExtent);
     }
-    Ok(max_tick)
+    let seed = u64::from_le_bytes(bytes[9..17].try_into().unwrap_or([0; 8]));
+    let ground = i32::from_le_bytes(bytes[17..21].try_into().unwrap_or([0; 4]));
+    let saved_tick = u64::from_le_bytes(bytes[21..29].try_into().unwrap_or([0; 8]));
+    let count = u32::from_le_bytes(bytes[29..33].try_into().unwrap_or([0; 4])) as usize;
+    if count > MAX_LOG_COMMANDS {
+        return Err(CommandError::LogFull);
+    }
+    let mut cursor = LOG_HEADER;
+    let mut commands = Vec::with_capacity(count);
+    for index in 0..count {
+        let (cmd, next) = read_command(&bytes[cursor..], index as u32)?;
+        validate(&cmd)?;
+        commands.push(cmd);
+        cursor += next;
+    }
+    Ok((seed, ground, saved_tick, commands, cursor))
+}
+
+/// A log with no state section replays at most [`MAX_REPLAY_TICKS`].
+fn replay_log(
+    seed: u64,
+    ground: i32,
+    saved_tick: u64,
+    commands: Vec<DestructionCommand>,
+) -> Result<DestructionWorld, CommandError> {
+    if saved_tick > MAX_REPLAY_TICKS {
+        return Err(CommandError::TickTooLarge);
+    }
+    let mut world = DestructionWorld::new(seed, ground);
+    for cmd in commands {
+        world.enqueue_preserving_seq(cmd)?;
+    }
+    for _ in 0..saved_tick {
+        world.tick();
+    }
+    Ok(world)
+}
+
+/// Counts and the saved tick, checked before the world is built.
+fn check_state_prefix(
+    state: &[u8],
+    header_tick: u64,
+    command_count: usize,
+) -> Result<(), CommandError> {
+    if !state.starts_with(STATE_MAGIC) {
+        return Err(CommandError::BadSnapshot);
+    }
+    let bytes = &state[STATE_MAGIC.len()..];
+    let (tick, bytes) = take_u64(bytes)?;
+    if tick != header_tick {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (_next_seq, bytes) = take_u32(bytes)?;
+    let (reload, bytes) = take_u8(bytes)?;
+    if reload > 1 {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (_reload_tick, bytes) = take_u64(bytes)?;
+    let (late, bytes) = take_u8(bytes)?;
+    if late > 1 {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (log_len, bytes) = take_u32(bytes)?;
+    if log_len as usize > command_count {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (applied_len, bytes) = take_u32(bytes)?;
+    if applied_len as usize > MAX_DUE {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (notice_len, bytes) = take_u32(bytes)?;
+    if notice_len as usize > NOTICE_CAP {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (fractured_len, bytes) = take_u8(bytes)?;
+    if fractured_len as usize > 16 {
+        return Err(CommandError::BadSnapshot);
+    }
+    let (_marks, bytes) = take_bytes(bytes, 4)?;
+    let (_next_node, bytes) = take_u64(bytes)?;
+    let (_next_bond, bytes) = take_u64(bytes)?;
+    let (_dirty, bytes) = take_u8(bytes)?;
+    debug_assert_eq!(state.len() - bytes.len(), NODE_COUNT_FROM_MAGIC);
+    let (node_count, _) = take_u32(bytes)?;
+    if node_count as usize > MAX_SNAPSHOT_NODES {
+        return Err(CommandError::BadSnapshot);
+    }
+    Ok(())
 }
 
 fn read_command(bytes: &[u8], seq: u32) -> Result<(DestructionCommand, usize), CommandError> {
@@ -882,6 +1065,26 @@ fn read_command(bytes: &[u8], seq: u32) -> Result<(DestructionCommand, usize), C
                 strength,
             })
         }
+        4 => {
+            if bytes.len() < cursor + 8 {
+                return Err(CommandError::ZeroExtent);
+            }
+            let bond_id =
+                u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+            cursor += 8;
+            CommandKind::Detach(Detach { bond_id })
+        }
+        5 => {
+            if bytes.len() < cursor + 9 {
+                return Err(CommandError::ZeroExtent);
+            }
+            let node_id =
+                u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+            cursor += 8;
+            let anchored = bytes[cursor] != 0;
+            cursor += 1;
+            CommandKind::Anchor(Anchor { node_id, anchored })
+        }
         6 => {
             if bytes.len() < cursor + 8 + 8 + 24 + 24 + 4 {
                 return Err(CommandError::ZeroExtent);
@@ -921,6 +1124,29 @@ fn read_command(bytes: &[u8], seq: u32) -> Result<(DestructionCommand, usize), C
                 b,
                 strength,
                 area,
+            })
+        }
+        8 => {
+            if bytes.len() < cursor + 12 + 2 + 1 + 8 {
+                return Err(CommandError::ZeroExtent);
+            }
+            let origin = [
+                i32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])),
+                i32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap_or([0; 4])),
+                i32::from_le_bytes(bytes[cursor + 8..cursor + 12].try_into().unwrap_or([0; 4])),
+            ];
+            cursor += 12;
+            let radius = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap_or([0; 2]));
+            cursor += 2;
+            let density_delta = i8::from_le_bytes([bytes[cursor]]);
+            cursor += 1;
+            let (decay, used) = read_fixed(&bytes[cursor..])?;
+            cursor += used;
+            CommandKind::Weave(Weave {
+                origin,
+                radius,
+                density_delta,
+                decay,
             })
         }
         _ => return Err(CommandError::ZeroExtent),
@@ -1279,79 +1505,119 @@ mod tests {
         }
     }
 
+    fn legacy_log(tick: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(LOG_HEADER);
+        out.extend_from_slice(b"AWDESTLOG");
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&tick.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    fn assert_same_world(live: &mut DestructionWorld, saved: &mut DestructionWorld) {
+        assert_eq!(saved.state_hash(), live.state_hash());
+        assert_eq!(saved.persist_bytes(), live.persist_bytes());
+    }
+
     #[test]
-    fn restore_rejects_a_saved_tick_past_the_limit() {
-        use budget::{restore_tick_limit, MAX_RESTORE_TICKS, MAX_RESTORE_TICK_LIMIT};
+    fn legacy_log_replay_stops_at_the_tick_cap() {
+        let cap = budget::MAX_REPLAY_TICKS;
+        let mut live = DestructionWorld::new(1, 0);
+        for _ in 0..cap - 1 {
+            live.tick();
+        }
+        let mut under = DestructionWorld::restore(&legacy_log(cap - 1)).unwrap();
+        assert_eq!(under.tick_index(), cap - 1);
+        assert_same_world(&mut live, &mut under);
 
-        let mut live = DestructionWorld::new(7, 0);
-        live.enqueue(impact(0, 1, Fixed64::from_int(1), Fixed64::from_int(2)))
-            .unwrap();
         live.tick();
-        let bytes = live.persist_bytes();
-        let mut restored = DestructionWorld::restore(&bytes).expect("in-range log");
-        assert_eq!(restored.state_hash(), live.state_hash());
+        let mut at_cap = DestructionWorld::restore(&legacy_log(cap)).unwrap();
+        assert_eq!(at_cap.tick_index(), cap);
+        assert_same_world(&mut live, &mut at_cap);
 
-        let empty = DestructionWorld::new(1, 0).persist_bytes();
-        let empty_limit = restore_tick_limit(None);
-        assert_eq!(empty_limit, MAX_RESTORE_TICKS);
         assert_eq!(
-            restore_err(&with_saved_tick(&empty, u64::MAX)),
+            restore_err(&legacy_log(cap + 1)),
             CommandError::TickTooLarge
         );
         assert_eq!(
-            restore_err(&with_saved_tick(&empty, empty_limit + 1)),
+            restore_err(&legacy_log(u64::MAX)),
             CommandError::TickTooLarge
         );
-        let at_empty_limit =
-            DestructionWorld::restore(&with_saved_tick(&empty, empty_limit)).unwrap();
-        assert_eq!(at_empty_limit.tick_index(), empty_limit);
 
-        let mut scheduled = DestructionWorld::new(3, 0);
-        scheduled
-            .enqueue_preserving_seq(impact(4, 1, Fixed64::ZERO, Fixed64::from_int(1)))
-            .unwrap();
-        let scheduled_bytes = scheduled.persist_bytes();
-        let scheduled_limit = restore_tick_limit(Some(4));
-        assert_eq!(scheduled_limit, 4 + budget::RESTORE_TICK_SLACK);
+        let snapped = live.persist_bytes();
         assert_eq!(
-            restore_err(&with_saved_tick(&scheduled_bytes, u64::MAX)),
-            CommandError::TickTooLarge
+            restore_err(&with_saved_tick(&snapped, u64::MAX)),
+            CommandError::BadSnapshot
         );
         assert_eq!(
-            restore_err(&with_saved_tick(&scheduled_bytes, scheduled_limit + 1)),
-            CommandError::TickTooLarge
+            restore_err(&with_saved_tick(&snapped, 0)),
+            CommandError::BadSnapshot
         );
-        let at_scheduled_limit =
-            DestructionWorld::restore(&with_saved_tick(&scheduled_bytes, scheduled_limit)).unwrap();
-        assert_eq!(at_scheduled_limit.tick_index(), scheduled_limit);
-        let just_under =
-            DestructionWorld::restore(&with_saved_tick(&scheduled_bytes, scheduled_limit - 1))
-                .unwrap();
-        assert_eq!(just_under.tick_index(), scheduled_limit - 1);
+    }
+
+    #[test]
+    fn idle_worlds_reload_their_own_log() {
+        let mut fresh = DestructionWorld::new(1, 0);
+        for _ in 0..301 {
+            fresh.tick();
+        }
+        let mut fresh_back = DestructionWorld::restore(&fresh.persist_bytes()).unwrap();
+        assert_same_world(&mut fresh, &mut fresh_back);
+        fresh.tick();
+        fresh_back.tick();
+        assert_same_world(&mut fresh, &mut fresh_back);
+
+        let mut gate = DestructionWorld::aravath_gate(0xA2A0_0001);
+        for _ in 0..50 {
+            gate.tick();
+        }
+        let mut gate_back = DestructionWorld::restore(&gate.persist_bytes()).unwrap();
+        assert_same_world(&mut gate, &mut gate_back);
+        for _ in 0..11 {
+            gate.tick();
+            gate_back.tick();
+        }
+        assert_same_world(&mut gate, &mut gate_back);
+
+        let mut late = DestructionWorld::aravath_gate(0xA2A0_0001);
+        for _ in 0..351 {
+            late.tick();
+        }
+        let mut late_back = DestructionWorld::restore(&late.persist_bytes()).unwrap();
+        assert_eq!(late_back.state_hash(), late.state_hash());
+        assert_eq!(late_back.persist_bytes(), late.persist_bytes());
+        late.tick();
+        late_back.tick();
+        assert_same_world(&mut late, &mut late_back);
 
         let mut high = DestructionWorld::new(9, 0);
         high.enqueue_preserving_seq(impact(u64::MAX, 1, Fixed64::ZERO, Fixed64::from_int(1)))
             .unwrap();
-        let high_bytes = high.persist_bytes();
-        assert_eq!(
-            restore_err(&with_saved_tick(&high_bytes, u64::MAX)),
-            CommandError::TickTooLarge
-        );
-        assert_eq!(
-            restore_err(&with_saved_tick(
-                &high_bytes,
-                MAX_RESTORE_TICK_LIMIT.saturating_add(1)
-            )),
-            CommandError::TickTooLarge
-        );
-        assert_eq!(restore_tick_limit(Some(u64::MAX)), MAX_RESTORE_TICK_LIMIT);
-        let at_ceiling =
-            DestructionWorld::restore(&with_saved_tick(&high_bytes, MAX_RESTORE_TICK_LIMIT))
-                .unwrap();
-        assert_eq!(at_ceiling.tick_index(), MAX_RESTORE_TICK_LIMIT);
-        let mut high_kept = DestructionWorld::restore(&high_bytes).unwrap();
-        assert_eq!(high_kept.tick_index(), 0);
-        assert_eq!(high_kept.state_hash(), high.state_hash());
-        assert_eq!(high_kept.persist_bytes(), high.persist_bytes());
+        let mut high_back = DestructionWorld::restore(&high.persist_bytes()).unwrap();
+        assert_eq!(high_back.tick_index(), 0);
+        assert_same_world(&mut high, &mut high_back);
+    }
+
+    #[test]
+    fn snapshot_rejects_a_node_count_past_the_cap() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        let magic = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state section");
+        let at = magic + super::NODE_COUNT_FROM_MAGIC;
+        assert_eq!(bytes[magic + 50], 1);
+        assert_eq!(&bytes[at..at + 8], &[0; 8]);
+
+        let mut nodes = bytes.clone();
+        let over_nodes = (budget::MAX_SNAPSHOT_NODES as u32).saturating_add(1);
+        nodes[at..at + 4].copy_from_slice(&over_nodes.to_le_bytes());
+        assert_eq!(restore_err(&nodes), CommandError::BadSnapshot);
+
+        let mut bonds = bytes;
+        let over_bonds = (budget::MAX_SNAPSHOT_BONDS as u32).saturating_add(1);
+        bonds[at + 4..at + 8].copy_from_slice(&over_bonds.to_le_bytes());
+        assert_eq!(restore_err(&bonds), CommandError::BadSnapshot);
     }
 }

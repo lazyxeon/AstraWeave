@@ -5,7 +5,9 @@
 //! those arrays when the chunk deforms.
 
 use crate::column_base::ColumnFns;
-use crate::command::{Brush, BrushOp, BrushShape};
+use crate::command::{
+    take_i16, take_i32, take_i8, take_u16, take_u8, Brush, BrushOp, BrushShape, CommandError,
+};
 use crate::octree::{VoxelDag, CHUNK_EXTENT};
 
 pub const CHUNK: i32 = CHUNK_EXTENT;
@@ -382,6 +384,203 @@ impl Terrain {
             self.remesh_len += 1;
         }
     }
+
+    pub(crate) fn write_saved(&self, out: &mut Vec<u8>) {
+        let used = self.slots.iter().filter(|slot| slot.used).count() as u8;
+        out.push(used);
+        for slot in self.slots.iter() {
+            if !slot.used {
+                continue;
+            }
+            out.extend_from_slice(&slot.coord.0.to_le_bytes());
+            out.extend_from_slice(&slot.coord.1.to_le_bytes());
+            out.push(u8::from(slot.loaded));
+            out.push(slot.brush_len);
+            for brush in slot.brushes.iter().take(slot.brush_len as usize) {
+                write_brush(out, *brush);
+            }
+            out.extend_from_slice(&slot.occ.height_len.to_le_bytes());
+            for cell in slot.occ.height.iter().take(slot.occ.height_len as usize) {
+                out.extend_from_slice(&cell.x.to_le_bytes());
+                out.extend_from_slice(&cell.z.to_le_bytes());
+                out.extend_from_slice(&cell.delta.to_le_bytes());
+            }
+            out.extend_from_slice(&slot.occ.density_len.to_le_bytes());
+            for cell in slot.occ.density.iter().take(slot.occ.density_len as usize) {
+                out.extend_from_slice(&cell.x.to_le_bytes());
+                out.extend_from_slice(&cell.y.to_le_bytes());
+                out.extend_from_slice(&cell.z.to_le_bytes());
+                out.extend_from_slice(&cell.density.to_le_bytes());
+            }
+        }
+        out.push(self.remesh_len as u8);
+        for index in 0..self.remesh_len {
+            out.extend_from_slice(&self.remesh[index].0.to_le_bytes());
+            out.extend_from_slice(&self.remesh[index].1.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn read_saved<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], CommandError> {
+        for slot in self.slots.iter_mut() {
+            *slot = ChunkSlot::empty();
+        }
+        self.remesh_len = 0;
+        let (used, mut bytes) = take_u8(bytes)?;
+        if used as usize > MAX_CHUNKS {
+            return Err(CommandError::BadSnapshot);
+        }
+        for index in 0..used as usize {
+            let (x, rest) = take_i32(bytes)?;
+            let (z, rest) = take_i32(rest)?;
+            let (loaded, rest) = take_u8(rest)?;
+            let (brush_len, rest) = take_u8(rest)?;
+            if brush_len as usize > MAX_BRUSHES {
+                return Err(CommandError::BadSnapshot);
+            }
+            let mut brushes = [Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [0, 0, 0],
+                radius: 1,
+                half_extents: [1, 1, 1],
+                strength: 1,
+            }; MAX_BRUSHES];
+            let mut rest = rest;
+            for brush in brushes.iter_mut().take(brush_len as usize) {
+                let (decoded, next) = read_brush(rest)?;
+                *brush = decoded;
+                rest = next;
+            }
+            let (height_len, rest) = take_u16(rest)?;
+            if height_len as usize > MAX_HEIGHT {
+                return Err(CommandError::BadSnapshot);
+            }
+            let mut height = [HeightCell {
+                x: 0,
+                z: 0,
+                delta: 0,
+            }; MAX_HEIGHT];
+            let mut rest = rest;
+            for cell in height.iter_mut().take(height_len as usize) {
+                let (cx, next) = take_i32(rest)?;
+                let (cz, next) = take_i32(next)?;
+                let (delta, next) = take_i32(next)?;
+                *cell = HeightCell {
+                    x: cx,
+                    z: cz,
+                    delta,
+                };
+                rest = next;
+            }
+            let (density_len, rest) = take_u16(rest)?;
+            if density_len as usize > MAX_DENSITY {
+                return Err(CommandError::BadSnapshot);
+            }
+            let mut density = [DensityCell {
+                x: 0,
+                y: 0,
+                z: 0,
+                density: 0,
+            }; MAX_DENSITY];
+            let mut rest = rest;
+            for cell in density.iter_mut().take(density_len as usize) {
+                let (cx, next) = take_i32(rest)?;
+                let (cy, next) = take_i32(next)?;
+                let (cz, next) = take_i32(next)?;
+                let (value, next) = take_i8(next)?;
+                *cell = DensityCell {
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                    density: value,
+                };
+                rest = next;
+            }
+            let slot = &mut self.slots[index];
+            slot.coord = (x, z);
+            slot.used = true;
+            slot.loaded = loaded != 0;
+            slot.brushes = brushes;
+            slot.brush_len = brush_len;
+            slot.occ.height = height;
+            slot.occ.height_len = height_len;
+            slot.occ.density = density;
+            slot.occ.density_len = density_len;
+            bytes = rest;
+        }
+        for index in 0..used as usize {
+            if self.slots[index].loaded {
+                rebuild_dag(&self.base, &mut self.slots[index]);
+            }
+        }
+        let (remesh_len, mut bytes) = take_u8(bytes)?;
+        if remesh_len as usize > self.remesh.len() {
+            return Err(CommandError::BadSnapshot);
+        }
+        self.remesh_len = remesh_len as usize;
+        for index in 0..self.remesh_len {
+            let (x, rest) = take_i32(bytes)?;
+            let (z, rest) = take_i32(rest)?;
+            self.remesh[index] = (x, z);
+            bytes = rest;
+        }
+        Ok(bytes)
+    }
+}
+
+fn write_brush(out: &mut Vec<u8>, brush: Brush) {
+    out.push(match brush.shape {
+        BrushShape::Sphere => 1,
+        BrushShape::Box => 2,
+        BrushShape::Capsule => 3,
+    });
+    out.push(match brush.op {
+        BrushOp::Subtract => 1,
+        BrushOp::Add => 2,
+        BrushOp::Smooth => 3,
+    });
+    for value in brush.origin {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&brush.radius.to_le_bytes());
+    for value in brush.half_extents {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&brush.strength.to_le_bytes());
+}
+
+fn read_brush(bytes: &[u8]) -> Result<(Brush, &[u8]), CommandError> {
+    let (shape, bytes) = take_u8(bytes)?;
+    let (op, bytes) = take_u8(bytes)?;
+    let (x, bytes) = take_i32(bytes)?;
+    let (y, bytes) = take_i32(bytes)?;
+    let (z, bytes) = take_i32(bytes)?;
+    let (radius, bytes) = take_u16(bytes)?;
+    let (hx, bytes) = take_u16(bytes)?;
+    let (hy, bytes) = take_u16(bytes)?;
+    let (hz, bytes) = take_u16(bytes)?;
+    let (strength, bytes) = take_i16(bytes)?;
+    Ok((
+        Brush {
+            shape: match shape {
+                1 => BrushShape::Sphere,
+                2 => BrushShape::Box,
+                3 => BrushShape::Capsule,
+                _ => return Err(CommandError::BadSnapshot),
+            },
+            op: match op {
+                1 => BrushOp::Subtract,
+                2 => BrushOp::Add,
+                3 => BrushOp::Smooth,
+                _ => return Err(CommandError::BadSnapshot),
+            },
+            origin: [x, y, z],
+            radius,
+            half_extents: [hx, hy, hz],
+            strength,
+        },
+        bytes,
+    ))
 }
 
 fn write_occupancy(slot: &ChunkSlot, out: &mut Vec<u8>) {
