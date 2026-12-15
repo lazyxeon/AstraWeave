@@ -3027,43 +3027,241 @@ mod tests {
     /// struct has to carry the same gate. Without it, clippy of a default
     /// build (`-D warnings`) rejects the struct as dead code.
     ///
-    /// `//` and `///` lines are not the gate. The attribute has to be the
-    /// line immediately above the only uncommented definition, so a commented
-    /// attribute or an earlier textual match does not pass.
+    /// Comments and string literals are not definitions. That includes
+    /// `//` and `///` lines, block comments, ordinary `"..."` strings, and
+    /// raw strings. Outside those, the checker requires exactly one
+    /// `struct ReadWait` and one `fn next_read_wait`, including when `pub`
+    /// or `pub(crate)` precedes the keyword. The line immediately above
+    /// that occurrence has to be `#[cfg(feature = "ollama")]`.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
         let (prod, _) = src.split_once("mod tests").expect("test module");
-        assert_ollama_gate_immediately_above(prod, "struct ReadWait {");
-        assert_ollama_gate_immediately_above(prod, "fn next_read_wait(");
+        assert_eq!(ollama_gate_error(prod, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(prod, "fn next_read_wait"), None);
     }
 
-    fn assert_ollama_gate_immediately_above(prod: &str, definition: &str) {
+    /// A definition inside a comment, a raw string, or a normal string is
+    /// not the struct. `pub` and `pub(crate)` are.
+    #[test]
+    fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
+        let gated = concat!(
+            "// struct ReadWait {\n",
+            "/// fn next_read_wait(\n",
+            "/* struct ReadWait { */\n",
+            "const RAW: &str = r#\"\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "struct ReadWait {\n",
+            "\"#;\n",
+            "const PLAIN: &str = \"#[cfg(feature = \\\"ollama\\\")] struct ReadWait {\";\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub(crate) struct ReadWait {\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub fn next_read_wait(\n",
+        );
+        assert_eq!(ollama_gate_error(gated, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(gated, "fn next_read_wait"), None);
+
+        let ungated_visible = concat!(
+            "const RAW: &str = r#\"\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "struct ReadWait {\n",
+            "\"#;\n",
+            "const PLAIN: &str = \"struct ReadWait {\";\n",
+            "// struct ReadWait {\n",
+            "pub struct ReadWait {\n",
+        );
+        let err = ollama_gate_error(ungated_visible, "struct ReadWait")
+            .expect("ungated pub struct was accepted");
+        assert!(
+            err.contains("missing the ollama cfg"),
+            "string or comment decoy hid the pub struct: {err}"
+        );
+
+        let both_visible = concat!(
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub struct ReadWait {\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub(crate) struct ReadWait {\n",
+        );
+        let err = ollama_gate_error(both_visible, "struct ReadWait")
+            .expect("two visible structs were accepted");
+        assert!(
+            err.contains("found 2"),
+            "a pub or pub(crate) struct was not counted: {err}"
+        );
+    }
+
+    fn ollama_gate_error(prod: &str, needle: &str) -> Option<String> {
         let gate = "#[cfg(feature = \"ollama\")]";
+        let masked = mask_strings_and_comments(prod);
         let lines: Vec<&str> = prod.lines().collect();
+        let masked_lines: Vec<&str> = masked.lines().collect();
+        assert_eq!(lines.len(), masked_lines.len(), "mask dropped a line");
         let mut hits = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.starts_with(definition) {
+        for (index, line) in masked_lines.iter().enumerate() {
+            if line_has_item(line, needle) {
                 hits.push(index);
             }
         }
-        assert_eq!(
-            hits.len(),
-            1,
-            "expected one uncommented `{definition}`, found {}",
-            hits.len()
-        );
+        if hits.len() != 1 {
+            return Some(format!("expected one `{needle}`, found {}", hits.len()));
+        }
         let index = hits[0];
-        assert!(index > 0, "`{definition}` is the first line");
-        assert_eq!(
-            lines[index - 1].trim(),
-            gate,
-            "`{definition}` is missing the ollama cfg on the line above it"
-        );
+        if index == 0 {
+            return Some(format!("`{needle}` is the first line"));
+        }
+        let above = lines[index - 1].trim();
+        if above != gate {
+            return Some(format!(
+                "`{needle}` is missing the ollama cfg on the line above it (found {above:?})"
+            ));
+        }
+        None
+    }
+
+    fn line_has_item(line: &str, needle: &str) -> bool {
+        let mut rest = line;
+        while let Some(pos) = rest.find(needle) {
+            let before_ok = pos == 0 || {
+                let before = rest.as_bytes()[pos - 1];
+                !before.is_ascii_alphanumeric() && before != b'_'
+            };
+            let after = pos + needle.len();
+            let after_ok = after >= rest.len() || {
+                let next = rest.as_bytes()[after];
+                !next.is_ascii_alphanumeric() && next != b'_'
+            };
+            if before_ok && after_ok {
+                return true;
+            }
+            rest = &rest[after.min(rest.len())..];
+        }
+        false
+    }
+
+    fn mask_strings_and_comments(src: &str) -> String {
+        let mut out = src.as_bytes().to_vec();
+        let mut i = 0;
+        while i < out.len() {
+            if out[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if starts_at(&out, i, b"//") {
+                blank_until_newline(&mut out, &mut i);
+                continue;
+            }
+            if starts_at(&out, i, b"/*") {
+                blank_block_comment(&mut out, &mut i);
+                continue;
+            }
+            if let Some(end) = string_literal_end(&out, i) {
+                blank_except_newlines(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        String::from_utf8(out).expect("mask kept utf-8")
+    }
+
+    fn starts_at(bytes: &[u8], i: usize, pat: &[u8]) -> bool {
+        bytes.get(i..i + pat.len()) == Some(pat)
+    }
+
+    fn blank_until_newline(out: &mut [u8], i: &mut usize) {
+        while *i < out.len() && out[*i] != b'\n' {
+            out[*i] = b' ';
+            *i += 1;
+        }
+    }
+
+    fn blank_except_newlines(out: &mut [u8], start: usize, end: usize) {
+        for byte in &mut out[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+
+    fn blank_block_comment(out: &mut [u8], i: &mut usize) {
+        let mut depth = 1usize;
+        blank_except_newlines(out, *i, (*i + 2).min(out.len()));
+        *i += 2;
+        while *i < out.len() && depth > 0 {
+            if out[*i] == b'\n' {
+                *i += 1;
+                continue;
+            }
+            if starts_at(out, *i, b"/*") {
+                depth += 1;
+                blank_except_newlines(out, *i, *i + 2);
+                *i += 2;
+                continue;
+            }
+            if starts_at(out, *i, b"*/") {
+                depth -= 1;
+                blank_except_newlines(out, *i, *i + 2);
+                *i += 2;
+                continue;
+            }
+            out[*i] = b' ';
+            *i += 1;
+        }
+    }
+
+    fn ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// End index, exclusive, of a string or raw string that starts at `i`.
+    ///
+    /// `b"..."`, `c"..."`, `r#"..."#`, and `br#"..."#` count. A lifetime or
+    /// an identifier that merely starts with `r` does not.
+    fn string_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+        if i > 0 && ident_byte(bytes[i - 1]) {
+            return None;
+        }
+        let mut j = i;
+        if bytes.get(j) == Some(&b'b') || bytes.get(j) == Some(&b'c') {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'r') {
+            let mut k = j + 1;
+            let mut hashes = 0usize;
+            while bytes.get(k) == Some(&b'#') {
+                hashes += 1;
+                k += 1;
+            }
+            if bytes.get(k) != Some(&b'"') {
+                return None;
+            }
+            let mut n = k + 1;
+            let closer = std::iter::repeat(b'#').take(hashes).collect::<Vec<_>>();
+            while n < bytes.len() {
+                if bytes[n] == b'"' && bytes.get(n + 1..n + 1 + hashes) == Some(closer.as_slice()) {
+                    return Some(n + 1 + hashes);
+                }
+                n += 1;
+            }
+            return Some(bytes.len());
+        }
+        if bytes.get(j) != Some(&b'"') {
+            return None;
+        }
+        let mut n = j + 1;
+        while n < bytes.len() && bytes[n] != b'\n' {
+            if bytes[n] == b'\\' {
+                n += 2;
+                continue;
+            }
+            if bytes[n] == b'"' {
+                return Some(n + 1);
+            }
+            n += 1;
+        }
+        Some(n.min(bytes.len()))
     }
 
     #[cfg(feature = "ollama")]
