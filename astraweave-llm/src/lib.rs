@@ -3015,7 +3015,7 @@ mod tests {
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
-        let (prod, _) = src.split_once("mod tests").expect("test module");
+        let prod = source_before_test_module(src);
         let prompt_banner = format!("{}{}", "PROMPT SENT TO ", "LOCAL LLM");
         let response_banner = format!("{}{}", "LOCAL LLM RAW ", "RESPONSE");
         assert!(!prod.contains(prompt_banner.as_str()));
@@ -3027,22 +3027,25 @@ mod tests {
     /// struct has to carry the same gate. Without it, clippy of a default
     /// build (`-D warnings`) rejects the struct as dead code.
     ///
-    /// Comments and string literals are not definitions. That includes
-    /// `//` and `///` lines, block comments, ordinary `"..."` strings, and
-    /// raw strings. Outside those, the checker requires exactly one
-    /// `struct ReadWait` and one `fn next_read_wait`, including when `pub`
-    /// or `pub(crate)` precedes the keyword. The line immediately above
-    /// that occurrence has to be `#[cfg(feature = "ollama")]`.
+    /// Comments and string literals are not definitions. The checker masks
+    /// those first (`//`, `///`, block comments, ordinary strings, and raw
+    /// strings), then cuts at the `#[cfg(test)]` `mod tests` item that
+    /// mask left in place. A `mod tests` inside a string or a comment does
+    /// not end the scan. In the prefix it requires exactly one
+    /// `struct ReadWait` and one `fn next_read_wait`, including a `pub` or
+    /// `pub(crate)` prefix. The original line immediately above that hit
+    /// has to be `#[cfg(feature = "ollama")]`.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
-        let (prod, _) = src.split_once("mod tests").expect("test module");
+        let prod = source_before_test_module(src);
         assert_eq!(ollama_gate_error(prod, "struct ReadWait"), None);
         assert_eq!(ollama_gate_error(prod, "fn next_read_wait"), None);
     }
 
     /// A definition inside a comment, a raw string, or a normal string is
-    /// not the struct. `pub` and `pub(crate)` are.
+    /// not the struct. `pub` and `pub(crate)` are. A `mod tests` in a
+    /// string or a comment does not hide a later struct.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3090,6 +3093,78 @@ mod tests {
             err.contains("found 2"),
             "a pub or pub(crate) struct was not counted: {err}"
         );
+
+        let cut_decoys = [
+            ("string", "const MARK: &str = \"mod tests\";"),
+            ("line comment", "// mod tests"),
+            ("raw string", "const MARK: &str = r#\"mod tests\"#;"),
+            ("block comment", "/* mod tests */"),
+        ];
+        let mut hidden = Vec::new();
+        for (label, decoy) in cut_decoys {
+            let src = ungated_after_mod_tests_decoy(decoy);
+            let prod = source_before_test_module(&src);
+            match ollama_gate_error(prod, "struct ReadWait") {
+                Some(err) => assert!(
+                    err.contains("found 2"),
+                    "{label} decoy did not count the ungated struct: {err}"
+                ),
+                None => hidden.push(label),
+            }
+        }
+        assert!(
+            hidden.is_empty(),
+            "mod tests decoy hid an ungated struct: {}",
+            hidden.join(", ")
+        );
+    }
+
+    fn ungated_after_mod_tests_decoy(decoy: &str) -> String {
+        format!(
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {{\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n{decoy}\npub struct ReadWait {{\n#[cfg(test)]\nmod tests {{\n"
+        )
+    }
+
+    /// Source before the `#[cfg(test)] mod tests` item that remains after
+    /// strings and comments are masked. The cut index is into `src`.
+    fn source_before_test_module(src: &str) -> &str {
+        let masked = mask_strings_and_comments(src);
+        let cut = test_module_cut(&masked).expect("test module");
+        &src[..cut]
+    }
+
+    fn test_module_cut(masked: &str) -> Option<usize> {
+        let needle = "mod tests";
+        let mut from = 0usize;
+        while let Some(rel) = masked[from..].find(needle) {
+            let at = from + rel;
+            if item_boundary(masked, at, needle.len()) && cfg_test_introduces(masked, at) {
+                return Some(at);
+            }
+            from = at + needle.len();
+        }
+        None
+    }
+
+    fn item_boundary(src: &str, at: usize, len: usize) -> bool {
+        let bytes = src.as_bytes();
+        let before_ok = at == 0 || !ident_byte(bytes[at - 1]);
+        let after = at + len;
+        let after_ok = after >= bytes.len() || !ident_byte(bytes[after]);
+        before_ok && after_ok
+    }
+
+    fn cfg_test_introduces(src: &str, mod_at: usize) -> bool {
+        let line_start = src[..mod_at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if src[line_start..mod_at].trim() == "#[cfg(test)]" {
+            return true;
+        }
+        if line_start == 0 {
+            return false;
+        }
+        let prev = &src[..line_start - 1];
+        let prev_start = prev.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        prev[prev_start..].trim() == "#[cfg(test)]"
     }
 
     fn ollama_gate_error(prod: &str, needle: &str) -> Option<String> {
