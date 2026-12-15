@@ -3026,20 +3026,43 @@ mod tests {
     /// `next_read_wait` is ollama-only. `ReadWait` is its result, so the
     /// struct has to carry the same gate. Without it, clippy of a default
     /// build (`-D warnings`) rejects the struct as dead code.
+    ///
+    /// `//` and `///` lines are not the gate. The attribute has to be the
+    /// line immediately above the only uncommented definition, so a commented
+    /// attribute or an earlier textual match does not pass.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
         let (prod, _) = src.split_once("mod tests").expect("test module");
+        assert_ollama_gate_immediately_above(prod, "struct ReadWait {");
+        assert_ollama_gate_immediately_above(prod, "fn next_read_wait(");
+    }
+
+    fn assert_ollama_gate_immediately_above(prod: &str, definition: &str) {
         let gate = "#[cfg(feature = \"ollama\")]";
-        let struct_at = prod.find("struct ReadWait {").expect("struct");
-        let fn_at = prod.find("fn next_read_wait(").expect("fn");
-        assert!(
-            prod[..struct_at].trim_end().ends_with(gate),
-            "ReadWait is constructed only by next_read_wait"
+        let lines: Vec<&str> = prod.lines().collect();
+        let mut hits = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with(definition) {
+                hits.push(index);
+            }
+        }
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected one uncommented `{definition}`, found {}",
+            hits.len()
         );
-        assert!(
-            prod[..fn_at].trim_end().ends_with(gate),
-            "next_read_wait is ollama-only"
+        let index = hits[0];
+        assert!(index > 0, "`{definition}` is the first line");
+        assert_eq!(
+            lines[index - 1].trim(),
+            gate,
+            "`{definition}` is missing the ollama cfg on the line above it"
         );
     }
 
