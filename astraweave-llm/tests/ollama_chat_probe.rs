@@ -1139,16 +1139,28 @@ fn read_once_stops_after_the_interrupt_cap() {
 
 #[test]
 fn read_http_request_drains_the_post_body() {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (drained_tx, drained_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
     let server = start_server(move |listener, shutdown| {
         let Some(mut sock) = accept_client(&listener, &shutdown) else {
             return;
         };
-        read_http_request(&mut sock);
+        let drained = read_http_request(&mut sock);
+        if drained_tx.send(drained).is_err() {
+            return;
+        }
+        // The follow-up read waits until the test has checked `drained` and
+        // shut the write side. Reading before that shutdown returns 0 when
+        // this call ignored `Content-Length` and blocked until EOF.
+        if closed_rx.recv().is_err() {
+            return;
+        }
+        let _ = sock.set_read_timeout(Some(MOCK_READ_TIMEOUT));
         use std::io::Read;
         let mut buf = [0u8; 8];
         let n = sock.read(&mut buf).expect("read after body");
-        let _ = done_tx.send(n);
+        let _ = read_tx.send((n, buf));
         let _ = shutdown.recv();
     });
     let mut client = std::net::TcpStream::connect(server.addr()).expect("connect");
@@ -1161,13 +1173,24 @@ fn read_http_request_drains_the_post_body() {
     client.write_all(header.as_bytes()).expect("headers");
     client.write_all(&body).expect("body");
     client.flush().expect("flush");
+    let drained = drained_rx
+        .recv_timeout(buffered_result_wait())
+        .expect("read_http_request returned while the write side was open");
+    assert_eq!(
+        drained,
+        header.len() + body.len(),
+        "request was not drained before the client closed"
+    );
     client
         .shutdown(std::net::Shutdown::Write)
         .expect("shutdown");
-    let n = done_rx
+    closed_tx.send(()).expect("write side is shut");
+    let (n, buf) = read_rx
         .recv_timeout(MOCK_READ_TIMEOUT)
-        .expect("server finished the drain");
-    assert_eq!(n, 0, "POST body was still unread");
+        .expect("follow-up read");
+    assert_eq!(n, 0, "POST body was still unread: {buf:?}");
+    drop(client);
+    drop(server);
 }
 
 #[test]
