@@ -143,7 +143,6 @@ jobs:
           AW_CI_DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
         run: bash scripts/ci/run-gate.sh
 
       - name: sccache stats
@@ -186,7 +185,6 @@ jobs:
         env:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
           AW_CI_ARCHIVE_OUT: target/nextest-archive.tar.zst
           # Debuginfo is link time and artifact size. Test behavior does not
           # change: debug assertions stay on.
@@ -228,8 +226,7 @@ jobs:
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
           set -euo pipefail
-          pkgs=",${AW_CI_PACKAGES},"
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",aw-net-client,"* ]]; then
+          if bash scripts/ci/crate_is_selected.sh aw-net-client; then
             cargo nextest run --locked --profile ci-pr -p aw-net-client --test family1_client_binary --test family3_client_binary_wrong_key
           else
             echo "aw-net-client is not in the affected set; skipping the client binaries"
@@ -244,17 +241,19 @@ jobs:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          pkgs=",${AW_CI_PACKAGES},"
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-llm,"* ]]; then
+          ran=false
+          if bash scripts/ci/crate_is_selected.sh astraweave-llm; then
             cargo nextest run --locked --profile ci-pr -p astraweave-llm --features ollama --test loopback_http_proxy --test ollama_chat_probe
             cargo nextest run --locked --profile ci-pr -p astraweave-llm --features ollama --lib ollama_assembled
             cargo nextest run --locked --profile ci-pr -p astraweave-llm --features ollama --lib a_saturated_limit_is_refused stops_before_the_rest_of_the_body ndjson_scan_
+            ran=true
           fi
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-embeddings,"* ]]; then
+          if bash scripts/ci/crate_is_selected.sh astraweave-embeddings; then
             cargo nextest run --locked --profile ci-pr -p astraweave-embeddings --features http --test declared_body_timeout
             cargo nextest run --locked --profile ci-pr -p astraweave-embeddings --features http --lib embedding_cap_fits_a_normal_batch embedding_rows_follow_their_index
+            ran=true
           fi
-          if [ "$AW_CI_FULL" != "true" ] && [[ "$pkgs" != *",astraweave-llm,"* ]] && [[ "$pkgs" != *",astraweave-embeddings,"* ]]; then
+          if [ "$ran" = false ]; then
             echo "Model crates are not in the affected set; skipping the ollama feature tests"
           fi
 
@@ -355,7 +354,6 @@ jobs:
         env:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
           AW_CI_ARCHIVE_OUT: target/nextest-archive.tar.zst
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: bash scripts/ci/run-tests.sh
@@ -389,17 +387,19 @@ jobs:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          pkgs=",${AW_CI_PACKAGES},"
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-llm,"* ]]; then
+          ran=false
+          if bash scripts/ci/crate_is_selected.sh astraweave-llm; then
             cargo nextest run --locked --profile ci -p astraweave-llm --features ollama --test loopback_http_proxy --test ollama_chat_probe
             cargo nextest run --locked --profile ci -p astraweave-llm --features ollama --lib ollama_assembled
             cargo nextest run --locked --profile ci -p astraweave-llm --features ollama --lib a_saturated_limit_is_refused stops_before_the_rest_of_the_body ndjson_scan_
+            ran=true
           fi
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-embeddings,"* ]]; then
+          if bash scripts/ci/crate_is_selected.sh astraweave-embeddings; then
             cargo nextest run --locked --profile ci -p astraweave-embeddings --features http --test declared_body_timeout
             cargo nextest run --locked --profile ci -p astraweave-embeddings --features http --lib embedding_cap_fits_a_normal_batch embedding_rows_follow_their_index
+            ran=true
           fi
-          if [ "$AW_CI_FULL" != "true" ] && [[ "$pkgs" != *",astraweave-llm,"* ]] && [[ "$pkgs" != *",astraweave-embeddings,"* ]]; then
+          if [ "$ran" = false ]; then
             echo "Model crates are not in the affected set; skipping the model HTTP probes"
           fi
 
@@ -492,21 +492,15 @@ jobs:
         env:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
           set -euo pipefail
           if [ "$AW_CI_FULL" = "true" ]; then
+            # EXCLUDED_PACKAGES is the workflow-level literal. It is not an
+            # expression, so the unquoted split is the exclude-flag list.
             # shellcheck disable=SC2086
-            cargo check --locked --workspace ${AW_CI_EXCLUDES}
+            cargo check --locked --workspace ${EXCLUDED_PACKAGES}
           else
-            IFS=',' read -ra pkgs <<< "$AW_CI_PACKAGES"
-            args=(cargo check --locked)
-            for pkg in "${pkgs[@]}"; do
-              if [ -n "$pkg" ]; then
-                args+=(-p "$pkg")
-              fi
-            done
-            "${args[@]}"
+            bash scripts/ci/msrv-check-packages.sh
           fi
 
   pr-rust-checks:
@@ -529,6 +523,7 @@ jobs:
           AW_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
           set -euo pipefail
+          bash scripts/ci/log-check-inputs.sh pr-rust
           changes="$CHANGES_RESULT"
           gate="$GATE_RESULT"
           linux_build="$LINUX_BUILD_RESULT"
@@ -538,14 +533,13 @@ jobs:
           docs="$DOCS_ONLY"
           full="$AW_FULL"
           packages="$AW_PACKAGES"
-          echo "changes=$changes gate=$gate linux_build=$linux_build linux=$linux windows=$windows msrv=$msrv docs_only=$docs full=$full"
           [ "$changes" = "success" ]
           [ "$gate" = "success" ]
           if [ "$docs" = "true" ]; then
             echo "Docs-only pull request; compile jobs were not required"
             exit 0
           fi
-          if [ "$full" != "true" ] && [ -z "$packages" ]; then
+          if [ "$full" != "true" ] && [ "$packages" = "" ]; then
             echo "No crates changed; fmt gate is sufficient"
             exit 0
           fi
@@ -592,7 +586,6 @@ jobs:
         id: workspace-nextest
         env:
           AW_CI_FULL: "true"
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
         run: bash scripts/ci/run-tests.sh
 
       - name: Feature-gated tests
@@ -634,7 +627,6 @@ jobs:
       - name: Archive tests once
         env:
           AW_CI_FULL: "true"
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
           AW_CI_ARCHIVE_OUT: target/nextest-archive.tar.zst
           # Debuginfo is most of the Windows link time and the artifact size.
           # Test behavior does not change.
@@ -734,9 +726,9 @@ jobs:
           PARTS_RESULT: ${{ needs.test-full-windows-part.result }}
         run: |
           set -euo pipefail
+          bash scripts/ci/log-check-inputs.sh windows-full
           build="$BUILD_RESULT"
           parts="$PARTS_RESULT"
-          echo "build=$build parts=$parts"
           [ "$build" = "success" ]
           [ "$parts" = "success" ]
 

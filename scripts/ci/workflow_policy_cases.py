@@ -2915,7 +2915,9 @@ _CI_ACTION_PINS: dict[str, tuple[str, str, int]] = {
 _CI_SHA = re.compile(r"^[0-9a-f]{40}$")
 _CI_VERSION_COMMENT = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 # Twelve expressions that used to sit inside run: blocks. One concurrency line
-# holds two ${{ tokens, so the file has 60 tokens on 59 lines.
+# holds two ${{ tokens. AW_CI_EXCLUDES is not in this list: the workflow reads
+# the literal EXCLUDED_PACKAGES env instead.
+_CI_EXPRESSION_COUNT = 54
 _CI_RUN_ENV = (
     "EVENT_NAME: ${{ github.event_name }}",
     "CHANGES_RESULT: ${{ needs.changes.result }}",
@@ -2929,20 +2931,6 @@ _CI_RUN_ENV = (
     "AW_PACKAGES: ${{ needs.changes.outputs.packages }}",
     "BUILD_RESULT: ${{ needs.test-full-windows-build.result }}",
     "PARTS_RESULT: ${{ needs.test-full-windows-part.result }}",
-)
-_CI_QUOTED_SHELL = (
-    '"$EVENT_NAME"',
-    '"$CHANGES_RESULT"',
-    '"$GATE_RESULT"',
-    '"$LINUX_BUILD_RESULT"',
-    '"$LINUX_RESULT"',
-    '"$WINDOWS_RESULT"',
-    '"$MSRV_RESULT"',
-    '"$DOCS_ONLY"',
-    '"$AW_FULL"',
-    '"$AW_PACKAGES"',
-    '"$BUILD_RESULT"',
-    '"$PARTS_RESULT"',
 )
 
 
@@ -3002,12 +2990,13 @@ def _ci_yaml_uses(doc: dict) -> list[str]:
     return found
 
 
-_CI_DIGEST = re.compile(r"@sha256:([0-9a-fA-F]{64})(?![0-9a-fA-F])")
+# Full-string match. Nothing is stripped. A '#' or a space means the digest
+# is not this reference's own suffix.
+_CI_DIGEST_REF = re.compile(r"^[^#\s]*@sha256:[0-9a-f]{64}$")
 _CI_ONLY_WORKSPACE_CLAIM = "only through the workspace test runs"
 _CI_RELEASE_UI_PACKAGE = "-p astraweave-ui"
-# with.script is the executed input of actions/github-script and of actions
-# that take the same input name.
-_CI_SCRIPT_INPUTS = frozenset({"script"})
+_CI_SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
+_CI_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 
 
 def _ci_third_party(uses: str) -> bool:
@@ -3015,8 +3004,10 @@ def _ci_third_party(uses: str) -> bool:
 
 
 def _ci_require_digest(ref: str, where: str) -> None:
-    if _CI_DIGEST.search(ref) is None:
-        raise AssertionError(f"{where}: container ref {ref!r} has no @sha256 digest")
+    if _CI_DIGEST_REF.fullmatch(ref) is None:
+        raise AssertionError(
+            f"{where}: container ref {ref!r} is not pinned to a trailing @sha256 digest"
+        )
 
 
 def _ci_container_image(container: object) -> str | None:
@@ -3131,6 +3122,16 @@ def assert_ci_permissions(text: str) -> None:
             raise AssertionError(f"{job_name} grants {job['permissions']}")
 
 
+def _ci_mapping_value(mapping: object, name: str) -> object:
+    """First value whose key casefolds to name. Actions input names are case-insensitive."""
+    if not isinstance(mapping, dict):
+        return None
+    for key, value in mapping.items():
+        if str(key).lower() == name:
+            return value
+    return None
+
+
 def _ci_add_shell(found: list[tuple[str, str]], where: str, shell: object) -> None:
     if isinstance(shell, str):
         found.append((where, shell))
@@ -3139,22 +3140,23 @@ def _ci_add_shell(found: list[tuple[str, str]], where: str, shell: object) -> No
 def _ci_executed_texts(doc: dict) -> list[tuple[str, str]]:
     """run, shell, defaults.run.shell, and with.script values.
 
-    Actions interpolates shell and script inputs before execution. A with
-    value that is not a script input stays out of this list.
+    shell and script match case-insensitively (Shell, SCRIPT). Actions
+    interpolates those inputs before execution. A with value that is not a
+    script input stays out of this list.
     """
     found: list[tuple[str, str]] = []
     defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
-    workflow_run = defaults.get("run") if isinstance(defaults, dict) else None
+    workflow_run = _ci_mapping_value(defaults, "run")
     if isinstance(workflow_run, dict):
-        _ci_add_shell(found, "defaults.run.shell", workflow_run.get("shell"))
+        _ci_add_shell(found, "defaults.run.shell", _ci_mapping_value(workflow_run, "shell"))
     for job_name, job in (doc.get("jobs") or {}).items():
         if not isinstance(job, dict):
             continue
-        job_defaults = job.get("defaults") if isinstance(job.get("defaults"), dict) else {}
-        job_run = job_defaults.get("run") if isinstance(job_defaults, dict) else None
+        job_defaults = _ci_mapping_value(job, "defaults")
+        job_run = _ci_mapping_value(job_defaults, "run")
         if isinstance(job_run, dict):
             _ci_add_shell(
-                found, f"{job_name} defaults.run.shell", job_run.get("shell")
+                found, f"{job_name} defaults.run.shell", _ci_mapping_value(job_run, "shell")
             )
         for index, step in enumerate(job.get("steps") or [], 1):
             if not isinstance(step, dict):
@@ -3163,12 +3165,12 @@ def _ci_executed_texts(doc: dict) -> list[tuple[str, str]]:
             run = step.get("run")
             if isinstance(run, str):
                 found.append((f"{where} run", run))
-            _ci_add_shell(found, f"{where} shell", step.get("shell"))
-            with_ = step.get("with")
+            _ci_add_shell(found, f"{where} shell", _ci_mapping_value(step, "shell"))
+            with_ = _ci_mapping_value(step, "with")
             if not isinstance(with_, dict):
                 continue
             for key, value in with_.items():
-                if key in _CI_SCRIPT_INPUTS and isinstance(value, str):
+                if str(key).lower() == "script" and isinstance(value, str):
                     found.append((f"{where} with.{key}", value))
     return found
 
@@ -3182,236 +3184,293 @@ def ci_run_expression_hits(text: str) -> list[str]:
     return hits
 
 
-def _ci_shell_names() -> tuple[str, ...]:
-    names = []
-    for quoted in _CI_QUOTED_SHELL:
-        if not (quoted.startswith('"$') and quoted.endswith('"')):
-            raise AssertionError(f"quoted shell form is not \"$NAME\": {quoted}")
-        names.append(quoted[2:-1])
-    return tuple(names)
+def _ci_expression_env_names(doc: dict) -> set[str]:
+    """Step and job env names whose value contains ${{ . Workflow env is not included."""
+    names: set[str] = set()
+
+    def take(env: object) -> None:
+        if not isinstance(env, dict):
+            return
+        for key, value in env.items():
+            if isinstance(value, str) and "${{" in value:
+                names.add(str(key))
+
+    for job in (doc.get("jobs") or {}).values():
+        if not isinstance(job, dict):
+            continue
+        take(job.get("env"))
+        for step in job.get("steps") or []:
+            if isinstance(step, dict):
+                take(step.get("env"))
+    return names
 
 
-def _names_anywhere(text: str, names: tuple[str, ...]) -> list[str]:
-    """Watched `$NAME` / `${NAME}` tokens, including inside quotes."""
-    hits: list[str] = []
+def _ci_run_scripts(doc: dict) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                found.append((f"{job_name} step {index} run", step["run"]))
+    return found
+
+
+def _ci_assignment_edges(script: str) -> list[tuple[str, str, tuple[int, int]]]:
+    """Plain assignments name="$SRC" or name="${SRC}" at a command position.
+
+    The value is the whole quoted word. Returns (target, source, expansion span).
+    """
+    edges: list[tuple[str, str, tuple[int, int]]] = []
+    pattern = re.compile(
+        rf"(?m)(?:^|[;&|(])[ \t]*({_CI_NAME})=\"(?:\$({_CI_NAME})|\$\{{({_CI_NAME})\}})\""
+    )
+    for match in pattern.finditer(script):
+        target = match.group(1)
+        if match.group(2) is not None:
+            source = match.group(2)
+            span = (match.start(2) - 1, match.end(2))
+        else:
+            source = match.group(3)
+            span = (match.start(3) - 2, match.end(3) + 1)
+        text = script[span[0] : span[1]]
+        expect = f"${source}" if match.group(2) is not None else "${" + source + "}"
+        if text != expect:
+            raise AssertionError(f"assignment span {text!r} is not {expect!r}")
+        edges.append((target, source, span))
+    return edges
+
+
+def _ci_test_spans(script: str, names: set[str]) -> set[tuple[int, int]]:
+    """Left operand of '=' or '!=' inside a single-bracket test."""
+    spans: set[tuple[int, int]] = set()
     for name in names:
-        if re.search(rf"\$(?:{re.escape(name)}\b|{{\s*{re.escape(name)}\b)", text):
-            hits.append(name)
-    return hits
+        pattern = re.compile(
+            rf"(?<!\[)\[(?!\[)[ \t]*\"(\${re.escape(name)}|\$\{{{re.escape(name)}\}})\""
+            rf"[ \t]*(?:!=|=(?!=))[ \t]+[^\]\n;]*\]"
+        )
+        for match in pattern.finditer(script):
+            spans.add((match.start(1), match.end(1)))
+    return spans
 
 
-def _skip_shell_ws(script: str, i: int) -> int:
-    while i < len(script) and script[i] in " \t":
-        i += 1
-    return i
+def _ci_watched_occurrences(script: str, names: set[str]) -> list[tuple[int, int, str]]:
+    found: list[tuple[int, int, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for name in names:
+        for match in re.finditer(rf"\$\{{{re.escape(name)}\}}", script):
+            found.append((match.start(), match.end(), name))
+            occupied.append((match.start(), match.end()))
+
+    def covered(start: int) -> bool:
+        return any(a <= start < b for a, b in occupied)
+
+    for name in names:
+        for match in re.finditer(rf"\${re.escape(name)}\b", script):
+            if covered(match.start()):
+                continue
+            found.append((match.start(), match.end(), name))
+        for match in re.finditer(r"\$\{[^{}]*\}", script):
+            body = script[match.start() + 2 : match.end() - 1]
+            if body == name:
+                continue
+            if re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", body
+            ):
+                found.append((match.start(), match.end(), name))
+    return found
 
 
-def _at_shell_word(script: str, i: int, word: str) -> bool:
-    if not script.startswith(word, i):
-        return False
-    if i > 0 and (script[i - 1].isalnum() or script[i - 1] == "_"):
-        return False
-    after = i + len(word)
-    if after < len(script) and (script[after].isalnum() or script[after] == "_"):
-        return False
-    return True
+def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
+    """Expansions of watched names outside the two allowlisted forms.
+
+    name="$WATCHED" and name="${WATCHED}" are allowed, and the target becomes
+    watched for the rest of this script. [ "$WATCHED" = ... ] and
+    [ "$WATCHED" != ... ] are allowed when the expansion is the whole left operand.
+    """
+    watched = set(names)
+    edges = _ci_assignment_edges(script)
+    changed = True
+    while changed:
+        changed = False
+        for target, source, _span in edges:
+            if source in watched and target not in watched:
+                watched.add(target)
+                changed = True
+    allowed = {span for _target, source, span in edges if source in watched}
+    allowed |= _ci_test_spans(script, watched)
+    violations: list[str] = []
+    for start, end, name in _ci_watched_occurrences(script, watched):
+        if (start, end) not in allowed:
+            violations.append(name)
+    return violations
 
 
-def _extract_command_sub(script: str, i: int) -> tuple[str, int]:
-    """i points at `$` of `$(`. Return the body and the index after the `)`."""
-    depth = 1
-    j = i + 2
+def _ci_bare_segments(script: str) -> list[str]:
+    """Split on command separators outside quotes. '(' starts a nested command."""
+    parts: list[str] = []
+    buf: list[str] = []
     state = "bare"
+    index = 0
     length = len(script)
-    while j < length:
-        ch = script[j]
+    while index < length:
+        ch = script[index]
         if state == "single":
+            buf.append(ch)
             if ch == "'":
                 state = "bare"
-            j += 1
-            continue
-        if ch == "\\" and j + 1 < length and state != "single":
-            j += 2
+            index += 1
             continue
         if state == "double":
+            buf.append(ch)
+            if ch == "\\" and index + 1 < length:
+                buf.append(script[index + 1])
+                index += 2
+                continue
             if ch == '"':
                 state = "bare"
-            elif script.startswith("$(", j):
-                depth += 1
-                j += 2
-                continue
-            j += 1
+            index += 1
             continue
         if ch == "'":
             state = "single"
-            j += 1
+            buf.append(ch)
+            index += 1
             continue
         if ch == '"':
             state = "double"
-            j += 1
+            buf.append(ch)
+            index += 1
             continue
-        if script.startswith("$(", j):
-            depth += 1
-            j += 2
+        if ch == "\\" and index + 1 < length:
+            buf.append(ch)
+            buf.append(script[index + 1])
+            index += 2
             continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return script[i + 2 : j], j + 1
-        j += 1
-    return script[i + 2 :], length
-
-
-def _extract_backtick(script: str, i: int) -> tuple[str, int]:
-    """i points at the opening backtick. Return the body and the index after."""
-    j = i + 1
-    length = len(script)
-    while j < length:
-        if script[j] == "\\" and j + 1 < length:
-            j += 2
+        if ch in "\n;&|(":
+            parts.append("".join(buf))
+            buf = []
+            index += 1
             continue
-        if script[j] == "`":
-            return script[i + 1 : j], j + 1
-        j += 1
-    return script[i + 1 :], length
+        buf.append(ch)
+        index += 1
+    parts.append("".join(buf))
+    return parts
 
 
-def _read_shell_arg(script: str, i: int) -> tuple[str, int]:
-    """One shell word. Quotes are stripped so the caller re-parses the text."""
-    i = _skip_shell_ws(script, i)
-    if i >= len(script):
-        return "", i
-    quote = script[i]
-    if quote in "\"'":
-        j = i + 1
-        chars: list[str] = []
-        while j < len(script):
-            if script[j] == "\\" and quote == '"' and j + 1 < len(script):
-                chars.append(script[j + 1])
-                j += 2
-                continue
-            if script[j] == quote:
-                return "".join(chars), j + 1
-            chars.append(script[j])
-            j += 1
-        return "".join(chars), len(script)
-    j = i
-    while j < len(script) and script[j] not in " \t\n;&|":
-        j += 1
-    return script[i:j], j
+def _ci_words(segment: str) -> list[str]:
+    words: list[str] = []
+    index = 0
+    length = len(segment)
+    while index < length:
+        while index < length and segment[index] in " \t":
+            index += 1
+        if index >= length:
+            break
+        if segment[index] in "\"'":
+            quote = segment[index]
+            index += 1
+            chars: list[str] = []
+            while index < length and segment[index] != quote:
+                if segment[index] == "\\" and quote == '"' and index + 1 < length:
+                    chars.append(segment[index + 1])
+                    index += 2
+                    continue
+                chars.append(segment[index])
+                index += 1
+            if index < length and segment[index] == quote:
+                index += 1
+            words.append("".join(chars))
+            continue
+        start = index
+        while index < length and segment[index] not in " \t":
+            index += 1
+        words.append(segment[start:index])
+    return words
 
 
-def _unquoted_shell_expansions(script: str, names: tuple[str, ...]) -> list[str]:
-    """Watched names expanded outside a plain double-quoted use.
+_CI_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "else",
+        "elif",
+        "do",
+        "while",
+        "until",
+        "for",
+        "fi",
+        "done",
+        "esac",
+        "{",
+        "!",
+        "time",
+    }
+)
 
-    A `$NAME` inside `$(...)` or backticks is a hit even when that region is
-    double-quoted or the name itself is single-quoted. `eval`, `bash -c`, and
-    `sh -c` re-parse their argument, so that argument is scanned again.
+
+def ci_reparse_bans(script: str) -> list[str]:
+    """Command-word eval, and bash/sh/dash/zsh invoked with a -c option.
+
+    Combined short flags (-lc, -ec) count. A long option may precede -c
+    (bash --posix -c). --command counts as -c. Assignments and shell keywords
+    before the command word are skipped.
     """
-    wanted = set(names)
     hits: list[str] = []
-    state = "bare"
-    i = 0
-    length = len(script)
-
-    def take_reparsed(word: str, start: int) -> int:
-        arg, end = _read_shell_arg(script, start)
-        if word != "eval" and not arg:
-            return start
-        hits.extend(_unquoted_shell_expansions(arg, names))
-        return end
-
-    while i < length:
-        ch = script[i]
-        if state == "single":
-            if ch == "'":
-                state = "bare"
-            i += 1
+    assign = re.compile(rf"{_CI_NAME}=.*")
+    for segment in _ci_bare_segments(script):
+        words = _ci_words(segment)
+        index = 0
+        while index < len(words) and (
+            words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
+        ):
+            index += 1
+        if index >= len(words):
             continue
-        if ch == "\\" and i + 1 < length:
-            i += 2
+        word = words[index]
+        if word == "eval":
+            hits.append("eval")
             continue
-        if state == "bare":
-            if _at_shell_word(script, i, "eval"):
-                i = take_reparsed("eval", _skip_shell_ws(script, i + 4))
+        if word not in _CI_SHELLS:
+            continue
+        for option in words[index + 1 :]:
+            if option == "--":
+                break
+            if option in ("-c", "--command"):
+                hits.append(word)
+                break
+            if option.startswith("--"):
                 continue
-            for word in ("bash", "sh"):
-                if _at_shell_word(script, i, word):
-                    nxt = _skip_shell_ws(script, i + len(word))
-                    if _at_shell_word(script, nxt, "-c"):
-                        i = take_reparsed(word, _skip_shell_ws(script, nxt + 2))
-                        break
-            else:
-                word = ""
-            if word:
+            if option.startswith("-") and "c" in option[1:]:
+                hits.append(word)
+                break
+            if option.startswith("-"):
                 continue
-        if state == "double" and ch == '"':
-            state = "bare"
-            i += 1
-            continue
-        if ch == '"':
-            state = "double"
-            i += 1
-            continue
-        if ch == "'":
-            state = "single"
-            i += 1
-            continue
-        if script.startswith("$(", i):
-            body, i = _extract_command_sub(script, i)
-            hits.extend(_names_anywhere(body, names))
-            continue
-        if ch == "`":
-            body, i = _extract_backtick(script, i)
-            hits.extend(_names_anywhere(body, names))
-            continue
-        if ch == "$":
-            name, i = _read_shell_expansion(script, i)
-            if state == "bare" and name in wanted:
-                hits.append(name)
-            continue
-        i += 1
+            break
     return hits
-
-
-def _read_shell_expansion(script: str, i: int) -> tuple[str, int]:
-    """i points at `$`. Return (name or "", index after the expansion)."""
-    if i + 1 >= len(script):
-        return "", i + 1
-    if script[i + 1] == "{":
-        end = script.find("}", i + 2)
-        if end < 0:
-            return "", i + 1
-        body = script[i + 2 : end]
-        name = re.split(r"[:%#/^,]", body, maxsplit=1)[0]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            return name, end + 1
-        return "", end + 1
-    match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", script[i + 1 :])
-    if match is None:
-        return "", i + 1
-    return match.group(0), i + 1 + match.end()
 
 
 def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
     hits = ci_run_expression_hits(text)
     if hits:
         raise AssertionError("ci.yml run: contains ${{ }}: " + "; ".join(hits))
-    if text.count("${{") != 60:
-        raise AssertionError(f"ci.yml ${{{{ count: {text.count('${{')}, expected 60")
+    count = text.count("${{")
+    if count != _CI_EXPRESSION_COUNT:
+        raise AssertionError(
+            f"ci.yml ${{{{ count: {count}, expected {_CI_EXPRESSION_COUNT}"
+        )
     for line in _CI_RUN_ENV:
         if line not in text:
             raise AssertionError(f"missing env binding {line}")
-    for quoted in _CI_QUOTED_SHELL:
-        if quoted not in text:
-            raise AssertionError(f"shell variable is not quoted: {quoted}")
-    names = _ci_shell_names()
-    for where, body in _ci_executed_texts(_ci_load(text)):
-        bare = _unquoted_shell_expansions(body, names)
+    doc = _ci_load(text)
+    watched = _ci_expression_env_names(doc)
+    for where, body in _ci_run_scripts(doc):
+        banned = ci_reparse_bans(body)
+        if banned:
+            raise AssertionError(f"{where} re-parses a script: {', '.join(banned)}")
+        bare = ci_watched_use_violations(body, watched)
         if bare:
-            raise AssertionError(f"{where} expands unquoted: {', '.join(bare)}")
+            raise AssertionError(f"{where} expands a watched name: {', '.join(bare)}")
+
 
 
 def assert_ui_trace_names_release_build(ui_text: str, release_text: str) -> None:
@@ -4514,6 +4573,18 @@ class WorkflowPolicyTest(unittest.TestCase):
                 "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7\n",
                 1,
             ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n"
+                f'    container: "ubuntu:22.04 # @{digest}"\n',
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    services:\n      redis:\n"
+                f'        image: "redis:7 # @{digest}"\n',
+                1,
+            ),
         ]
         for mutant in container_misses:
             with self.assertRaises(AssertionError):
@@ -4622,10 +4693,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             assert_ci_run_blocks_have_no_expressions(unquoted_full)
         self.assertEqual(
-            _unquoted_shell_expansions(
-                'full="$AW_FULL"\n[ "$EVENT_NAME" != "pull_request" ]\n',
-                _ci_shell_names(),
+            ci_watched_use_violations(
+                'full="$AW_FULL"\n'
+                'y="${EVENT_NAME}"\n'
+                '[ "$EVENT_NAME" != "pull_request" ]\n'
+                '[ "$full" = "true" ]\n',
+                {"AW_FULL", "EVENT_NAME"},
             ),
+            [],
+        )
+        self.assertEqual(
+            ci_reparse_bans('full="$AW_FULL"\n[ "$full" = "true" ]\n'),
             [],
         )
         nested = [
@@ -4636,6 +4714,20 @@ class WorkflowPolicyTest(unittest.TestCase):
             'eval "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'bash -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'sh -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash -lc "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'sh -lc "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash -ec "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'dash -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'zsh -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash --posix -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash <<< "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'eval echo "$EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "eval $'$EVENT_NAME'\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            'cmd="echo $EVENT_NAME"; bash -c "$cmd"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'cmd="$EVENT_NAME"; echo $cmd\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${x+$EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${x:-$EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
         ]
         for bare in nested:
             unquoted = text.replace(
@@ -4669,11 +4761,96 @@ class WorkflowPolicyTest(unittest.TestCase):
                 f'          script: console.log("{sink}")\n',
                 1,
             ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                f'          Script: console.log("{sink}")\n',
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                f'          SCRIPT: console.log("{sink}")\n',
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "          EVENT_NAME: ${{ github.event_name }}\n        run: |\n",
+                "          EVENT_NAME: ${{ github.event_name }}\n"
+                f"        Shell: {sink}\n        run: |\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        env:\n"
+                "          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+                "        run: echo $PR_TITLE\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        env:\n"
+                "          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+                '        run: bash -c "$PR_TITLE"\n',
+                1,
+            ),
         ]
         for moved in sinks:
             self.assertEqual(moved.count("${{"), text.count("${{"))
             with self.assertRaises(AssertionError):
                 assert_ci_run_blocks_have_no_expressions(moved)
+        selected = ROOT / "scripts" / "ci" / "crate_is_selected.sh"
+        env = os.environ.copy()
+        env["AW_CI_FULL"] = "false"
+        env["AW_CI_PACKAGES"] = "aw-net-client,astraweave-llm"
+        self.assertEqual(
+            subprocess.run(["bash", str(selected), "aw-net-client"], env=env).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected), "astraweave-embeddings"], env=env
+            ).returncode,
+            1,
+        )
+        env["AW_CI_FULL"] = "true"
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected), "astraweave-embeddings"], env=env
+            ).returncode,
+            0,
+        )
+        logged = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "ci" / "log-check-inputs.sh"), "pr-rust"],
+            env={
+                **os.environ,
+                "CHANGES_RESULT": "success",
+                "GATE_RESULT": "success",
+                "LINUX_BUILD_RESULT": "skipped",
+                "LINUX_RESULT": "skipped",
+                "WINDOWS_RESULT": "skipped",
+                "MSRV_RESULT": "skipped",
+                "DOCS_ONLY": "true",
+                "AW_FULL": "false",
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            logged.stdout,
+            "changes=success gate=success linux_build=skipped linux=skipped "
+            "windows=skipped msrv=skipped docs_only=true full=false\n",
+        )
 
     def test_ui_trace_names_release_build(self) -> None:
         ui = (ROOT / "docs/architecture/ui.md").read_text(encoding="utf-8")
