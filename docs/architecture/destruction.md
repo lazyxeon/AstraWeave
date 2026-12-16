@@ -10,7 +10,7 @@ integration_status: wired
 summary: "Greybox digs with a sphere Subtract brush on ColumnFns. FlatColumnBase keeps the destruction replay hash."
 owns: [astraweave-destruction]
 doc_version: "1.11"
-last_verified_commit: df8ed026e2a103bc969b80352ef6e1b55fab5736
+last_verified_commit: 866898b071d179714b3a1de691cef8baddb81422
 runtime_edges:
   - to: astraweave-core
     note: "The core replay test calls demolition_bytes."
@@ -27,7 +27,7 @@ runtime_edges:
 | **System name** | Deterministic destruction |
 | **Primary crates** | `astraweave-destruction` |
 | **Document version** | 1.11 |
-| **Last verified against commit** | `df8ed026e2a103bc969b80352ef6e1b55fab5736` |
+| **Last verified against commit** | `866898b071d179714b3a1de691cef8baddb81422` |
 | **Last verified date** | 2026-12-16 |
 | **Status** | Active. Headless showcase and the required replay case. The Aravath greybox binds integer columns through `ColumnFns` and digs with a sphere `Subtract` brush. `Greybox::step` calls `BridgeAgent::step` after the motor. `apply_brush_now` loads the chunks the brush touches, at most four, before the tick. A checkpoint stores `persist_bytes` and `restore_dug` installs that world before the next dig. `persist_bytes` stores the post-tick state after the command log, and `restore` copies that state. `reload_logged_brushes` leaves chunks the saved state already loaded. A command log with no state section replays at most 300 ticks. A save written before that state section does not load when its demolition tick is above 300. The greybox installs that world only after `restore` returns. `FlatColumnBase` remains the terrain when no functions are bound, so the `destruction` replay hash is unchanged. The greybox golden is `b6a9d5a2c5da28a6` (#330). The earlier #329 value was `0a576578512f25d2`. |
 | **Owner notes** | Design: `docs/current/DESTRUCTION_DESIGN.md`. Survey: `docs/current/DESTRUCTION_ARCHAEOLOGY.md`. `Fixed64` lives in `astraweave-math` (PR #245). |
