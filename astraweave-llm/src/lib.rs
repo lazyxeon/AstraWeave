@@ -3012,6 +3012,12 @@ mod tests {
         assert!(msg.contains("64 KiB"), "{msg}");
     }
 
+    /// Banners are sought in the text of this file only. No other file in
+    /// the crate is read. The scan does not see an item whose name comes
+    /// from a macro metavar (`struct $name` invoked with `ReadWait`), or
+    /// code pulled in through `include!` or a `#[path]` module. The
+    /// syn-based follow-up (#874) closes the metavar case and fails closed
+    /// on `include!` and `#[path]`.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3039,16 +3045,23 @@ mod tests {
     /// string. A lifetime or a label (`'a`, `'static`, `'outer:`) is not a
     /// character literal and is left in place. After that mask, the checker
     /// blanks the brace-matched body of every `#[cfg(test)] mod tests` and
-    /// keeps scanning. An earlier test module does not hide a later item,
-    /// and a `mod tests` inside a string, a comment, or one of those
-    /// literals does not either. One hit is the keyword `struct` or `fn`,
-    /// then whitespace, then an optional `r#`, then the name `ReadWait` or
-    /// `next_read_wait`. `pub` and `pub(crate)` count when they precede
-    /// that keyword. `struct r#ReadWait` and `fn r#next_read_wait` are
-    /// those hits, with or without that prefix. The checker requires
-    /// exactly one such hit for each name. The line immediately above that
-    /// hit is read from the source with those bodies blanked, and it has
-    /// to be `#[cfg(feature = "ollama")]`.
+    /// keeps scanning. An earlier test module does not hide a later
+    /// textual item in this file, and a `mod tests` inside a string, a
+    /// comment, or one of those literals does not either. One hit is the
+    /// keyword `struct` or `fn`, then whitespace, then an optional `r#`,
+    /// then the name `ReadWait` or `next_read_wait`. `pub` and `pub(crate)`
+    /// count when they precede that keyword. `struct r#ReadWait` and
+    /// `fn r#next_read_wait` are those hits, with or without that prefix.
+    /// The checker requires exactly one such textual hit in this file for
+    /// each name. The line immediately above that hit is read from the
+    /// source with those bodies blanked, and it has to be
+    /// `#[cfg(feature = "ollama")]`.
+    ///
+    /// The scan reads this file only (`include_str!("lib.rs")`). It does
+    /// not see a name that comes from a macro metavar (`struct $name`
+    /// invoked with `ReadWait`), or code pulled in through `include!` or a
+    /// `#[path]` module. The syn-based follow-up (#874) closes the metavar
+    /// case and fails closed on `include!` and `#[path]`.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
@@ -3065,9 +3078,13 @@ mod tests {
     /// so is an `r#` before the name (`struct r#ReadWait`,
     /// `fn r#next_read_wait`).
     /// Blanking a `#[cfg(test)] mod tests` body does not hide a later
-    /// struct, including when that body holds `'{'`, `'}'`, `b'{'`, `b'}'`,
-    /// or `'\''` next to a brace. A `mod tests` in a string or a comment
-    /// does not hide one either.
+    /// textual struct in the string under test, including when that body
+    /// holds `'{'`, `'}'`, `b'{'`, `b'}'`, or `'\''` next to a brace. A
+    /// `mod tests` in a string or a comment does not hide one either.
+    /// A name from a macro metavar (`struct $name` invoked with `ReadWait`),
+    /// and code pulled in through `include!` or a `#[path]` module, are
+    /// outside this scan. The syn-based follow-up (#874) closes the metavar
+    /// case and fails closed on `include!` and `#[path]`.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3507,8 +3524,13 @@ mod tests {
 
     /// `src` with every `#[cfg(test)] mod tests` body blanked. The bodies are
     /// located after comments, strings, and character and byte literals are
-    /// masked, then blanked in `src`. Newlines stay, so a later item keeps
-    /// its line. An unclosed body is blanked through the end of `src`.
+    /// masked, then blanked in `src`. Newlines stay, so a later textual item
+    /// in `src` keeps its line. An unclosed body is blanked through the end
+    /// of `src`. Text that is not in `src` is not scanned: a macro metavar
+    /// (`struct $name` invoked with `ReadWait`), a file pulled in through
+    /// `include!` or a `#[path]` module, and, for the prompt check, any
+    /// file other than this one. The syn-based follow-up (#874) closes the
+    /// metavar case and fails closed on `include!` and `#[path]`.
     fn source_outside_test_modules(src: &str) -> String {
         let masked = mask_strings_and_comments(src);
         let mut out = src.as_bytes().to_vec();
@@ -3632,8 +3654,12 @@ mod tests {
     }
 
     /// `needle` is `keyword name`. A hit is that keyword, then whitespace,
-    /// then an optional `r#`, then that name. `pub` and `pub(crate)` sit
-    /// in front of the keyword.
+    /// then an optional `r#`, then that name, as text on this line.
+    /// `pub` and `pub(crate)` sit in front of the keyword. A macro metavar
+    /// (`$name`) is not that name. This match does not expand macros or
+    /// read a file pulled in by `include!` or a `#[path]` module. The
+    /// syn-based follow-up (#874) closes the metavar case and fails closed
+    /// on `include!` and `#[path]`.
     fn line_has_item(line: &str, needle: &str) -> bool {
         let (keyword, name) = needle.split_once(' ').expect("keyword and name");
         let bytes = line.as_bytes();
