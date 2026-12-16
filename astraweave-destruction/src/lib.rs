@@ -225,7 +225,7 @@ impl DestructionWorld {
         Ok(())
     }
 
-    /// Load chunks already in the log. A restored world only has chunk `(0, 0)` until this runs.
+    /// Load a logged brush's chunks when the saved state did not already load them.
     pub fn reload_logged_brushes(&mut self) {
         let count = self.log.len();
         for index in 0..count {
@@ -246,7 +246,9 @@ impl DestructionWorld {
         loop {
             let mut z = z0;
             loop {
-                self.terrain.load((x, z));
+                if !self.terrain.is_loaded((x, z)) {
+                    self.terrain.load((x, z));
+                }
                 if z == z1 {
                     break;
                 }
@@ -581,7 +583,7 @@ impl DestructionWorld {
                 self.graph.set_anchor(node_id, anchored);
             }
             CommandKind::SpawnNode(node) => {
-                self.graph.add_node(
+                let _ = self.graph.add_node(
                     node.structure,
                     node.mass,
                     node.pos,
@@ -590,7 +592,8 @@ impl DestructionWorld {
                 );
             }
             CommandKind::SpawnBond(bond) => {
-                self.graph
+                let _ = self
+                    .graph
                     .add_bond(bond.a, bond.b, bond.strength, bond.area);
             }
             CommandKind::Weave(weave) => self.apply_weave(weave),
@@ -804,13 +807,15 @@ impl DestructionWorld {
                 continue;
             };
             for child in planar_children(&parent) {
-                let child_id = self.graph.add_node(
+                let Ok(child_id) = self.graph.add_node(
                     child.structure,
                     child.mass,
                     child.pos,
                     child.half,
                     child.flags,
-                );
+                ) else {
+                    continue;
+                };
                 self.mark_fractured(child_id);
             }
         }
@@ -1599,25 +1604,194 @@ mod tests {
         assert_same_world(&mut high, &mut high_back);
     }
 
-    #[test]
-    fn snapshot_rejects_a_node_count_past_the_cap() {
-        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+    fn state_at(bytes: &[u8]) -> (usize, usize) {
         let magic = bytes
             .windows(STATE_MAGIC.len())
             .position(|window| window == STATE_MAGIC)
             .expect("state section");
-        let at = magic + super::NODE_COUNT_FROM_MAGIC;
+        let node_at = magic + super::NODE_COUNT_FROM_MAGIC;
         assert_eq!(bytes[magic + 50], 1);
-        assert_eq!(&bytes[at..at + 8], &[0; 8]);
+        assert_eq!(&bytes[node_at..node_at + 8], &[0; 8]);
+        (magic, node_at)
+    }
 
-        let mut nodes = bytes.clone();
-        let over_nodes = (budget::MAX_SNAPSHOT_NODES as u32).saturating_add(1);
-        nodes[at..at + 4].copy_from_slice(&over_nodes.to_le_bytes());
-        assert_eq!(restore_err(&nodes), CommandError::BadSnapshot);
+    fn push_node(out: &mut Vec<u8>, id: u64) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0i64.to_le_bytes());
+        for _ in 0..6 {
+            out.extend_from_slice(&0i64.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+    }
 
-        let mut bonds = bytes;
-        let over_bonds = (budget::MAX_SNAPSHOT_BONDS as u32).saturating_add(1);
-        bonds[at + 4..at + 8].copy_from_slice(&over_bonds.to_le_bytes());
-        assert_eq!(restore_err(&bonds), CommandError::BadSnapshot);
+    fn push_bond(out: &mut Vec<u8>, id: u64, a: u64, b: u64) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        for _ in 0..3 {
+            out.extend_from_slice(&0i64.to_le_bytes());
+        }
+        out.push(1);
+    }
+
+    fn with_graph(
+        bytes: &[u8],
+        next_node: u64,
+        next_bond: u64,
+        nodes: &[u64],
+        bonds: &[(u64, u64, u64)],
+    ) -> Vec<u8> {
+        let (magic, node_at) = state_at(bytes);
+        let mut out = bytes[..node_at].to_vec();
+        out[magic + 50..magic + 58].copy_from_slice(&next_node.to_le_bytes());
+        out[magic + 58..magic + 66].copy_from_slice(&next_bond.to_le_bytes());
+        out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        for id in nodes {
+            push_node(&mut out, *id);
+        }
+        out.extend_from_slice(&(bonds.len() as u32).to_le_bytes());
+        for (id, a, b) in bonds {
+            push_bond(&mut out, *id, *a, *b);
+        }
+        out.extend_from_slice(&bytes[node_at + 8..]);
+        out
+    }
+
+    #[test]
+    fn snapshot_rejects_a_node_count_past_the_cap() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        let count = budget::MAX_SNAPSHOT_NODES as u64 + 1;
+        let mut nodes = Vec::with_capacity(count as usize);
+        for id in 1..=count {
+            nodes.push(id);
+        }
+        let saved = with_graph(&bytes, count + 1, 1, &nodes, &[]);
+        assert_eq!(restore_err(&saved), CommandError::BadSnapshot);
+
+        let mut kept = Vec::with_capacity(budget::MAX_SNAPSHOT_NODES);
+        for id in 1..=budget::MAX_SNAPSHOT_NODES as u64 {
+            kept.push(id);
+        }
+        let under = with_graph(&bytes, budget::MAX_SNAPSHOT_NODES as u64 + 1, 1, &kept, &[]);
+        let mut restored = DestructionWorld::restore(&under).unwrap();
+        assert_eq!(restored.graph().nodes.len(), budget::MAX_SNAPSHOT_NODES);
+        assert_eq!(restored.state_hash().len(), 32);
+    }
+
+    #[test]
+    fn snapshot_rejects_a_bond_count_past_the_cap() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        let count = budget::MAX_SNAPSHOT_BONDS as u64 + 1;
+        let mut bonds = Vec::with_capacity(count as usize);
+        for id in 1..=count {
+            bonds.push((id, 1, 1));
+        }
+        let saved = with_graph(&bytes, 2, count + 1, &[1], &bonds);
+        assert_eq!(restore_err(&saved), CommandError::BadSnapshot);
+
+        let mut kept = Vec::with_capacity(budget::MAX_SNAPSHOT_BONDS);
+        for id in 1..=budget::MAX_SNAPSHOT_BONDS as u64 {
+            kept.push((id, 1, 1));
+        }
+        let under = with_graph(
+            &bytes,
+            2,
+            budget::MAX_SNAPSHOT_BONDS as u64 + 1,
+            &[1],
+            &kept,
+        );
+        let restored = DestructionWorld::restore(&under).unwrap();
+        assert_eq!(restored.graph().bonds.len(), budget::MAX_SNAPSHOT_BONDS);
+    }
+
+    #[test]
+    fn snapshot_rejects_bad_ids() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        assert_eq!(
+            restore_err(&with_graph(&bytes, 3, 1, &[1, 1], &[])),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_graph(&bytes, 3, 1, &[2, 1], &[])),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_graph(&bytes, 2, 2, &[1], &[(1, 1, 2)])),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_graph(&bytes, 2, 3, &[1], &[(2, 1, 1), (1, 1, 1)])),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_graph(&bytes, 1, 1, &[1], &[])),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_graph(&bytes, u64::MAX, 1, &[u64::MAX], &[])),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_graph(&bytes, 2, 1, &[1], &[(1, 1, 1)])),
+            CommandError::BadSnapshot
+        );
+        let mut restored =
+            DestructionWorld::restore(&with_graph(&bytes, 3, 2, &[1, 2], &[(1, 1, 2)])).unwrap();
+        assert_eq!(restored.graph().nodes.len(), 2);
+        assert_eq!(restored.graph().bonds.len(), 1);
+        let _ = restored.state_hash();
+
+        let (magic, node_at) = state_at(&bytes);
+        let debris = node_at + 8;
+        assert_eq!(
+            u64::from_le_bytes(bytes[debris..debris + 8].try_into().unwrap()),
+            1
+        );
+        let _ = magic;
+        let mut low = bytes.clone();
+        low[debris..debris + 8].copy_from_slice(&5u64.to_le_bytes());
+        low[debris + 8] = 1;
+        low[debris + 9..debris + 17].copy_from_slice(&5u64.to_le_bytes());
+        assert_eq!(restore_err(&low), CommandError::BadSnapshot);
+        let mut high = low;
+        high[debris..debris + 8].copy_from_slice(&6u64.to_le_bytes());
+        let _ = DestructionWorld::restore(&high).unwrap();
+    }
+
+    #[test]
+    fn reload_keeps_weave_density_on_a_loaded_chunk() {
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .apply_brush_now(Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [16, 2, 16],
+                radius: 3,
+                half_extents: [1, 1, 1],
+                strength: 1,
+            })
+            .unwrap();
+        world
+            .enqueue_weave(
+                world.tick_index(),
+                1,
+                Weave {
+                    origin: [16, 2, 16],
+                    radius: 2,
+                    density_delta: -40,
+                    decay: Fixed64::from_int(1),
+                },
+            )
+            .unwrap();
+        world.tick();
+        let bytes = world.persist_bytes();
+        let live = world.state_hash();
+        let mut restored = DestructionWorld::restore(&bytes).unwrap();
+        assert_eq!(restored.state_hash(), live);
+        restored.reload_logged_brushes();
+        assert_eq!(restored.state_hash(), live);
+        assert_eq!(restored.persist_bytes(), bytes);
     }
 }

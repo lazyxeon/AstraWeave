@@ -6,7 +6,8 @@
 
 use crate::column_base::ColumnFns;
 use crate::command::{
-    take_i16, take_i32, take_i8, take_u16, take_u8, Brush, BrushOp, BrushShape, CommandError,
+    take_i16, take_i32, take_i8, take_u16, take_u8, validate_brush, Brush, BrushOp, BrushShape,
+    CommandError,
 };
 use crate::octree::{VoxelDag, CHUNK_EXTENT};
 
@@ -429,9 +430,14 @@ impl Terrain {
         if used as usize > MAX_CHUNKS {
             return Err(CommandError::BadSnapshot);
         }
-        for index in 0..used as usize {
+        let mut seen = [(0i32, 0i32); MAX_CHUNKS];
+        for (seen_len, index) in (0..used as usize).enumerate() {
             let (x, rest) = take_i32(bytes)?;
             let (z, rest) = take_i32(rest)?;
+            if seen[..seen_len].contains(&(x, z)) {
+                return Err(CommandError::BadSnapshot);
+            }
+            seen[seen_len] = (x, z);
             let (loaded, rest) = take_u8(rest)?;
             let (brush_len, rest) = take_u8(rest)?;
             if brush_len as usize > MAX_BRUSHES {
@@ -560,27 +566,26 @@ fn read_brush(bytes: &[u8]) -> Result<(Brush, &[u8]), CommandError> {
     let (hy, bytes) = take_u16(bytes)?;
     let (hz, bytes) = take_u16(bytes)?;
     let (strength, bytes) = take_i16(bytes)?;
-    Ok((
-        Brush {
-            shape: match shape {
-                1 => BrushShape::Sphere,
-                2 => BrushShape::Box,
-                3 => BrushShape::Capsule,
-                _ => return Err(CommandError::BadSnapshot),
-            },
-            op: match op {
-                1 => BrushOp::Subtract,
-                2 => BrushOp::Add,
-                3 => BrushOp::Smooth,
-                _ => return Err(CommandError::BadSnapshot),
-            },
-            origin: [x, y, z],
-            radius,
-            half_extents: [hx, hy, hz],
-            strength,
+    let brush = Brush {
+        shape: match shape {
+            1 => BrushShape::Sphere,
+            2 => BrushShape::Box,
+            3 => BrushShape::Capsule,
+            _ => return Err(CommandError::BadSnapshot),
         },
-        bytes,
-    ))
+        op: match op {
+            1 => BrushOp::Subtract,
+            2 => BrushOp::Add,
+            3 => BrushOp::Smooth,
+            _ => return Err(CommandError::BadSnapshot),
+        },
+        origin: [x, y, z],
+        radius,
+        half_extents: [hx, hy, hz],
+        strength,
+    };
+    validate_brush(brush).map_err(|_| CommandError::BadSnapshot)?;
+    Ok((brush, bytes))
 }
 
 fn write_occupancy(slot: &ChunkSlot, out: &mut Vec<u8>) {
@@ -843,5 +848,35 @@ mod tests {
         terrain.load((0, 0));
         assert_eq!(terrain.occupancy_bytes((0, 0)), before);
         assert_eq!(terrain.surface_y(0, 0), top(0, 0));
+    }
+
+    #[test]
+    fn snapshot_rejects_a_duplicate_chunk_coord() {
+        let mut bytes = Vec::new();
+        bytes.push(2);
+        for _ in 0..2 {
+            bytes.extend_from_slice(&1i32.to_le_bytes());
+            bytes.extend_from_slice(&2i32.to_le_bytes());
+            bytes.push(0);
+            bytes.push(0);
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        bytes.push(0);
+        let mut terrain = Terrain::new(0);
+        assert_eq!(
+            terrain.read_saved(&bytes).unwrap_err(),
+            CommandError::BadSnapshot
+        );
+        let mut one = Vec::new();
+        one.push(1);
+        one.extend_from_slice(&1i32.to_le_bytes());
+        one.extend_from_slice(&2i32.to_le_bytes());
+        one.push(0);
+        one.push(0);
+        one.extend_from_slice(&0u16.to_le_bytes());
+        one.extend_from_slice(&0u16.to_le_bytes());
+        one.push(0);
+        terrain.read_saved(&one).expect("one slot");
     }
 }

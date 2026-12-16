@@ -678,12 +678,8 @@ fn validate_enemy_bodies(sim: &Greybox, enemies: &[crate::save::SavedEnemy]) -> 
         if next == sim.player.body || claimed[..claimed_len].contains(&next) {
             return Err(anyhow::anyhow!("enemy body aliases another body"));
         }
-        claimed[claimed_len] = enemy.body;
+        claimed[claimed_len] = next;
         claimed_len += 1;
-        if next != enemy.body {
-            claimed[claimed_len] = next;
-            claimed_len += 1;
-        }
         next = next.saturating_add(1);
     }
     Ok(())
@@ -1472,10 +1468,12 @@ mod tests {
         assert!(restore_message(&mut sim, rejected).contains("aliases"));
         assert_eq!(world_bytes(&sim), before);
 
-        let mut rejected = sim.checkpoint();
-        rejected.enemies = vec![saved_enemy(next + 5), saved_enemy(next)];
-        assert!(sim.restore(rejected).is_err());
-        assert_eq!(world_bytes(&sim), before);
+        let mut gap = sim.checkpoint();
+        gap.enemies = vec![saved_enemy(next + 1), saved_enemy(next + 2)];
+        sim.restore(gap).unwrap();
+        assert_eq!(sim.combat.enemies[0].body, next);
+        assert_eq!(sim.combat.enemies[1].body, next + 1);
+        let before = world_bytes(&sim);
 
         let mut rejected = sim.checkpoint();
         rejected.enemies = (0..MAX_ENEMIES as u64 + 1)

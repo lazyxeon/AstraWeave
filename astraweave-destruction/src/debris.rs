@@ -229,6 +229,17 @@ impl DebrisPool {
             };
             bytes = rest;
         }
+        let mut max_id = None;
+        for slot in &slots {
+            if slot.occupied {
+                max_id = Some(max_id.map_or(slot.id, |max: u64| max.max(slot.id)));
+            }
+        }
+        if let Some(max_id) = max_id {
+            if next_id <= max_id {
+                return Err(CommandError::BadSnapshot);
+            }
+        }
         self.slots = slots;
         self.next_id = next_id;
         Ok(bytes)

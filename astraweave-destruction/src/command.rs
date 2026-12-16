@@ -111,6 +111,8 @@ pub enum CommandError {
     TickTooLarge,
     /// The saved state does not fit the world, or it does not match the header.
     BadSnapshot,
+    /// The next node or bond id does not fit in `u64`.
+    CounterExhausted,
 }
 
 pub(crate) fn take_bytes(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), CommandError> {
@@ -183,7 +185,7 @@ pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {
     }
 }
 
-fn validate_brush(brush: Brush) -> Result<(), CommandError> {
+pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     let cells = match brush.shape {
         BrushShape::Sphere | BrushShape::Capsule => {
             let d = u32::from(brush.radius).saturating_mul(2).saturating_add(1);

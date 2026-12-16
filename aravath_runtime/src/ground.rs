@@ -725,4 +725,143 @@ mod tests {
         let xs: Vec<f32> = ordered.iter().map(|spot| spot.position.x).collect();
         assert_eq!(xs, vec![0.0, 2.0, 3.0, 1.0]);
     }
+
+    use astraweave_destruction::command::{Brush, BrushOp, BrushShape};
+    use astraweave_destruction::DestructionWorld;
+    use astraweave_math::Fixed64;
+
+    fn brush_cells(shape: BrushShape, radius: u16, half: [u16; 3]) -> u32 {
+        match shape {
+            BrushShape::Sphere | BrushShape::Capsule => {
+                let d = u32::from(radius).saturating_mul(2).saturating_add(1);
+                d.saturating_mul(d).saturating_mul(d)
+            }
+            BrushShape::Box => {
+                let axis = |half: u16| u32::from(half).saturating_mul(2).saturating_add(1);
+                axis(half[0])
+                    .saturating_mul(axis(half[1]))
+                    .saturating_mul(axis(half[2]))
+            }
+        }
+    }
+
+    fn saved_with_slot_brush(shape: BrushShape, radius: u16, half: [u16; 3]) -> Vec<u8> {
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .apply_brush_now(Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [40_001, 40_002, 40_003],
+                radius: 1,
+                half_extents: [1, 1, 1],
+                strength: 1,
+            })
+            .unwrap();
+        let mut bytes = world.persist_bytes();
+        let magic = bytes
+            .windows(11)
+            .position(|window| window == b"AWDESTSTATE")
+            .expect("state");
+        let mut needle = Vec::with_capacity(12);
+        for value in [40_001i32, 40_002, 40_003] {
+            needle.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut at = None;
+        let mut search = magic;
+        while let Some(found) = bytes[search..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            let abs = search + found;
+            if abs >= 2 && bytes[abs - 2] == 1 && bytes[abs - 1] == 1 {
+                at = Some(abs);
+            }
+            search = abs + 1;
+        }
+        let at = at.expect("slot brush");
+        let brush = at - 2;
+        assert_eq!(bytes[brush], 1);
+        bytes[brush] = match shape {
+            BrushShape::Sphere => 1,
+            BrushShape::Box => 2,
+            BrushShape::Capsule => 3,
+        };
+        bytes[brush + 1] = 1;
+        bytes[brush + 14..brush + 16].copy_from_slice(&radius.to_le_bytes());
+        for (index, value) in half.iter().enumerate() {
+            let start = brush + 16 + index * 2;
+            bytes[start..start + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn stage_message(bytes: &[u8]) -> String {
+        match Ground::stage_demolition(bytes) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("stage returned a world"),
+        }
+    }
+
+    #[test]
+    fn slot_brushes_follow_the_live_cell_cap() {
+        use astraweave_destruction::budget::MAX_BRUSH_CELLS;
+        let cases = [
+            (BrushShape::Sphere, 7u16, [1u16, 1, 1], 8u16, [1u16, 1, 1]),
+            (BrushShape::Capsule, 7, [1, 1, 1], 8, [1, 1, 1]),
+            (BrushShape::Box, 1, [2047, 0, 0], 1, [2048, 0, 0]),
+        ];
+        for (shape, ok_radius, ok_half, bad_radius, bad_half) in cases {
+            let accepted_cells = brush_cells(shape, ok_radius, ok_half);
+            let rejected_cells = brush_cells(shape, bad_radius, bad_half);
+            assert!(accepted_cells <= MAX_BRUSH_CELLS);
+            assert!(rejected_cells > MAX_BRUSH_CELLS);
+            let accepted = saved_with_slot_brush(shape, ok_radius, ok_half);
+            let mut staged = Ground::stage_demolition(&accepted).unwrap();
+            let mut direct = DestructionWorld::restore(&accepted).unwrap();
+            direct.reload_logged_brushes();
+            assert_eq!(staged.state_hash(), direct.state_hash());
+            let rejected = saved_with_slot_brush(shape, bad_radius, bad_half);
+            assert!(
+                stage_message(&rejected).contains("BadSnapshot"),
+                "{shape:?} {rejected_cells}"
+            );
+        }
+        // 4096 is not a product of odd extents. The box sides are 4095 and 4097.
+        assert_eq!(brush_cells(BrushShape::Box, 1, [2047, 0, 0]), 4095);
+        assert_eq!(brush_cells(BrushShape::Box, 1, [2048, 0, 0]), 4097);
+        assert_eq!(brush_cells(BrushShape::Sphere, 7, [1, 1, 1]), 3375);
+        assert_eq!(brush_cells(BrushShape::Sphere, 8, [1, 1, 1]), 4913);
+    }
+
+    #[test]
+    fn stage_demolition_keeps_weave_density() {
+        let mut world = DestructionWorld::new(3, 0);
+        world
+            .apply_brush_now(Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [16, 2, 16],
+                radius: 3,
+                half_extents: [1, 1, 1],
+                strength: 1,
+            })
+            .unwrap();
+        world
+            .enqueue_weave(
+                world.tick_index(),
+                1,
+                astraweave_destruction::command::Weave {
+                    origin: [16, 2, 16],
+                    radius: 2,
+                    density_delta: -40,
+                    decay: Fixed64::from_int(1),
+                },
+            )
+            .unwrap();
+        world.tick();
+        let bytes = world.persist_bytes();
+        let live = world.state_hash();
+        let mut staged = Ground::stage_demolition(&bytes).unwrap();
+        assert_eq!(staged.state_hash(), live);
+    }
 }

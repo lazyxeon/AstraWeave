@@ -9,8 +9,8 @@ lifecycle_status: active
 integration_status: wired
 summary: "Greybox digs with a sphere Subtract brush on ColumnFns. FlatColumnBase keeps the destruction replay hash."
 owns: [astraweave-destruction]
-doc_version: "1.10"
-last_verified_commit: d0539b08
+doc_version: "1.11"
+last_verified_commit: d6127e7b5363c575d66f14832356ed15f9e0ed5c
 runtime_edges:
   - to: astraweave-core
     note: "The core replay test calls demolition_bytes."
@@ -26,10 +26,10 @@ runtime_edges:
 |---|---|
 | **System name** | Deterministic destruction |
 | **Primary crates** | `astraweave-destruction` |
-| **Document version** | 1.10 |
-| **Last verified against commit** | `d0539b08` |
-| **Last verified date** | 2026-10-21 |
-| **Status** | Active. Headless showcase and the required replay case. The Aravath greybox binds integer columns through `ColumnFns` and digs with a sphere `Subtract` brush. `Greybox::step` calls `BridgeAgent::step` after the motor. `apply_brush_now` loads every chunk in `(origin ± radius) / CHUNK_EXTENT` before the tick. A checkpoint stores `persist_bytes` and `restore_dug` installs that world before the next dig. `persist_bytes` stores the post-tick state after the command log, and `restore` copies that state. A command log with no state section replays at most `MAX_REPLAY_TICKS`. The greybox installs that world only after `restore` returns. `FlatColumnBase` remains the terrain when no functions are bound, so the `destruction` replay hash is unchanged. The greybox golden is `b6a9d5a2c5da28a6` (#330). The earlier #329 value was `0a576578512f25d2`. |
+| **Document version** | 1.11 |
+| **Last verified against commit** | `d6127e7b5363c575d66f14832356ed15f9e0ed5c` |
+| **Last verified date** | 2026-12-16 |
+| **Status** | Active. Headless showcase and the required replay case. The Aravath greybox binds integer columns through `ColumnFns` and digs with a sphere `Subtract` brush. `Greybox::step` calls `BridgeAgent::step` after the motor. `apply_brush_now` loads every chunk in `(origin ± radius) / CHUNK_EXTENT` before the tick. A checkpoint stores `persist_bytes` and `restore_dug` installs that world before the next dig. `persist_bytes` stores the post-tick state after the command log, and `restore` copies that state. `reload_logged_brushes` leaves chunks the saved state already loaded. A command log with no state section replays at most 300 ticks. A save written before that state section does not load when its demolition tick is above 300. The greybox installs that world only after `restore` returns. `FlatColumnBase` remains the terrain when no functions are bound, so the `destruction` replay hash is unchanged. The greybox golden is `b6a9d5a2c5da28a6` (#330). The earlier #329 value was `0a576578512f25d2`. |
 | **Owner notes** | Design: `docs/current/DESTRUCTION_DESIGN.md`. Survey: `docs/current/DESTRUCTION_ARCHAEOLOGY.md`. `Fixed64` lives in `astraweave-math` (PR #245). |
 
 ---
@@ -175,7 +175,7 @@ Floats do not enter this pipeline. Rapier is not called.
 
 ## 9. Performance & Resource Profile
 
-Caps, not wall-clock gates: 256 debris, 1024 nodes per tick, 8 stress iterations, 4 remeshes, 4096 brush cells, 30 sleep ticks, 65536 commands. `persist_bytes` appends the post-tick state, and `restore` copies it instead of replaying idle ticks. A command log with no state section replays at most `MAX_REPLAY_TICKS` (300). The pool is a 256-element array. Graph solves allocate on dirty ticks only.
+Caps, not wall-clock gates: 256 debris, 1024 nodes per tick, 8 stress iterations, 4 remeshes, 4096 brush cells, 30 sleep ticks, 65536 commands. `persist_bytes` appends the post-tick state, and `restore` copies it instead of replaying idle ticks. `reload_logged_brushes` leaves chunks the saved state already loaded. A command log with no state section replays at most `MAX_REPLAY_TICKS` (300). A save written before that state section does not load when its demolition tick is above 300. The pool is a 256-element array. Graph solves allocate on dirty ticks only.
 
 ---
 
@@ -211,5 +211,6 @@ Update this trace when the command set, the stress iteration count, the pool siz
 | 1.6 | 2026-10-21 | §6: the float `DestructionManager` is removed, not left in place. `break_destructible` only removes the Rapier body. |
 | 1.8 | 2026-10-21 | §6: `process_destructible_hits` was an empty `PhysicsWorld` method in `lib.rs`, not a symbol of the deleted `destruction.rs`. |
 | 1.7 | 2026-10-21 | `physics_demo3d` key M enqueues an impact. Health is the bond strength. The pieces are Rapier boxes. #411 |
-| 1.9 | 2026-12-15 | `restore` rejects a saved tick above the command-derived limit. The greybox commits a loaded log only after that restore returns. |
+| 1.9 | 2026-12-15 | Superseded before merge. This row described a command-derived tick limit. `persist_bytes` stores the post-tick state instead. |
 | 1.10 | 2026-12-15 | `persist_bytes` stores the post-tick state. `restore` copies that state. A command log with no state section replays at most `MAX_REPLAY_TICKS`. |
+| 1.11 | 2026-12-16 | Save-load input validation. A slot brush uses the same cell check as a live brush. Node ids, bond ids, and debris ids are checked on read. A node or bond count past the snapshot cap returns an error. A duplicate chunk coordinate returns an error. `reload_logged_brushes` leaves chunks the saved state already loaded. A save written before the state section does not load when its demolition tick is above 300. |
