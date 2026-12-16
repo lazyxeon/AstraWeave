@@ -3042,8 +3042,9 @@ mod tests {
     ///
     /// `syn` parses `lib.rs` only. Exactly one `struct ReadWait` and one
     /// `fn next_read_wait` may be written in this file outside
-    /// `#[cfg(test)] mod tests`. An out-of-line `mod name;` is not opened, so
-    /// items in that file are not scanned (#876). `pub` and `pub(crate)`
+    /// `#[cfg(test)] mod tests`. An out-of-line `mod name;` is left in place.
+    /// Its file is not opened. Items in that file are not scanned. That scan
+    /// is tracked in #876. `pub` and `pub(crate)`
     /// count. A function in an impl, a trait, or an extern block counts.
     /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
     /// compared with `unraw()`. Zero of either item fails, and so does a
@@ -3058,18 +3059,30 @@ mod tests {
     ///
     /// A `struct ReadWait` or `fn next_read_wait` written in a macro body or
     /// in a macro invocation's tokens counts as an ungated item, including an
-    /// optional `r#` before the name. A `macro_rules!` body that writes
-    /// `struct $name` or `fn $name` is an error, at any nesting depth. The
-    /// metavar is not bound, and an invocation is not required. A string,
-    /// byte string, or C string in those tokens does not. The same tokens
-    /// inside `#[cfg(test)] mod tests` are skipped with that module. A
-    /// `#[cfg(test)]` module with any other name is scanned.
+    /// optional `r#` before the name. A `macro_rules!` transcriber that puts a
+    /// `$` metavar in item-keyword position is an error. That position is the
+    /// start of a `{}` group, or the token after `;`, an attribute, `pub`,
+    /// `unsafe`, or `async`. `$kw $name` with the keyword passed as `:tt` is
+    /// that error. A `$` metavar in item-name position after `struct`, `fn`,
+    /// `enum`, `union`, `type`, `mod`, `const`, `static`, `trait`, `impl`,
+    /// `use`, or `macro_rules!` is an error. `struct $name`, `fn $name`, and
+    /// `mod $name` are that error, at any nesting depth. The metavar is not
+    /// bound, and an invocation is not required. A string, byte string, or C
+    /// string in those tokens does not. The same tokens inside
+    /// `#[cfg(test)] mod tests` are skipped with that module. A `#[cfg(test)]`
+    /// module with any other name is scanned.
     ///
     /// `include!` and `r#include!` outside that test module are errors,
-    /// including when the macro is only tokens in a macro body. `#[path]`,
+    /// including when the macro is only tokens in a macro body. A `$` metavar
+    /// followed by `!` in a `macro_rules!` transcriber is the same error,
+    /// including when a `?`, `*`, or `+` sits between a repetition and the
+    /// `!`. The invocation may pass `include` or `r#include`. `#[path]`,
     /// `#[r#path]`, a `cfg_attr` whose tokens contain `path =`, and a `#[path]`
-    /// written in a macro body are errors. The other file is not read. A
-    /// plain `mod name;` is not one of those errors.
+    /// written in a macro body are errors. A `$` metavar followed by `=`
+    /// inside an attribute in a `macro_rules!` transcriber is the same error.
+    /// The invocation may pass `path` or `r#path`. The other file is not read.
+    /// A plain `mod name;` is not one of those errors. Its file is not opened.
+    /// Items in that file are not scanned. That scan is tracked in #876.
     ///
     /// A `mod` is skipped only when its ident is `tests` and it carries outer
     /// `#[cfg(test)]`. `mod r#tests` is not that name. `#[cfg(any())]` on that
@@ -3089,10 +3102,12 @@ mod tests {
     /// definitions. The ollama attribute has to be the last outer attribute:
     /// one that follows it is not the gate, and a doc comment before it still
     /// is. A `mod tests` written in a string or a comment does not hide a
-    /// later struct. `mod r#tests` is scanned. A `macro_rules!` body that
-    /// writes `struct $name` or `fn $name` is an error. `include!`,
-    /// `r#include!`, `#[path]`, `#[r#path]`, and a `cfg_attr` that contains
-    /// `path =` are errors. A plain `mod name;` is not.
+    /// later struct. `mod r#tests` is scanned. A `macro_rules!` transcriber
+    /// that writes `struct $name`, `fn $name`, `mod $name`, or `$kw $name` is
+    /// an error. `include!`, `r#include!`, a `$` metavar followed by `!`,
+    /// `#[path]`, `#[r#path]`, a `$` metavar followed by `=` inside an
+    /// attribute, and a `cfg_attr` that contains `path =` are errors. A plain
+    /// `mod name;` is not. Items in that file are not scanned (#876).
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3648,6 +3663,85 @@ mod tests {
         assert_metavar_rejected(&src);
     }
 
+    /// `$kw $name` is an error when the keyword is a `:tt`. The invocation
+    /// passes `struct`. The same `$` after `pub`, an attribute, or a finished
+    /// item is the same error. Removing the item-keyword check accepts it.
+    #[test]
+    fn ollama_gate_rejects_a_keyword_metavar_struct() {
+        for body in [
+            "$kw $name { y: u8 }",
+            "pub $kw $name { y: u8 }",
+            "unsafe $kw $name { y: u8 }",
+            "async $kw $name { y: u8 }",
+            "#[doc = \"aw\"]\n$kw $name { y: u8 }",
+            "const AW: u8 = 1;\n$kw $name { y: u8 }",
+            "struct AwOther {}\n$kw $name { y: u8 }",
+        ] {
+            let src = read_wait_fixture(&format!(
+                "macro_rules! aw_kw {{\n($kw:tt, $name:ident) => {{\n{body}\n}};\n}}\naw_kw!(struct, ReadWait);\n",
+            ));
+            assert_metavar_rejected(&src);
+        }
+    }
+
+    /// `$kw $name` is an error when the keyword is a `:tt`. The invocation
+    /// passes `fn`.
+    #[test]
+    fn ollama_gate_rejects_a_keyword_metavar_fn() {
+        let src = read_wait_fixture(
+            "macro_rules! aw_kw {\n($kw:tt, $name:ident) => {\n$kw $name() {}\n};\n}\naw_kw!(fn, next_read_wait);\n",
+        );
+        assert_metavar_rejected(&src);
+    }
+
+    /// `$m!("...")` is an error. The invocation passes `include` or
+    /// `r#include`. `$($m)?!` is the same error. Removing the metavar-`!`
+    /// check accepts the include.
+    #[test]
+    fn ollama_gate_rejects_an_include_metavar() {
+        for tail in [
+            "macro_rules! aw_inc {\n($m:ident) => {\n$m!(\"aw874_read_wait.rs\");\n};\n}\naw_inc!(include);\n",
+            "macro_rules! aw_inc {\n($m:ident) => {\n$m!(\"aw874_read_wait.rs\");\n};\n}\naw_inc!(r#include);\n",
+            "macro_rules! aw_inc {\n($($m:ident)?) => {\n$($m)?!(\"aw874_read_wait.rs\");\n};\n}\naw_inc!(include);\n",
+            "macro_rules! aw_inc {\n($($m:ident)*) => {\n$($m)*!(\"aw874_read_wait.rs\");\n};\n}\naw_inc!(include);\n",
+            "macro_rules! aw_inc {\n($($m:ident)+) => {\n$($m)+!(\"aw874_read_wait.rs\");\n};\n}\naw_inc!(include);\n",
+            "macro_rules! aw_def {\n($m:ident) => {\n$m!(\"aw874_read_wait.rs\");\n};\n}\nmacro_rules! aw_use {\n() => {\naw_def!(include);\n};\n}\n",
+        ] {
+            let src = read_wait_fixture(tail);
+            let err = require_gate_error(&src, "struct ReadWait", "include metavar was accepted");
+            assert!(err.contains("include!"), "{err}");
+        }
+    }
+
+    /// `#[$p = "..."]` is an error. The invocation passes `path` or `r#path`.
+    /// `cfg_attr` with `$p =` is the same error. Removing the metavar-`=`
+    /// check accepts the attribute.
+    #[test]
+    fn ollama_gate_rejects_a_path_metavar() {
+        for tail in [
+            "macro_rules! aw_path {\n($p:ident) => {\n#[$p = \"aw874_read_wait.rs\"]\nmod aw874_hidden;\n};\n}\naw_path!(path);\n",
+            "macro_rules! aw_path {\n($p:ident) => {\n#[$p = \"aw874_read_wait.rs\"]\nmod aw874_hidden;\n};\n}\naw_path!(r#path);\n",
+            "macro_rules! aw_path {\n($p:ident) => {\n#[cfg_attr(all(), $p = \"aw874_read_wait.rs\")]\nmod aw874_hidden;\n};\n}\naw_path!(path);\n",
+        ] {
+            let src = read_wait_fixture(tail);
+            let err = require_gate_error(&src, "struct ReadWait", "path metavar was accepted");
+            assert!(err.contains("#[path]"), "{err}");
+        }
+    }
+
+    /// `mod $name;` in a `macro_rules!` body is an error, including through a
+    /// second macro. A plain `mod name;` is not this error.
+    #[test]
+    fn ollama_gate_rejects_a_mod_metavar() {
+        for tail in [
+            "macro_rules! aw_mod {\n($name:ident) => {\nmod $name;\n};\n}\naw_mod!(aw874_hidden);\n",
+            "macro_rules! aw_def {\n($name:ident) => {\nmod $name;\n};\n}\nmacro_rules! aw_use {\n() => {\naw_def!(aw874_hidden);\n};\n}\n",
+            "macro_rules! aw_outer {\n() => {\nmacro_rules! aw_inner {\n($name:ident) => {\nmod $name;\n};\n}\n};\n}\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
+    }
+
     /// `include!` outside `#[cfg(test)] mod tests` is an error. The included
     /// file is not read.
     #[test]
@@ -3712,7 +3806,9 @@ mod tests {
         assert!(err.contains("#[path]"), "{err}");
     }
 
-    /// A plain out-of-line module is not an error. Its file is not read.
+    /// A plain out-of-line `mod name;` is not an error. Its file is not
+    /// opened. Items in that file are not scanned. That scan is tracked in
+    /// #876. `mod $name;` is a different check.
     #[test]
     fn ollama_gate_accepts_an_out_of_line_module() {
         let src = read_wait_fixture("mod aw874_read_wait;\n");
@@ -3938,6 +4034,7 @@ mod tests {
         token_error: Option<String>,
         struct_metavar: bool,
         fn_metavar: bool,
+        item_metavar: bool,
         in_macro_rules: bool,
     }
 
@@ -3954,6 +4051,7 @@ mod tests {
                 token_error: None,
                 struct_metavar: false,
                 fn_metavar: false,
+                item_metavar: false,
                 in_macro_rules: false,
             }
         }
@@ -4053,44 +4151,148 @@ mod tests {
         }
 
         fn scan_stream(&mut self, input: syn::parse::ParseStream) -> syn::Result<()> {
+            self.scan_group(input, false, false, false)
+        }
+
+        /// `in_transcriber` is the body after `=>` in `macro_rules!`.
+        /// `at_item` is the slot where `struct` or `fn` would go. `in_attr`
+        /// is the inside of `#` `[` `]`.
+        fn scan_group(
+            &mut self,
+            input: syn::parse::ParseStream,
+            in_transcriber: bool,
+            mut at_item: bool,
+            in_attr: bool,
+        ) -> syn::Result<()> {
             use syn::parse::discouraged::Speculative;
+            let mut expect_body = false;
             while !input.is_empty() {
                 if input.peek(syn::token::Brace) {
                     let content;
                     syn::braced!(content in input);
-                    self.scan_stream(&content)?;
+                    let body = expect_body;
+                    expect_body = false;
+                    if body {
+                        self.scan_group(&content, true, true, false)?;
+                    } else if in_transcriber {
+                        self.scan_group(&content, true, !in_attr, in_attr)?;
+                        if !in_attr {
+                            at_item = true;
+                        }
+                    } else {
+                        self.scan_group(&content, false, false, in_attr)?;
+                    }
                     continue;
                 }
                 if input.peek(syn::token::Paren) {
                     let content;
                     syn::parenthesized!(content in input);
-                    self.scan_stream(&content)?;
+                    let body = expect_body;
+                    expect_body = false;
+                    if body {
+                        self.scan_group(&content, true, false, false)?;
+                    } else {
+                        self.scan_group(&content, in_transcriber, false, in_attr)?;
+                    }
                     continue;
                 }
                 if input.peek(syn::token::Bracket) {
                     let content;
                     syn::bracketed!(content in input);
-                    self.scan_stream(&content)?;
+                    let body = expect_body;
+                    expect_body = false;
+                    if body {
+                        self.scan_group(&content, true, false, false)?;
+                    } else {
+                        self.scan_group(&content, in_transcriber, false, in_attr)?;
+                    }
+                    continue;
+                }
+                if input.peek(syn::Token![#]) {
+                    let fork = input.fork();
+                    let _: syn::Token![#] = fork.parse()?;
+                    if fork.peek(syn::Token![!]) {
+                        let _: syn::Token![!] = fork.parse()?;
+                    }
+                    if fork.peek(syn::token::Bracket) {
+                        input.advance_to(&fork);
+                        let content;
+                        syn::bracketed!(content in input);
+                        self.scan_group(&content, in_transcriber, false, true)?;
+                        continue;
+                    }
+                }
+                if self.in_macro_rules && !in_attr && input.peek(syn::Token![=>]) {
+                    let _: syn::Token![=>] = input.parse()?;
+                    expect_body = true;
                     continue;
                 }
                 let fork = input.fork();
                 if let Ok(lit) = fork.parse::<syn::Lit>() {
                     input.advance_to(&fork);
                     self.note_syn_lit(&lit);
+                    at_item = false;
                     continue;
                 }
                 if input.peek(syn::Lifetime) {
                     let _: syn::Lifetime = input.parse()?;
+                    at_item = false;
+                    continue;
+                }
+                if at_item && input.peek(syn::Token![pub]) {
+                    let _: syn::Token![pub] = input.parse()?;
+                    if input.peek(syn::token::Paren) {
+                        let content;
+                        syn::parenthesized!(content in input);
+                        self.scan_group(&content, false, false, false)?;
+                    }
+                    continue;
+                }
+                if at_item && input.peek(syn::Token![unsafe]) {
+                    let _: syn::Token![unsafe] = input.parse()?;
+                    continue;
+                }
+                if at_item && input.peek(syn::Token![async]) {
+                    let _: syn::Token![async] = input.parse()?;
+                    continue;
+                }
+                if input.peek(syn::Token![$]) {
+                    self.consume_metavar(input, in_transcriber, in_attr)?;
+                    let bang = input.peek(syn::Token![!]);
+                    let eq = input.peek(syn::Token![=]);
+                    if in_transcriber && bang {
+                        self.fail_closed("include! is not scanned; the gate cannot see that file");
+                    }
+                    if in_transcriber && in_attr && eq {
+                        self.fail_closed(
+                            "#[path] module is not scanned; the gate cannot see that file",
+                        );
+                    }
+                    if at_item && in_transcriber && !bang && !eq {
+                        self.item_metavar = true;
+                    }
+                    at_item = false;
                     continue;
                 }
                 if input.peek(syn::Token![struct]) {
                     let _: syn::Token![struct] = input.parse()?;
                     self.note_token_item(input, "struct")?;
+                    at_item = false;
                     continue;
                 }
                 if input.peek(syn::Token![fn]) {
                     let _: syn::Token![fn] = input.parse()?;
                     self.note_token_item(input, "fn")?;
+                    at_item = false;
+                    continue;
+                }
+                if self.take_item_name_keyword(input, in_transcriber, in_attr)? {
+                    at_item = false;
+                    continue;
+                }
+                if in_transcriber && input.peek(syn::Token![;]) {
+                    let _: syn::Token![;] = input.parse()?;
+                    at_item = true;
                     continue;
                 }
                 if input.peek(syn::Ident) {
@@ -4109,6 +4311,7 @@ mod tests {
                     if ident_has_eprintln(&ident) && input.peek(syn::Token![!]) {
                         self.eprintln_hits += 1;
                     }
+                    at_item = false;
                     continue;
                 }
                 let text = input.step(|cursor| match cursor.token_tree() {
@@ -4116,8 +4319,99 @@ mod tests {
                     None => Err(cursor.error("expected a token")),
                 })?;
                 self.note_raw(&text);
+                at_item = false;
             }
             Ok(())
+        }
+
+        fn fail_closed(&mut self, message: &str) {
+            if self.token_error.is_none() {
+                self.token_error = Some(message.to_string());
+            }
+        }
+
+        /// One metavar, including `$(...)?`. The follower (`!` or `=`) stays.
+        fn consume_metavar(
+            &mut self,
+            input: syn::parse::ParseStream,
+            in_transcriber: bool,
+            in_attr: bool,
+        ) -> syn::Result<()> {
+            let _: syn::Token![$] = input.parse()?;
+            if input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in input);
+                self.scan_group(&content, in_transcriber, false, in_attr)?;
+                if input.peek(syn::Token![?]) {
+                    let _: syn::Token![?] = input.parse()?;
+                } else if input.peek(syn::Token![*]) {
+                    let _: syn::Token![*] = input.parse()?;
+                } else if input.peek(syn::Token![+]) {
+                    let _: syn::Token![+] = input.parse()?;
+                }
+                return Ok(());
+            }
+            if input.is_empty() || input.peek(syn::Token![!]) || input.peek(syn::Token![=]) {
+                return Ok(());
+            }
+            let _ = input.step(|cursor| match cursor.token_tree() {
+                Some((_tt, next)) => Ok(((), next)),
+                None => Err(cursor.error("expected a metavar")),
+            })?;
+            Ok(())
+        }
+
+        /// `enum`/`mod`/`type`/… or `macro_rules!`, then a `$` name, in a
+        /// transcriber. `struct` and `fn` are handled by `note_token_item`.
+        fn take_item_name_keyword(
+            &mut self,
+            input: syn::parse::ParseStream,
+            in_transcriber: bool,
+            in_attr: bool,
+        ) -> syn::Result<bool> {
+            if !in_transcriber {
+                return Ok(false);
+            }
+            let matched = if input.peek(syn::Token![enum]) {
+                let _: syn::Token![enum] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![union]) {
+                let _: syn::Token![union] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![type]) {
+                let _: syn::Token![type] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![mod]) {
+                let _: syn::Token![mod] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![const]) {
+                let _: syn::Token![const] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![static]) {
+                let _: syn::Token![static] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![trait]) {
+                let _: syn::Token![trait] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![impl]) {
+                let _: syn::Token![impl] = input.parse()?;
+                true
+            } else if input.peek(syn::Token![use]) {
+                let _: syn::Token![use] = input.parse()?;
+                true
+            } else if take_macro_rules_bang(input)? {
+                true
+            } else {
+                false
+            };
+            if !matched {
+                return Ok(false);
+            }
+            if input.peek(syn::Token![$]) {
+                self.item_metavar = true;
+                self.consume_metavar(input, in_transcriber, in_attr)?;
+            }
+            Ok(true)
         }
     }
 
@@ -4229,6 +4523,22 @@ mod tests {
         ident.unraw() == name
     }
 
+    /// `macro_rules!` at the cursor. The `!` is consumed. The name stays.
+    fn take_macro_rules_bang(input: syn::parse::ParseStream) -> syn::Result<bool> {
+        use syn::parse::discouraged::Speculative;
+        if !input.peek(syn::Ident) {
+            return Ok(false);
+        }
+        let fork = input.fork();
+        let ident: syn::Ident = fork.parse()?;
+        if is_named(&ident, "macro_rules") && fork.peek(syn::Token![!]) {
+            input.advance_to(&fork);
+            let _: syn::Token![!] = input.parse()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn is_path_attr(attr: &syn::Attribute) -> bool {
         path_last_is(attr.path(), "path")
     }
@@ -4240,7 +4550,9 @@ mod tests {
     }
 
     fn reject_unbound_metavar(scan: &mut GateScan) {
-        if scan.token_error.is_none() && (scan.struct_metavar || scan.fn_metavar) {
+        if scan.token_error.is_none()
+            && (scan.struct_metavar || scan.fn_metavar || scan.item_metavar)
+        {
             scan.token_error = Some(
                 "macro_rules metavar item is not bound; the gate cannot see the expanded name"
                     .to_string(),
