@@ -3012,15 +3012,982 @@ mod tests {
         assert!(msg.contains("64 KiB"), "{msg}");
     }
 
+    /// Banners are sought in the text of this file only. No other file in
+    /// the crate is read. A macro-generated banner, or one brought in by
+    /// `include!` or a `#[path]` module, is in this source but is not
+    /// counted by this literal-text check. #874's parse gate is a separate
+    /// check. Prints outside this file are tracked in #876.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
-        let (prod, _) = src.split_once("mod tests").expect("test module");
+        let prod = source_outside_test_modules(src);
         let prompt_banner = format!("{}{}", "PROMPT SENT TO ", "LOCAL LLM");
         let response_banner = format!("{}{}", "LOCAL LLM RAW ", "RESPONSE");
         assert!(!prod.contains(prompt_banner.as_str()));
         assert!(!prod.contains(response_banner.as_str()));
         assert!(!prod.contains("eprintln!"));
+    }
+
+    /// `next_read_wait` is ollama-only. `ReadWait` is its result, so the
+    /// struct has to carry the same gate. Without it, clippy of a default
+    /// build (`-D warnings`) rejects the struct as dead code.
+    ///
+    /// Comments and string literals are not definitions. The item search
+    /// masks those first: `//` and `///` lines, block comments, raw
+    /// strings, and ordinary strings. An ordinary string runs to its
+    /// closing quote, so a real line break inside it is still the string,
+    /// and `\"` does not end it. The same mask blanks character and byte
+    /// literals before any brace is counted, including `'{'`, `'}'`,
+    /// `b'{'`, `b'}'`, `'"'`, and `b'"'`. Escapes `\'`, `\"`, `\\`, `\n`,
+    /// `\r`, `\t`, `\0`, `\xNN`, and `\u{7b}` stay inside the literal, and
+    /// so does `b'\x7b'`. A `"` inside `'"'` or `b'"'` does not start a
+    /// string. A lifetime or a label (`'a`, `'static`, `'outer:`) is not a
+    /// character literal and is left in place. After that mask, the checker
+    /// blanks the brace-matched body of every `#[cfg(test)] mod tests` and
+    /// keeps scanning. An earlier test module does not hide a later
+    /// textual item in this file, and a `mod tests` inside a string, a
+    /// comment, or one of those literals does not either. One hit is the
+    /// keyword `struct` or `fn`, then a separator run, then an optional
+    /// `r#`, then the name `ReadWait` or `next_read_wait`. The run may mix
+    /// newlines, every character for which `char::is_whitespace` is true
+    /// (including U+0085, U+2028, and U+2029), line comments, and block
+    /// comments, including multi-line and nested ones. `pub` and `pub(crate)`
+    /// count when they precede that keyword. `struct r#ReadWait` and
+    /// `fn r#next_read_wait` are those hits, with or without that prefix,
+    /// including when the separator puts the name on a later line. The
+    /// checker requires exactly one such textual hit in this file
+    /// for each name. The line immediately above the keyword is read from
+    /// the source with those bodies blanked, and it has to be
+    /// `#[cfg(feature = "ollama")]`.
+    ///
+    /// A macro-generated item (`struct $name` invoked with `ReadWait`) or
+    /// an item included through `include!` or a `#[path]` module is in this
+    /// source but is not counted by this literal-text check. #874's parse
+    /// gate is a separate check.
+    #[test]
+    fn read_wait_stays_behind_the_ollama_gate() {
+        let src = include_str!("lib.rs");
+        let prod = source_outside_test_modules(src);
+        assert_eq!(ollama_gate_error(&prod, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(&prod, "fn next_read_wait"), None);
+    }
+
+    /// A definition inside a comment, a raw string, an ordinary string, or a
+    /// character or byte literal is not the struct. An ordinary string may
+    /// span lines. `'"'` and `b'"'` are literals, so their quote does not
+    /// open a string. Lifetimes and labels (`'a`, `'static`, `'outer:`) are
+    /// not character literals. `pub` and `pub(crate)` are definitions, and
+    /// so is an `r#` before the name (`struct r#ReadWait`,
+    /// `fn r#next_read_wait`).
+    /// Blanking a `#[cfg(test)] mod tests` body does not hide a later
+    /// textual struct in the string under test, including when that body
+    /// holds `'{'`, `'}'`, `b'{'`, `b'}'`, or `'\''` next to a brace. A
+    /// `mod tests` in a string or a comment does not hide one either.
+    /// A macro-generated item (`struct $name` invoked with `ReadWait`) or
+    /// an item included through `include!` or a `#[path]` module is in the
+    /// string under test but is not counted by this literal-text check.
+    /// #874's parse gate is a separate check.
+    #[test]
+    fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
+        let gated = concat!(
+            "// struct ReadWait {\n",
+            "/// fn next_read_wait(\n",
+            "/* struct ReadWait { */\n",
+            "const RAW: &str = r#\"\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "struct ReadWait {\n",
+            "\"#;\n",
+            "const PLAIN: &str = \"#[cfg(feature = \\\"ollama\\\")] struct ReadWait {\";\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub(crate) struct ReadWait {\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub fn next_read_wait(\n",
+        );
+        assert_eq!(ollama_gate_error(gated, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(gated, "fn next_read_wait"), None);
+
+        let ungated_visible = concat!(
+            "const RAW: &str = r#\"\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "struct ReadWait {\n",
+            "\"#;\n",
+            "const PLAIN: &str = \"struct ReadWait {\";\n",
+            "// struct ReadWait {\n",
+            "pub struct ReadWait {\n",
+        );
+        let err = ollama_gate_error(ungated_visible, "struct ReadWait")
+            .expect("ungated pub struct was accepted");
+        assert!(
+            err.contains("missing the ollama cfg"),
+            "string or comment decoy hid the pub struct: {err}"
+        );
+
+        let both_visible = concat!(
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub struct ReadWait {\n",
+            "#[cfg(feature = \"ollama\")]\n",
+            "pub(crate) struct ReadWait {\n",
+        );
+        let err = ollama_gate_error(both_visible, "struct ReadWait")
+            .expect("two visible structs were accepted");
+        assert!(
+            err.contains("found 2"),
+            "a pub or pub(crate) struct was not counted: {err}"
+        );
+
+        let cut_decoys = [
+            ("string", "const MARK: &str = \"mod tests\";"),
+            ("line comment", "// mod tests"),
+            ("raw string", "const MARK: &str = r#\"mod tests\"#;"),
+            ("block comment", "/* mod tests */"),
+        ];
+        let mut hidden = Vec::new();
+        for (label, decoy) in cut_decoys {
+            let src = ungated_after_mod_tests_decoy(decoy);
+            let prod = source_outside_test_modules(&src);
+            match ollama_gate_error(&prod, "struct ReadWait") {
+                Some(err) => assert!(
+                    err.contains("found 2"),
+                    "{label} decoy did not count the ungated struct: {err}"
+                ),
+                None => hidden.push(label),
+            }
+        }
+        assert!(
+            hidden.is_empty(),
+            "mod tests decoy hid an ungated struct: {}",
+            hidden.join(", ")
+        );
+    }
+
+    fn read_wait_fixture(tail: &str) -> String {
+        format!(
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {{\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n{tail}"
+        )
+    }
+
+    fn assert_second_struct(src: &str) {
+        let prod = source_outside_test_modules(src);
+        let err = ollama_gate_error(&prod, "struct ReadWait").expect("ungated struct was hidden");
+        assert!(err.contains("found 2"), "{err}");
+    }
+
+    fn prompt_banner() -> String {
+        format!("{}{}", "PROMPT SENT TO ", "LOCAL LLM")
+    }
+
+    fn assert_prompt_visible(src: &str) {
+        let prod = source_outside_test_modules(src);
+        assert!(
+            prod.contains(&prompt_banner()),
+            "prompt text was hidden by the scan"
+        );
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_nested_test_module() {
+        let src = read_wait_fixture(
+            "mod outer {\n#[cfg(test)]\nmod tests {}\npub struct ReadWait {\n}\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    /// `#[cfg(any())]` is the line above that attribute.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_cfg_any_test_module() {
+        let src =
+            read_wait_fixture("#[cfg(any())]\n#[cfg(test)]\nmod tests {}\npub struct ReadWait {\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_marked_raw_string() {
+        let src = read_wait_fixture(
+            "const MARK: &str = r#\"\n#[cfg(test)]\nmod tests {\n\"#;\npub struct ReadWait {\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_marked_block_comment() {
+        let src = read_wait_fixture("/*\n#[cfg(test)]\nmod tests {\n*/\npub struct ReadWait {\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_marked_nested_block_comment() {
+        let src = read_wait_fixture(
+            "/* outer\n/*\n#[cfg(test)]\nmod tests {\n*/\n*/\npub struct ReadWait {\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills an ordinary-string mask that stops at the newline. The quotes
+    /// contain real line breaks, not the two-character `\\n` escape.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_multiline_string() {
+        let src = read_wait_fixture(
+            "const MARK: &str = \"\n#[cfg(test)]\nmod tests {\n\";\npub struct ReadWait {\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that treats every `mod tests` as a test module.
+    #[test]
+    fn ollama_gate_keeps_a_struct_inside_a_plain_mod_tests() {
+        let src = read_wait_fixture("mod tests {\npub struct ReadWait {\n}\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that treats `mod tests_x` as `mod tests`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_inside_mod_tests_x() {
+        let src = read_wait_fixture("#[cfg(test)]\nmod tests_x {\npub struct ReadWait {\n}\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_nested_test_module() {
+        let src = format!(
+            "mod outer {{\n#[cfg(test)]\nmod tests {{}}\n}}\nfn leak() {{ eprintln!(\"{}\"); }}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a cut that returns at the first `#[cfg(test)] mod tests`.
+    #[test]
+    fn prompt_dump_keeps_text_after_cfg_any_test_module() {
+        let src = format!(
+            "#[cfg(any())]\n#[cfg(test)]\nmod tests {{}}\nfn leak() {{ eprintln!(\"{}\"); }}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a scan that does not mask before it looks for `#[cfg(test)]`.
+    #[test]
+    fn prompt_dump_keeps_text_after_marked_decoys() {
+        let banner = prompt_banner();
+        let tails = [
+            format!(
+                "const MARK: &str = r#\"\n#[cfg(test)]\nmod tests {{\n\"#;\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+            format!(
+                "/*\n#[cfg(test)]\nmod tests {{\n*/\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+            format!(
+                "/* outer\n/*\n#[cfg(test)]\nmod tests {{\n*/\n*/\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+            format!(
+                "const MARK: &str = \"\n#[cfg(test)]\nmod tests {{\n\";\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+            ),
+        ];
+        for tail in &tails {
+            assert_prompt_visible(tail);
+        }
+    }
+
+    /// Kills a cut that treats every `mod tests` as a test module.
+    #[test]
+    fn prompt_dump_keeps_text_inside_a_plain_mod_tests() {
+        let src = format!(
+            "mod tests {{\nfn leak() {{ eprintln!(\"{}\"); }}\n}}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a cut that treats `mod tests_x` as `mod tests`.
+    #[test]
+    fn prompt_dump_keeps_text_inside_mod_tests_x() {
+        let src = format!(
+            "#[cfg(test)]\nmod tests_x {{\nfn leak() {{ eprintln!(\"{}\"); }}\n}}\n",
+            prompt_banner()
+        );
+        assert_prompt_visible(&src);
+    }
+
+    /// Kills a brace count that treats `'{'` as a module brace.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_char_open_brace() {
+        assert_second_struct(&brace_literal_fixture("const C: char = '{';"));
+    }
+
+    /// Kills a brace count that treats `'}'` as the end of the test module.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_char_close_brace() {
+        assert_second_struct(&brace_literal_fixture("const C: char = '}';"));
+    }
+
+    /// Kills a brace count that treats `b'{'` as a module brace.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_byte_open_brace() {
+        assert_second_struct(&brace_literal_fixture("const C: u8 = b'{';"));
+    }
+
+    /// Kills a brace count that treats `b'}'` as the end of the test module.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_byte_close_brace() {
+        assert_second_struct(&brace_literal_fixture("const C: u8 = b'}';"));
+    }
+
+    /// Kills a mask that reads `'"'` as the start of an ordinary string.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_quote_char() {
+        assert_second_struct(&quote_literal_fixture("const Q: char = '\"';"));
+        let paired = read_wait_fixture(
+            "const A: char = '\"';\npub struct ReadWait {\nconst B: char = '\"';\n",
+        );
+        assert_second_struct(&paired);
+    }
+
+    /// Kills a mask that reads `b'"'` as the start of an ordinary string.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_quote_byte() {
+        assert_second_struct(&quote_literal_fixture("const Q: u8 = b'\"';"));
+        let paired = read_wait_fixture(
+            "const A: u8 = b'\"';\npub struct ReadWait {\nconst B: u8 = b'\"';\n",
+        );
+        assert_second_struct(&paired);
+    }
+
+    /// Kills a lexer that does not keep `\'`, `\u{7b}`, and `b'\x7b'` inside
+    /// the literal. `'\''` sits next to `'{'`, and the unicode escape's
+    /// braces must not remain in the masked line.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_an_escaped_char() {
+        let src = read_wait_fixture(&brace_module(
+            "const E: char = '\\'';\nconst B: char = '{';\nconst U: char = '\\u{7b}';\nconst X: u8 = b'\\x7b';",
+        ));
+        assert_second_struct(&src);
+        let masked = mask_strings_and_comments(
+            "const E: char = '\\'';\nconst U: char = '\\u{7b}';\nconst X: u8 = b'\\x7b';\n",
+        );
+        assert!(
+            !masked.contains('{') && !masked.contains('}') && !masked.contains('\\'),
+            "escape left a brace or a backslash in the mask: {masked:?}"
+        );
+    }
+
+    /// `fn f<'a>` and `'outer:` inside a test module leave the following
+    /// struct visible. A lifetime or a label is not a character literal.
+    #[test]
+    fn ollama_gate_keeps_a_struct_after_a_lifetime_and_label() {
+        let src = read_wait_fixture(&brace_module(
+            "fn f<'a>(x: &'a str) { let _ = x; }\n'outer: loop { break 'outer; }",
+        ));
+        assert_second_struct(&src);
+    }
+
+    /// Kills a matcher that does not treat `struct r#ReadWait` as
+    /// `struct ReadWait`. Bare, `pub`, and `pub(crate)` each count.
+    #[test]
+    fn ollama_gate_counts_an_ungated_raw_struct() {
+        for prefix in ["", "pub ", "pub(crate) "] {
+            let src = read_wait_fixture(&format!("{prefix}struct r#ReadWait {{\n"));
+            assert_second_struct(&src);
+        }
+    }
+
+    /// Kills a matcher that does not treat `fn r#next_read_wait` as
+    /// `fn next_read_wait`. Bare, `pub`, and `pub(crate)` each count.
+    #[test]
+    fn ollama_gate_counts_an_ungated_raw_fn() {
+        for prefix in ["", "pub ", "pub(crate) "] {
+            let src = read_wait_fixture(&format!("{prefix}fn r#next_read_wait(\n"));
+            let prod = source_outside_test_modules(&src);
+            let err = ollama_gate_error(&prod, "fn next_read_wait").expect("ungated fn was hidden");
+            assert!(err.contains("found 2"), "{prefix:?} {err}");
+        }
+    }
+
+    /// Kills a matcher that keeps the name on the keyword's line. A newline,
+    /// including the end of a line comment, is a separator. `r#` still sits
+    /// immediately before the name.
+    #[test]
+    fn ollama_gate_counts_a_split_line() {
+        for tail in ["struct\nReadWait {\n", "struct\nr#ReadWait {\n"] {
+            assert_second_struct(&read_wait_fixture(tail));
+        }
+        for tail in [
+            "fn\nnext_read_wait(\n",
+            "fn\nr#next_read_wait(\n",
+            "fn // note\nnext_read_wait(\n",
+        ] {
+            let prod = source_outside_test_modules(&read_wait_fixture(tail));
+            let err = ollama_gate_error(&prod, "fn next_read_wait").expect("ungated fn was hidden");
+            assert!(err.contains("found 2"), "{tail:?} {err}");
+        }
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+2028 is
+    /// `char::is_whitespace` and stays on one line.
+    #[test]
+    fn ollama_gate_counts_a_line_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{2028}ReadWait {\n"));
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+0085 is
+    /// `char::is_whitespace`.
+    #[test]
+    fn ollama_gate_counts_a_next_line_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{0085}ReadWait {\n"));
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+2029 is
+    /// `char::is_whitespace`.
+    #[test]
+    fn ollama_gate_counts_a_paragraph_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{2029}ReadWait {\n"));
+    }
+
+    /// Kills a matcher that does not treat a block comment between the
+    /// keyword and the name as a separator. The comment is multi-line and
+    /// nested, so a same-line ASCII skip does not reach the name.
+    #[test]
+    fn ollama_gate_counts_a_block_comment_between_keyword_and_name() {
+        assert_second_struct(&read_wait_fixture(
+            "struct /* between\n/* nested */\n*/ ReadWait {\n",
+        ));
+    }
+
+    /// Kills a brace count that treats `'{'` as a module brace.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_char_open_brace() {
+        assert_prompt_once(&prompt_around_literal("const C: char = '{';"));
+    }
+
+    /// Kills a brace count that treats `'}'` as the end of the test module.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_char_close_brace() {
+        assert_prompt_once(&prompt_around_literal("const C: char = '}';"));
+    }
+
+    /// Kills a brace count that treats `b'{'` as a module brace.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_byte_open_brace() {
+        assert_prompt_once(&prompt_around_literal("const C: u8 = b'{';"));
+    }
+
+    /// Kills a brace count that treats `b'}'` as the end of the test module.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_byte_close_brace() {
+        assert_prompt_once(&prompt_around_literal("const C: u8 = b'}';"));
+    }
+
+    /// Kills a mask that reads `'"'` as the start of an ordinary string.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_quote_char() {
+        assert_prompt_once(&prompt_after_literal("const Q: char = '\"';"));
+    }
+
+    /// Kills a mask that reads `b'"'` as the start of an ordinary string.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_quote_byte() {
+        assert_prompt_once(&prompt_after_literal("const Q: u8 = b'\"';"));
+    }
+
+    /// Kills a lexer that does not keep `\'` and `\u{7b}` inside the literal
+    /// when they sit in a test module before the banner.
+    #[test]
+    fn prompt_dump_keeps_text_after_an_escaped_char() {
+        assert_prompt_once(&prompt_around_literal(
+            "const E: char = '\\'';\nconst B: char = '{';\nconst U: char = '\\u{7b}';\nconst X: u8 = b'\\x7b';",
+        ));
+        let masked = mask_strings_and_comments(
+            "const E: char = '\\'';\nconst U: char = '\\u{7b}';\nconst X: u8 = b'\\x7b';\n",
+        );
+        assert!(
+            !masked.contains('{') && !masked.contains('}') && !masked.contains('\\'),
+            "escape left a brace or a backslash in the mask: {masked:?}"
+        );
+    }
+
+    /// `fn f<'a>` and `'outer:` inside a test module leave the following
+    /// banner visible. A lifetime or a label is not a character literal.
+    #[test]
+    fn prompt_dump_keeps_text_after_a_lifetime_and_label() {
+        assert_prompt_once(&prompt_around_literal(
+            "fn f<'a>(x: &'a str) { let _ = x; }\n'outer: loop { break 'outer; }",
+        ));
+    }
+
+    /// An unclosed `#[cfg(test)] mod tests` body is blanked through the end
+    /// of `src`, so text after its `{` does not stay visible.
+    #[test]
+    fn source_outside_test_modules_blanks_an_unclosed_body_to_eof() {
+        let src = "before\n#[cfg(test)]\nmod tests {\nafter struct ReadWait {\n";
+        let prod = source_outside_test_modules(src);
+        assert!(prod.contains("before"), "{prod:?}");
+        assert!(
+            !prod.contains("after"),
+            "unclosed body left later text: {prod:?}"
+        );
+    }
+
+    fn brace_module(body: &str) -> String {
+        format!(
+            "#[cfg(test)]\nmod tests {{\n{body}\npub struct ReadWait {{\ny: u8,\n}}\n}}\npub struct ReadWait {{\n"
+        )
+    }
+
+    fn brace_literal_fixture(literal: &str) -> String {
+        read_wait_fixture(&brace_module(literal))
+    }
+
+    fn quote_literal_fixture(literal: &str) -> String {
+        read_wait_fixture(&format!(
+            "#[cfg(test)]\nmod tests {{\n{literal}\n}}\npub struct ReadWait {{\n"
+        ))
+    }
+
+    fn prompt_around_literal(literal: &str) -> String {
+        let banner = prompt_banner();
+        format!(
+            "#[cfg(test)]\nmod tests {{\n{literal}\nfn hidden() {{ eprintln!(\"{banner}\"); }}\n}}\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+        )
+    }
+
+    fn prompt_after_literal(literal: &str) -> String {
+        let banner = prompt_banner();
+        format!(
+            "#[cfg(test)]\nmod tests {{\n{literal}\n}}\nfn leak() {{ eprintln!(\"{banner}\"); }}\n"
+        )
+    }
+
+    fn assert_prompt_once(src: &str) {
+        let prod = source_outside_test_modules(src);
+        let n = prod.matches(&prompt_banner()).count();
+        assert_eq!(n, 1, "prompt scan blanked the wrong span: {prod:?}");
+    }
+
+    fn ungated_after_mod_tests_decoy(decoy: &str) -> String {
+        format!(
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {{\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n{decoy}\npub struct ReadWait {{\n#[cfg(test)]\nmod tests {{\n"
+        )
+    }
+
+    /// `src` with every `#[cfg(test)] mod tests` body blanked. The bodies are
+    /// located after comments, strings, and character and byte literals are
+    /// masked, then blanked in `src`. Newlines stay, so a later textual item
+    /// in `src` keeps its line. An unclosed body is blanked through the end
+    /// of `src`. A macro-generated item (`struct $name` invoked with
+    /// `ReadWait`) or an item included through `include!` or a `#[path]`
+    /// module is in `src` but is not counted by this check. #874's parse
+    /// gate is a separate check. The prompt check reads this file only.
+    fn source_outside_test_modules(src: &str) -> String {
+        let masked = mask_strings_and_comments(src);
+        let mut out = src.as_bytes().to_vec();
+        blank_cfg_test_module_bodies(&masked, &mut out);
+        String::from_utf8(out).expect("blank kept utf-8")
+    }
+
+    fn blank_cfg_test_module_bodies(snapshot: &str, out: &mut [u8]) {
+        let mut from = 0usize;
+        while let Some(rel) = snapshot[from..].find("mod") {
+            let at = from + rel;
+            if let Some(end) = cfg_test_mod_tests_body(snapshot, at) {
+                blank_except_newlines(out, at, end);
+                from = end;
+                continue;
+            }
+            from = at + 1;
+        }
+    }
+
+    /// End index of a `#[cfg(test)] mod tests` body that starts at `at`
+    /// (`mod`). `tests_x` is not that name. An unclosed body runs to the
+    /// end of `src`.
+    fn cfg_test_mod_tests_body(src: &str, at: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if !src[at..].starts_with("mod") || !item_boundary(src, at, 3) {
+            return None;
+        }
+        let mut i = at + 3;
+        if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !src[i..].starts_with("tests") || !item_boundary(src, i, 5) {
+            return None;
+        }
+        if !cfg_test_introduces(src, at) {
+            return None;
+        }
+        module_body_end(src, i + 5)
+    }
+
+    /// Index just past the `{ ... }` after `from`. A name suffix is skipped
+    /// so `tests_x` is rejected only by the name boundary. An unclosed body
+    /// runs to the end of `src`.
+    fn module_body_end(src: &str, from: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let mut i = from;
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || ident_byte(bytes[i])) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'{') {
+            return None;
+        }
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Some(bytes.len())
+    }
+
+    fn item_boundary(src: &str, at: usize, len: usize) -> bool {
+        let bytes = src.as_bytes();
+        let before_ok = at == 0 || !ident_byte(bytes[at - 1]);
+        let after = at + len;
+        let after_ok = after >= bytes.len() || !ident_byte(bytes[after]);
+        before_ok && after_ok
+    }
+
+    fn cfg_test_introduces(src: &str, mod_at: usize) -> bool {
+        let line_start = src[..mod_at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if src[line_start..mod_at].trim() == "#[cfg(test)]" {
+            return true;
+        }
+        if line_start == 0 {
+            return false;
+        }
+        let prev = &src[..line_start - 1];
+        let prev_start = prev.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        prev[prev_start..].trim() == "#[cfg(test)]"
+    }
+
+    fn ollama_gate_error(prod: &str, needle: &str) -> Option<String> {
+        let gate = "#[cfg(feature = \"ollama\")]";
+        let masked = mask_strings_and_comments(prod);
+        let lines: Vec<&str> = prod.lines().collect();
+        assert_eq!(lines.len(), masked.lines().count(), "mask dropped a line");
+        let hits = item_hit_lines(&masked, needle);
+        if hits.len() != 1 {
+            return Some(format!("expected one `{needle}`, found {}", hits.len()));
+        }
+        let index = hits[0];
+        if index == 0 {
+            return Some(format!("`{needle}` is the first line"));
+        }
+        let above = lines[index - 1].trim();
+        if above != gate {
+            return Some(format!(
+                "`{needle}` is missing the ollama cfg on the line above it (found {above:?})"
+            ));
+        }
+        None
+    }
+
+    /// Line index of each textual hit in `masked`. `needle` is `keyword
+    /// name`. A hit is that keyword, then a separator run, then an optional
+    /// `r#`, then that name. The run is every `char::is_whitespace`
+    /// character, including newlines and U+0085, U+2028, and U+2029. Line
+    /// comments and block comments, including multi-line and nested ones,
+    /// are already blank in `masked`, so they are part of that run. The
+    /// index is the keyword's line. `pub` and `pub(crate)` sit in front of
+    /// the keyword. A macro metavar (`$name`) is not that name. A
+    /// macro-generated or included item is in `masked` but is not counted.
+    /// #874's parse gate is a separate check.
+    fn item_hit_lines(masked: &str, needle: &str) -> Vec<usize> {
+        let (keyword, name) = needle.split_once(' ').expect("keyword and name");
+        let bytes = masked.as_bytes();
+        let mut hits = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = masked[from..].find(keyword) {
+            let pos = from + rel;
+            let after_kw = pos + keyword.len();
+            let before_ok = pos == 0 || !ident_byte(bytes[pos - 1]);
+            if before_ok && name_after_separator(masked, after_kw, name) {
+                hits.push(line_index_at(masked, pos));
+            }
+            from = after_kw;
+        }
+        hits
+    }
+
+    fn line_index_at(text: &str, offset: usize) -> usize {
+        text[..offset].bytes().filter(|&b| b == b'\n').count()
+    }
+
+    /// `text[after_keyword..]` starts with a separator run, then an optional
+    /// `r#`, then `name` at an identifier boundary. The run is at least one
+    /// `char::is_whitespace` character and may cross lines.
+    fn name_after_separator(text: &str, after_keyword: usize, name: &str) -> bool {
+        let mut skipped = 0usize;
+        let mut saw_separator = false;
+        for c in text[after_keyword..].chars() {
+            if !c.is_whitespace() {
+                break;
+            }
+            saw_separator = true;
+            skipped += c.len_utf8();
+        }
+        if !saw_separator {
+            return false;
+        }
+        let mut rest = &text[after_keyword + skipped..];
+        if let Some(after_raw) = rest.strip_prefix("r#") {
+            rest = after_raw;
+        }
+        let Some(after_name) = rest.strip_prefix(name) else {
+            return false;
+        };
+        after_name
+            .bytes()
+            .next()
+            .is_none_or(|next| !ident_byte(next))
+    }
+
+    fn mask_strings_and_comments(src: &str) -> String {
+        let mut out = src.as_bytes().to_vec();
+        let mut i = 0;
+        while i < out.len() {
+            if out[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if starts_at(&out, i, b"//") {
+                blank_until_newline(&mut out, &mut i);
+                continue;
+            }
+            if starts_at(&out, i, b"/*") {
+                blank_block_comment(&mut out, &mut i);
+                continue;
+            }
+            if let Some(end) = char_or_byte_literal_end(&out, i) {
+                blank_except_newlines(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            if let Some(end) = string_literal_end(&out, i) {
+                blank_except_newlines(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        String::from_utf8(out).expect("mask kept utf-8")
+    }
+
+    fn starts_at(bytes: &[u8], i: usize, pat: &[u8]) -> bool {
+        bytes.get(i..i + pat.len()) == Some(pat)
+    }
+
+    fn blank_until_newline(out: &mut [u8], i: &mut usize) {
+        while *i < out.len() && out[*i] != b'\n' {
+            out[*i] = b' ';
+            *i += 1;
+        }
+    }
+
+    fn blank_except_newlines(out: &mut [u8], start: usize, end: usize) {
+        for byte in &mut out[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+
+    fn blank_block_comment(out: &mut [u8], i: &mut usize) {
+        let mut depth = 1usize;
+        blank_except_newlines(out, *i, (*i + 2).min(out.len()));
+        *i += 2;
+        while *i < out.len() && depth > 0 {
+            if out[*i] == b'\n' {
+                *i += 1;
+                continue;
+            }
+            if starts_at(out, *i, b"/*") {
+                depth += 1;
+                blank_except_newlines(out, *i, *i + 2);
+                *i += 2;
+                continue;
+            }
+            if starts_at(out, *i, b"*/") {
+                depth -= 1;
+                blank_except_newlines(out, *i, *i + 2);
+                *i += 2;
+                continue;
+            }
+            out[*i] = b' ';
+            *i += 1;
+        }
+    }
+
+    fn ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// End index, exclusive, of a character or byte literal at `i`.
+    ///
+    /// `'{'`, `'}'`, `b'{'`, `b'}'`, `'"'`, and `b'"'` count, as do escapes
+    /// `\'`, `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\xNN`, `\u{7b}`, and
+    /// `b'\x7b'`. A lifetime or a label (`'a`, `'static`, `'outer:`) does
+    /// not: the quote is not a literal unless the next byte is one
+    /// character or one escape and the byte after that is `'`.
+    fn char_or_byte_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+        if i > 0 && ident_byte(bytes[i - 1]) {
+            return None;
+        }
+        let mut j = i;
+        let byte_lit = bytes.get(j) == Some(&b'b');
+        if byte_lit {
+            j += 1;
+            if bytes.get(j) != Some(&b'\'') {
+                return None;
+            }
+        } else if bytes.get(j) != Some(&b'\'') {
+            return None;
+        }
+        let content = j + 1;
+        let close = char_content_end(bytes, content, byte_lit)?;
+        if bytes.get(close) == Some(&b'\'') {
+            Some(close + 1)
+        } else {
+            None
+        }
+    }
+
+    fn char_content_end(bytes: &[u8], content: usize, byte_lit: bool) -> Option<usize> {
+        let b = *bytes.get(content)?;
+        if b == b'\\' {
+            return escape_content_end(bytes, content, byte_lit);
+        }
+        if b == b'\'' || b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if byte_lit {
+            if b.is_ascii() {
+                Some(content + 1)
+            } else {
+                None
+            }
+        } else {
+            let end = content + utf8_char_width(b);
+            if end > bytes.len() {
+                None
+            } else {
+                Some(end)
+            }
+        }
+    }
+
+    fn escape_content_end(bytes: &[u8], slash: usize, byte_lit: bool) -> Option<usize> {
+        let kind = *bytes.get(slash + 1)?;
+        match kind {
+            b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => Some(slash + 2),
+            b'x' => {
+                let hi = *bytes.get(slash + 2)?;
+                let lo = *bytes.get(slash + 3)?;
+                if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() {
+                    Some(slash + 4)
+                } else {
+                    None
+                }
+            }
+            b'u' if !byte_lit => {
+                if bytes.get(slash + 2) != Some(&b'{') {
+                    return None;
+                }
+                let mut k = slash + 3;
+                let mut digits = 0usize;
+                while k < bytes.len() && bytes[k].is_ascii_hexdigit() && digits < 6 {
+                    digits += 1;
+                    k += 1;
+                }
+                if digits == 0 || bytes.get(k) != Some(&b'}') {
+                    return None;
+                }
+                Some(k + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn utf8_char_width(byte: u8) -> usize {
+        if byte < 0x80 {
+            1
+        } else if byte & 0xE0 == 0xC0 {
+            2
+        } else if byte & 0xF0 == 0xE0 {
+            3
+        } else if byte & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// End index, exclusive, of a string or raw string that starts at `i`.
+    ///
+    /// `b"..."`, `c"..."`, `r#"..."#`, and `br#"..."#` count. An ordinary
+    /// string runs to its closing quote and may contain newlines. `\"`
+    /// does not close it. A lifetime or an identifier that merely starts
+    /// with `r` does not. Character and byte literals are handled before
+    /// this, so `'"'` and `b'"'` are not strings.
+    fn string_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+        if i > 0 && ident_byte(bytes[i - 1]) {
+            return None;
+        }
+        let mut j = i;
+        if bytes.get(j) == Some(&b'b') || bytes.get(j) == Some(&b'c') {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'r') {
+            let mut k = j + 1;
+            let mut hashes = 0usize;
+            while bytes.get(k) == Some(&b'#') {
+                hashes += 1;
+                k += 1;
+            }
+            if bytes.get(k) != Some(&b'"') {
+                return None;
+            }
+            let mut n = k + 1;
+            let closer = std::iter::repeat(b'#').take(hashes).collect::<Vec<_>>();
+            while n < bytes.len() {
+                if bytes[n] == b'"' && bytes.get(n + 1..n + 1 + hashes) == Some(closer.as_slice()) {
+                    return Some(n + 1 + hashes);
+                }
+                n += 1;
+            }
+            return Some(bytes.len());
+        }
+        if bytes.get(j) != Some(&b'"') {
+            return None;
+        }
+        let mut n = j + 1;
+        while n < bytes.len() {
+            if bytes[n] == b'\\' {
+                n += 2;
+                continue;
+            }
+            if bytes[n] == b'"' {
+                return Some(n + 1);
+            }
+            n += 1;
+        }
+        Some(bytes.len())
     }
 
     #[cfg(feature = "ollama")]
