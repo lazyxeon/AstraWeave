@@ -25,9 +25,9 @@ use budget::{
     DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK, MAX_REPLAY_TICKS, MAX_SNAPSHOT_NODES,
 };
 use command::{
-    command_ord, push_command, take_bytes, take_i32, take_u32, take_u64, take_u8, validate, Anchor,
-    Brush, BrushOp, BrushShape, CommandError, CommandKind, DestructionCommand, Detach, Explosion,
-    Impact, SpawnBond, SpawnNode, Weave,
+    command_ord, notice_extents, push_command, take_bytes, take_i32, take_u32, take_u64, take_u8,
+    validate, Anchor, Brush, BrushOp, BrushShape, CommandError, CommandKind, DestructionCommand,
+    Detach, Explosion, Impact, SpawnBond, SpawnNode, Weave,
 };
 use debris::DebrisPool;
 use graph::{dist2, mul_div, Graph, PieceFlags, SupportNode};
@@ -550,15 +550,15 @@ impl DestructionWorld {
             CommandKind::Explosion(explosion) => self.apply_explosion(cmd.entity_id, explosion),
             CommandKind::Brush(brush) => {
                 let origin = brush.origin;
-                let radius = i32::from(brush.radius.max(brush.half_extents[0]));
+                let extent = notice_extents(brush);
                 self.terrain.apply_brush(brush);
                 if let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) = (
-                    origin[0].checked_sub(radius),
-                    origin[1].checked_sub(radius),
-                    origin[2].checked_sub(radius),
-                    origin[0].checked_add(radius),
-                    origin[1].checked_add(radius),
-                    origin[2].checked_add(radius),
+                    origin[0].checked_sub(extent[0]),
+                    origin[1].checked_sub(extent[1]),
+                    origin[2].checked_sub(extent[2]),
+                    origin[0].checked_add(extent[0]),
+                    origin[1].checked_add(extent[1]),
+                    origin[2].checked_add(extent[2]),
                 ) {
                     self.push_notice(x0, y0, z0, x1, y1, z1, 1);
                 }
@@ -1556,6 +1556,38 @@ mod tests {
         ));
         assert_rejected(shape_at(BrushShape::Box, [0, 0, 0], 1, [100, 1, 1]));
         assert_rejected(shape_at(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 16]));
+    }
+
+    #[test]
+    fn box_notice_covers_the_long_axis() {
+        let mut world = DestructionWorld::new(8, 0);
+        world
+            .apply_brush_now(shape_at(BrushShape::Box, [0, 0, 0], 1, [1, 1, 16]))
+            .unwrap();
+        let blank = GeometryNotice {
+            tick: 0,
+            x0: 0,
+            y0: 0,
+            z0: 0,
+            x1: 0,
+            y1: 0,
+            z1: 0,
+            reason: 0,
+        };
+        let mut notices = [blank; 8];
+        let count = world.drain_geometry_notices(&mut notices);
+        let notice = notices[..count]
+            .iter()
+            .find(|notice| notice.reason == 1)
+            .expect("brush notice");
+        assert_eq!((notice.x0, notice.x1), (-1, 1));
+        assert_eq!((notice.y0, notice.y1), (-1, 1));
+        assert_eq!((notice.z0, notice.z1), (-16, 16));
+    }
+
+    #[test]
+    fn capsule_cell_count_includes_the_y_half() {
+        assert_rejected(shape_at(BrushShape::Capsule, [0, 0, 0], 1, [0, 2047, 0]));
     }
 
     #[test]

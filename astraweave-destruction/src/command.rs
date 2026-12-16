@@ -234,6 +234,16 @@ pub fn xz_footprint(brush: Brush) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
+/// Geometry-notice extent on each axis: `max(radius, half_extents[axis])`.
+pub(crate) fn notice_extents(brush: Brush) -> [i32; 3] {
+    let radius = i32::from(brush.radius);
+    [
+        radius.max(i32::from(brush.half_extents[0])),
+        radius.max(i32::from(brush.half_extents[1])),
+        radius.max(i32::from(brush.half_extents[2])),
+    ]
+}
+
 /// Inclusive XZ cell footprint of a weave. The radius is the sphere footprint.
 pub fn weave_xz_footprint(weave: Weave) -> Option<(i32, i32, i32, i32)> {
     xz_footprint(Brush {
@@ -320,9 +330,8 @@ pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     if !footprint_fits_slots(min_x, max_x, min_z, max_z) {
         return Err(CommandError::BrushTooLarge);
     }
-    let notice = i32::from(brush.radius.max(brush.half_extents[0]));
-    for origin in brush.origin {
-        if !fits_extent(origin, notice) {
+    for (origin, extent) in brush.origin.into_iter().zip(notice_extents(brush)) {
+        if !fits_extent(origin, extent) {
             return Err(CommandError::BrushTooLarge);
         }
     }
