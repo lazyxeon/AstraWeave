@@ -3003,6 +3003,7 @@ pub fn get_cache_stats() -> () {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use syn::ext::IdentExt;
     use syn::visit::Visit;
 
     #[test]
@@ -3017,12 +3018,14 @@ mod tests {
     /// prompt banner, the response banner, or `eprintln!`.
     ///
     /// `syn::parse_file` parses the source. A module is skipped only when its
-    /// name is `tests` and an outer attribute is `#[cfg(test)]`. String values
-    /// are read from `LitStr`, byte strings, and C strings, including literals
-    /// inside macro and attribute token streams, after escapes are decoded. A
-    /// macro whose last path segment contains `eprintln`, and an ident
-    /// containing `eprintln` followed by `!` in a token stream, are
-    /// `eprintln!`. An unparseable file is an error.
+    /// name is `tests` and an outer attribute is `#[cfg(test)]`. An inner
+    /// `#![cfg(test)]` does not skip the module. `LitStr`, byte-string, and
+    /// C-string values are read after escapes are decoded, including literals
+    /// inside macro and attribute token streams. A macro whose last path
+    /// segment contains `eprintln` is `eprintln!`, and so is an ident
+    /// containing `eprintln` followed by `!` in a token stream. `my_eprintln!`
+    /// counts. An unparseable file is an error. A token walk that returns an
+    /// error is an error too.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3038,22 +3041,31 @@ mod tests {
     ///
     /// The file is parsed with `syn`. Exactly one `struct ReadWait` and one
     /// `fn next_read_wait` may exist outside `#[cfg(test)] mod tests`, at any
-    /// module depth, including a `pub` or `pub(crate)` item and a function in
-    /// an impl, a trait, or an extern block. The attribute directly above the
-    /// item is its last outer attribute, and that attribute has to be
-    /// `#[cfg(feature = "ollama")]` with no extra tokens. A doc comment or
-    /// another attribute after the gate does not count. An earlier
-    /// `#[cfg(feature = "ollama")]` with a later outer attribute does not
-    /// count. Inner attributes are inside the body, so they are not that
-    /// attribute. Spacing inside the attribute is not significant.
+    /// module depth. `pub` and `pub(crate)` count. A function in an impl, a
+    /// trait, or an extern block counts. `r#ReadWait` and `r#next_read_wait`
+    /// are those names: the ident is compared with `unraw()`. Zero of either
+    /// item fails, and so does a second one. The attribute directly above the
+    /// item is its last outer attribute, and that attribute has to parse as
+    /// `cfg(feature = "ollama")` with no extra tokens. The path is `cfg`, the
+    /// key is `feature`, and the value is `ollama`. `cfg_attr` is not that
+    /// attribute. A doc comment before the gate still leaves the gate last.
+    /// An attribute after the gate does not. An inner attribute, including
+    /// `#![cfg(feature = "ollama")]` on the function body, is not the gate.
+    /// Spacing inside the attribute is not significant.
     ///
-    /// A `mod` is skipped only when it is named `tests` and carries outer
-    /// `#[cfg(test)]`. `#[cfg(any())]` on that module does not cancel the skip.
-    /// `mod tests` without the attribute is scanned. `mod tests_x` is scanned
-    /// even with `#[cfg(test)]`: the name has to be `tests`, so a prefix match
-    /// must not hide the item. An inner `#![cfg(test)]` is not the attribute
-    /// above `mod` and does not skip the module. A string, a comment, or a
-    /// character or byte literal is not an item. An unparseable file is an error.
+    /// A `struct ReadWait` or `fn next_read_wait` written in a macro body or
+    /// in a macro invocation's tokens counts as an ungated item, including an
+    /// optional `r#` before the name. A string, byte string, or C string in
+    /// those tokens does not. The same tokens inside `#[cfg(test)] mod tests`
+    /// are skipped with that module. A `#[cfg(test)]` module with any other
+    /// name is scanned.
+    ///
+    /// A `mod` is skipped only when its ident is `tests` and it carries outer
+    /// `#[cfg(test)]`. `mod r#tests` is not that name. `#[cfg(any())]` on that
+    /// module does not cancel the skip. `mod tests` without the attribute is
+    /// scanned. `mod tests_x` is scanned even with `#[cfg(test)]`. An inner
+    /// `#![cfg(test)]` does not skip the module. An unparseable file is an
+    /// error.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
@@ -3180,6 +3192,16 @@ mod tests {
     fn assert_second_struct(src: &str) {
         let err = require_gate_error(src, "struct ReadWait", "ungated struct was hidden");
         assert!(err.contains("found 2"), "{err}");
+    }
+
+    fn assert_second_fn(src: &str) {
+        let err = require_gate_error(src, "fn next_read_wait", "ungated fn was hidden");
+        assert!(err.contains("found 2"), "{err}");
+    }
+
+    fn assert_missing_gate(src: &str, needle: &str) {
+        let err = require_gate_error(src, needle, "ungated item was accepted");
+        assert!(err.contains("missing the ollama cfg"), "{needle}: {err}");
     }
 
     fn prompt_banner() -> String {
@@ -3440,8 +3462,9 @@ mod tests {
         assert_prompt_once(&prompt_after_literal("const Q: u8 = b'\"';"));
     }
 
-    /// Escapes and brace literals inside `#[cfg(test)] mod tests` do not hide
-    /// the banner after that module. The banner inside the module does not count.
+    /// A char escape or a brace char inside `#[cfg(test)] mod tests` is a
+    /// literal in that module. The parse skips the module, so a banner written
+    /// there is not counted, and the banner after the module is.
     #[test]
     fn prompt_dump_keeps_text_after_an_escaped_char() {
         assert_prompt_once(&prompt_around_literal(
@@ -3462,7 +3485,7 @@ mod tests {
     /// and the prompt scan both return an error. They do not treat the rest of
     /// the file as clean.
     #[test]
-    fn source_outside_test_modules_blanks_an_unclosed_body_to_eof() {
+    fn unclosed_test_module_body_is_a_parse_error() {
         let src = "before\n#[cfg(test)]\nmod tests {\nafter struct ReadWait {\n";
         let err = require_gate_error(src, "struct ReadWait", "unclosed body was accepted");
         assert!(
@@ -3474,6 +3497,237 @@ mod tests {
             prompt.is_err(),
             "unclosed body passed the prompt scan: {prompt:?}"
         );
+    }
+
+    /// Kills a matcher that does not treat `struct r#ReadWait` as
+    /// `struct ReadWait`. Bare, `pub`, and `pub(crate)` each count.
+    #[test]
+    fn ollama_gate_counts_an_ungated_raw_struct() {
+        for prefix in ["", "pub ", "pub(crate) "] {
+            let src = read_wait_fixture(&format!("{prefix}struct r#ReadWait {{}}\n"));
+            assert_second_struct(&src);
+        }
+    }
+
+    /// Kills a matcher that does not treat `fn r#next_read_wait` as
+    /// `fn next_read_wait`. Bare, `pub`, and `pub(crate)` each count.
+    #[test]
+    fn ollama_gate_counts_an_ungated_raw_fn() {
+        for prefix in ["", "pub ", "pub(crate) "] {
+            let src = read_wait_fixture(&format!("{prefix}fn r#next_read_wait() {{}}\n"));
+            assert_second_fn(&src);
+        }
+    }
+
+    /// A `struct ReadWait` written in a `macro_rules!` body is an ungated item.
+    #[test]
+    fn ollama_gate_counts_a_struct_inside_macro_rules() {
+        let src = read_wait_fixture(
+            "macro_rules! aw_struct {\n() => {\nstruct ReadWait { y: u8 }\n};\n}\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// A `fn next_read_wait` written in a `macro_rules!` body is an ungated item.
+    #[test]
+    fn ollama_gate_counts_a_fn_inside_macro_rules() {
+        let src =
+            read_wait_fixture("macro_rules! aw_fn {\n() => {\nfn next_read_wait() {}\n};\n}\n");
+        assert_second_fn(&src);
+    }
+
+    /// An impl `fn next_read_wait` written in a `macro_rules!` body is an ungated item.
+    #[test]
+    fn ollama_gate_counts_an_impl_fn_inside_macro_rules() {
+        let src = read_wait_fixture(
+            "macro_rules! aw_impl {\n() => {\nimpl AwHolder {\nfn next_read_wait() {}\n}\n};\n}\n",
+        );
+        assert_second_fn(&src);
+    }
+
+    /// A trait `fn next_read_wait` written in a `macro_rules!` body is an ungated item.
+    #[test]
+    fn ollama_gate_counts_a_trait_fn_inside_macro_rules() {
+        let src = read_wait_fixture(
+            "macro_rules! aw_trait {\n() => {\ntrait AwHolder {\nfn next_read_wait() {}\n}\n};\n}\n",
+        );
+        assert_second_fn(&src);
+    }
+
+    /// A macro invocation whose tokens hold `struct ReadWait` as an item counts it.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_a_macro_invocation() {
+        let src = read_wait_fixture("aw_item! {\nstruct ReadWait { y: u8 }\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// A macro invocation inside a function body counts `struct ReadWait` in its tokens.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_a_macro_inside_a_fn() {
+        let src =
+            read_wait_fixture("fn aw_holder() {\naw_item! { struct ReadWait { y: u8 } }\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// `#[cfg(test)]` on a module that is not named `tests` does not hide a
+    /// `macro_rules!` body.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_macro_rules_inside_cfg_test_mod() {
+        let src = read_wait_fixture(
+            "#[cfg(test)]\nmod aw_tm {\nmacro_rules! aw_struct {\n() => { struct ReadWait { y: u8 } };\n}\n}\n",
+        );
+        assert_second_struct(&src);
+    }
+
+    /// The item words inside a string in a macro are not items.
+    #[test]
+    fn ollama_gate_ignores_a_struct_spelled_in_a_macro_string() {
+        let src = read_wait_fixture("aw_item! { \"struct ReadWait\" }\n");
+        assert_eq!(ollama_gate_error(&src, "struct ReadWait"), None);
+    }
+
+    /// `cfg(feature = "llm_cache")` is not the ollama gate.
+    #[test]
+    fn ollama_gate_rejects_a_wrong_feature_value() {
+        let src = "#[cfg(feature = \"llm_cache\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n";
+        assert_missing_gate(src, "struct ReadWait");
+    }
+
+    /// The key has to be `feature`.
+    #[test]
+    fn ollama_gate_rejects_a_wrong_feature_key() {
+        let src = "#[cfg(xfeature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n";
+        assert_missing_gate(src, "struct ReadWait");
+    }
+
+    /// `cfg_attr` is not the ollama gate.
+    #[test]
+    fn ollama_gate_rejects_cfg_attr() {
+        let src = "#[cfg_attr(all(), cfg(feature = \"ollama\"))]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n";
+        assert_missing_gate(src, "struct ReadWait");
+    }
+
+    /// The attribute path has to be `cfg`.
+    #[test]
+    fn ollama_gate_rejects_an_attribute_path_that_is_not_cfg() {
+        let src = "#[foo(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n";
+        assert_missing_gate(src, "struct ReadWait");
+    }
+
+    /// An inner `#![cfg(test)]` does not skip `mod tests`.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_mod_tests_with_inner_cfg() {
+        let src = read_wait_fixture("mod tests {\n#![cfg(test)]\npub struct ReadWait {}\n}\n");
+        assert_second_struct(&src);
+    }
+
+    /// `#![cfg(feature = "ollama")]` inside the function body is not the gate.
+    #[test]
+    fn ollama_gate_rejects_an_inner_gate_on_a_fn() {
+        let src = "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\nfn next_read_wait() { #![cfg(feature = \"ollama\")] }\n";
+        assert_missing_gate(src, "fn next_read_wait");
+    }
+
+    /// An ungated `fn next_read_wait` in an impl is a second item.
+    #[test]
+    fn ollama_gate_counts_an_ungated_fn_in_an_impl() {
+        let src =
+            read_wait_fixture("struct AwHolder;\nimpl AwHolder {\nfn next_read_wait() {}\n}\n");
+        assert_second_fn(&src);
+    }
+
+    /// An ungated `fn next_read_wait` in a trait is a second item.
+    #[test]
+    fn ollama_gate_counts_an_ungated_fn_in_a_trait() {
+        let src = read_wait_fixture("trait AwHolder {\nfn next_read_wait() {}\n}\n");
+        assert_second_fn(&src);
+    }
+
+    /// An ungated `fn next_read_wait` in an extern block is a second item.
+    #[test]
+    fn ollama_gate_counts_an_ungated_fn_in_an_extern_block() {
+        let src = read_wait_fixture("extern \"C\" {\nfn next_read_wait();\n}\n");
+        assert_second_fn(&src);
+    }
+
+    /// Zero `fn next_read_wait` items is a failure, not a pass.
+    #[test]
+    fn ollama_gate_rejects_zero_fns() {
+        let src = "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n";
+        let err = require_gate_error(src, "fn next_read_wait", "zero fns were accepted");
+        assert!(err.contains("found 0"), "{err}");
+    }
+
+    /// The response banner is counted from a string literal.
+    #[test]
+    fn prompt_dump_counts_the_response_banner() {
+        let banner = response_banner();
+        let src = format!("const R: &str = \"{banner}\";\n");
+        let scan = require_scan(&src);
+        assert!(scan.response_hits > 0, "response banner was hidden");
+    }
+
+    /// A macro whose name contains `eprintln` is `eprintln!`.
+    #[test]
+    fn prompt_dump_counts_my_eprintln() {
+        let scan = require_scan("fn leak() { my_eprintln!(\"hi\"); }\n");
+        assert!(scan.eprintln_hits > 0, "my_eprintln! was hidden");
+    }
+
+    /// `eprintln` followed by `!` inside another macro's tokens is `eprintln!`.
+    #[test]
+    fn prompt_dump_counts_spaced_eprintln_in_tokens() {
+        let scan = require_scan("fn leak() { forward!(eprintln !(\"x\")); }\n");
+        assert!(scan.eprintln_hits > 0, "spaced eprintln ! was hidden");
+    }
+
+    /// A banner in a plain string, not inside a macro, is counted.
+    #[test]
+    fn prompt_dump_counts_a_banner_in_a_plain_string() {
+        let banner = prompt_banner();
+        let src = format!("const P: &str = \"{banner}\";\n");
+        let scan = require_scan(&src);
+        assert!(scan.prompt_hits > 0, "plain string banner was hidden");
+    }
+
+    /// A banner in a byte string is counted from the decoded bytes.
+    #[test]
+    fn prompt_dump_counts_a_banner_in_a_byte_string() {
+        let banner = prompt_banner();
+        let src = format!("const P: &[u8] = b\"{banner}\";\n");
+        let scan = require_scan(&src);
+        assert!(scan.prompt_hits > 0, "byte string banner was hidden");
+    }
+
+    /// A banner in a C string is counted from the decoded bytes.
+    #[test]
+    fn prompt_dump_counts_a_banner_in_a_c_string() {
+        let banner = prompt_banner();
+        let src = format!("const P: &core::ffi::CStr = c\"{banner}\";\n");
+        let scan = require_scan(&src);
+        assert!(scan.prompt_hits > 0, "c string banner was hidden");
+    }
+
+    /// Escapes are decoded before the banner is matched.
+    #[test]
+    fn prompt_dump_counts_a_banner_in_an_escaped_string() {
+        let banner = prompt_banner();
+        let escaped: String = banner
+            .chars()
+            .map(|ch| format!("\\u{{{:x}}}", u32::from(ch)))
+            .collect();
+        let src = format!("const P: &str = \"{escaped}\";\n");
+        let scan = require_scan(&src);
+        assert!(scan.prompt_hits > 0, "escaped string banner was hidden");
+    }
+
+    /// A token-walk error is the same failure as an unparseable file.
+    #[test]
+    fn token_walk_error_fails_closed() {
+        let mut scan = GateScan::new();
+        scan.token_error = Some("walker".to_string());
+        let result = reject_token_error(scan);
+        assert!(result.is_err(), "token walk error was dropped");
     }
 
     fn brace_module(body: &str) -> String {
@@ -3508,7 +3762,10 @@ mod tests {
 
     fn assert_prompt_once(src: &str) {
         let scan = require_scan(src);
-        assert_eq!(scan.prompt_hits, 1, "prompt scan blanked the wrong span");
+        assert_eq!(
+            scan.prompt_hits, 1,
+            "the banner after the test module was not counted once"
+        );
     }
 
     fn ungated_after_mod_tests_decoy(decoy: &str) -> String {
@@ -3546,9 +3803,33 @@ mod tests {
         }
 
         fn note_fn(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute]) {
-            if ident == "next_read_wait" {
+            if is_named(ident, "next_read_wait") {
                 self.fns.push(last_outer_is_ollama(attrs));
             }
+        }
+
+        /// `struct` or `fn` in a macro token stream. The following ident,
+        /// with one leading `r#` removed, is the item name. The hit is
+        /// ungated: the tokens are not an item, so they have no outer
+        /// attribute of their own.
+        fn note_token_item(
+            &mut self,
+            input: syn::parse::ParseStream,
+            kind: &str,
+        ) -> syn::Result<()> {
+            if !input.peek(syn::Ident) {
+                return Ok(());
+            }
+            let ident: syn::Ident = input.parse()?;
+            match kind {
+                "struct" if is_named(&ident, "ReadWait") => self.structs.push(false),
+                "fn" if is_named(&ident, "next_read_wait") => self.fns.push(false),
+                _ => {}
+            }
+            if ident_has_eprintln(&ident) && input.peek(syn::Token![!]) {
+                self.eprintln_hits += 1;
+            }
+            Ok(())
         }
 
         fn note_text(&mut self, text: &str) {
@@ -3628,6 +3909,16 @@ mod tests {
                     let _: syn::Lifetime = input.parse()?;
                     continue;
                 }
+                if input.peek(syn::Token![struct]) {
+                    let _: syn::Token![struct] = input.parse()?;
+                    self.note_token_item(input, "struct")?;
+                    continue;
+                }
+                if input.peek(syn::Token![fn]) {
+                    let _: syn::Token![fn] = input.parse()?;
+                    self.note_token_item(input, "fn")?;
+                    continue;
+                }
                 if input.peek(syn::Ident) {
                     let ident: syn::Ident = input.parse()?;
                     if ident_has_eprintln(&ident) && input.peek(syn::Token![!]) {
@@ -3654,7 +3945,7 @@ mod tests {
         }
 
         fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
-            if node.ident == "ReadWait" {
+            if is_named(&node.ident, "ReadWait") {
                 self.structs.push(last_outer_is_ollama(&node.attrs));
             }
             syn::visit::visit_item_struct(self, node);
@@ -3734,10 +4025,11 @@ mod tests {
         }
     }
 
+    fn is_named(ident: &syn::Ident, name: &str) -> bool {
+        ident.unraw() == name
+    }
+
     fn is_ollama_gate(attr: &syn::Attribute) -> bool {
-        if !matches!(attr.style, syn::AttrStyle::Outer) {
-            return false;
-        }
         let syn::Meta::List(list) = &attr.meta else {
             return false;
         };
@@ -3792,14 +4084,18 @@ mod tests {
         }
     }
 
-    fn scan_source(src: &str) -> Result<GateScan, String> {
-        let file = syn::parse_file(src).map_err(|err| format!("parse error: {err}"))?;
-        let mut scan = GateScan::new();
-        scan.visit_file(&file);
+    fn reject_token_error(mut scan: GateScan) -> Result<GateScan, String> {
         if let Some(err) = scan.token_error.take() {
             return Err(format!("parse error: {err}"));
         }
         Ok(scan)
+    }
+
+    fn scan_source(src: &str) -> Result<GateScan, String> {
+        let file = syn::parse_file(src).map_err(|err| format!("parse error: {err}"))?;
+        let mut scan = GateScan::new();
+        scan.visit_file(&file);
+        reject_token_error(scan)
     }
 
     fn ollama_gate_error(src: &str, needle: &str) -> Option<String> {
