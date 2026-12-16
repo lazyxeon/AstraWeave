@@ -3013,11 +3013,10 @@ mod tests {
     }
 
     /// Banners are sought in the text of this file only. No other file in
-    /// the crate is read. The scan does not see an item whose name comes
-    /// from a macro metavar (`struct $name` invoked with `ReadWait`), or
-    /// code pulled in through `include!` or a `#[path]` module. The
-    /// syn-based follow-up (#874) closes the metavar case and fails closed
-    /// on `include!` and `#[path]`.
+    /// the crate is read. A macro-generated banner, or one brought in by
+    /// `include!` or a `#[path]` module, is in this source but is not
+    /// counted by this literal-text check. #874's parse gate is a separate
+    /// check. Prints outside this file are tracked in #876.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3048,20 +3047,23 @@ mod tests {
     /// keeps scanning. An earlier test module does not hide a later
     /// textual item in this file, and a `mod tests` inside a string, a
     /// comment, or one of those literals does not either. One hit is the
-    /// keyword `struct` or `fn`, then whitespace, then an optional `r#`,
-    /// then the name `ReadWait` or `next_read_wait`. `pub` and `pub(crate)`
+    /// keyword `struct` or `fn`, then a separator run, then an optional
+    /// `r#`, then the name `ReadWait` or `next_read_wait`. The run may mix
+    /// newlines, every character for which `char::is_whitespace` is true
+    /// (including U+0085, U+2028, and U+2029), line comments, and block
+    /// comments, including multi-line and nested ones. `pub` and `pub(crate)`
     /// count when they precede that keyword. `struct r#ReadWait` and
-    /// `fn r#next_read_wait` are those hits, with or without that prefix.
-    /// The checker requires exactly one such textual hit in this file for
-    /// each name. The line immediately above that hit is read from the
-    /// source with those bodies blanked, and it has to be
+    /// `fn r#next_read_wait` are those hits, with or without that prefix,
+    /// including when the separator puts the name on a later line. The
+    /// checker requires exactly one such textual hit in this file
+    /// for each name. The line immediately above the keyword is read from
+    /// the source with those bodies blanked, and it has to be
     /// `#[cfg(feature = "ollama")]`.
     ///
-    /// The scan reads this file only (`include_str!("lib.rs")`). It does
-    /// not see a name that comes from a macro metavar (`struct $name`
-    /// invoked with `ReadWait`), or code pulled in through `include!` or a
-    /// `#[path]` module. The syn-based follow-up (#874) closes the metavar
-    /// case and fails closed on `include!` and `#[path]`.
+    /// A macro-generated item (`struct $name` invoked with `ReadWait`) or
+    /// an item included through `include!` or a `#[path]` module is in this
+    /// source but is not counted by this literal-text check. #874's parse
+    /// gate is a separate check.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
@@ -3081,10 +3083,10 @@ mod tests {
     /// textual struct in the string under test, including when that body
     /// holds `'{'`, `'}'`, `b'{'`, `b'}'`, or `'\''` next to a brace. A
     /// `mod tests` in a string or a comment does not hide one either.
-    /// A name from a macro metavar (`struct $name` invoked with `ReadWait`),
-    /// and code pulled in through `include!` or a `#[path]` module, are
-    /// outside this scan. The syn-based follow-up (#874) closes the metavar
-    /// case and fails closed on `include!` and `#[path]`.
+    /// A macro-generated item (`struct $name` invoked with `ReadWait`) or
+    /// an item included through `include!` or a `#[path]` module is in the
+    /// string under test but is not counted by this literal-text check.
+    /// #874's parse gate is a separate check.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3406,6 +3408,56 @@ mod tests {
         }
     }
 
+    /// Kills a matcher that keeps the name on the keyword's line. A newline,
+    /// including the end of a line comment, is a separator. `r#` still sits
+    /// immediately before the name.
+    #[test]
+    fn ollama_gate_counts_a_split_line() {
+        for tail in ["struct\nReadWait {\n", "struct\nr#ReadWait {\n"] {
+            assert_second_struct(&read_wait_fixture(tail));
+        }
+        for tail in [
+            "fn\nnext_read_wait(\n",
+            "fn\nr#next_read_wait(\n",
+            "fn // note\nnext_read_wait(\n",
+        ] {
+            let prod = source_outside_test_modules(&read_wait_fixture(tail));
+            let err = ollama_gate_error(&prod, "fn next_read_wait").expect("ungated fn was hidden");
+            assert!(err.contains("found 2"), "{tail:?} {err}");
+        }
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+2028 is
+    /// `char::is_whitespace` and stays on one line.
+    #[test]
+    fn ollama_gate_counts_a_line_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{2028}ReadWait {\n"));
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+0085 is
+    /// `char::is_whitespace`.
+    #[test]
+    fn ollama_gate_counts_a_next_line_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{0085}ReadWait {\n"));
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+2029 is
+    /// `char::is_whitespace`.
+    #[test]
+    fn ollama_gate_counts_a_paragraph_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{2029}ReadWait {\n"));
+    }
+
+    /// Kills a matcher that does not treat a block comment between the
+    /// keyword and the name as a separator. The comment is multi-line and
+    /// nested, so a same-line ASCII skip does not reach the name.
+    #[test]
+    fn ollama_gate_counts_a_block_comment_between_keyword_and_name() {
+        assert_second_struct(&read_wait_fixture(
+            "struct /* between\n/* nested */\n*/ ReadWait {\n",
+        ));
+    }
+
     /// Kills a brace count that treats `'{'` as a module brace.
     #[test]
     fn prompt_dump_keeps_text_after_a_char_open_brace() {
@@ -3526,11 +3578,10 @@ mod tests {
     /// located after comments, strings, and character and byte literals are
     /// masked, then blanked in `src`. Newlines stay, so a later textual item
     /// in `src` keeps its line. An unclosed body is blanked through the end
-    /// of `src`. Text that is not in `src` is not scanned: a macro metavar
-    /// (`struct $name` invoked with `ReadWait`), a file pulled in through
-    /// `include!` or a `#[path]` module, and, for the prompt check, any
-    /// file other than this one. The syn-based follow-up (#874) closes the
-    /// metavar case and fails closed on `include!` and `#[path]`.
+    /// of `src`. A macro-generated item (`struct $name` invoked with
+    /// `ReadWait`) or an item included through `include!` or a `#[path]`
+    /// module is in `src` but is not counted by this check. #874's parse
+    /// gate is a separate check. The prompt check reads this file only.
     fn source_outside_test_modules(src: &str) -> String {
         let masked = mask_strings_and_comments(src);
         let mut out = src.as_bytes().to_vec();
@@ -3629,14 +3680,8 @@ mod tests {
         let gate = "#[cfg(feature = \"ollama\")]";
         let masked = mask_strings_and_comments(prod);
         let lines: Vec<&str> = prod.lines().collect();
-        let masked_lines: Vec<&str> = masked.lines().collect();
-        assert_eq!(lines.len(), masked_lines.len(), "mask dropped a line");
-        let mut hits = Vec::new();
-        for (index, line) in masked_lines.iter().enumerate() {
-            if line_has_item(line, needle) {
-                hits.push(index);
-            }
-        }
+        assert_eq!(lines.len(), masked.lines().count(), "mask dropped a line");
+        let hits = item_hit_lines(&masked, needle);
         if hits.len() != 1 {
             return Some(format!("expected one `{needle}`, found {}", hits.len()));
         }
@@ -3653,50 +3698,64 @@ mod tests {
         None
     }
 
-    /// `needle` is `keyword name`. A hit is that keyword, then whitespace,
-    /// then an optional `r#`, then that name, as text on this line.
-    /// `pub` and `pub(crate)` sit in front of the keyword. A macro metavar
-    /// (`$name`) is not that name. This match does not expand macros or
-    /// read a file pulled in by `include!` or a `#[path]` module. The
-    /// syn-based follow-up (#874) closes the metavar case and fails closed
-    /// on `include!` and `#[path]`.
-    fn line_has_item(line: &str, needle: &str) -> bool {
+    /// Line index of each textual hit in `masked`. `needle` is `keyword
+    /// name`. A hit is that keyword, then a separator run, then an optional
+    /// `r#`, then that name. The run is every `char::is_whitespace`
+    /// character, including newlines and U+0085, U+2028, and U+2029. Line
+    /// comments and block comments, including multi-line and nested ones,
+    /// are already blank in `masked`, so they are part of that run. The
+    /// index is the keyword's line. `pub` and `pub(crate)` sit in front of
+    /// the keyword. A macro metavar (`$name`) is not that name. A
+    /// macro-generated or included item is in `masked` but is not counted.
+    /// #874's parse gate is a separate check.
+    fn item_hit_lines(masked: &str, needle: &str) -> Vec<usize> {
         let (keyword, name) = needle.split_once(' ').expect("keyword and name");
-        let bytes = line.as_bytes();
+        let bytes = masked.as_bytes();
+        let mut hits = Vec::new();
         let mut from = 0usize;
-        while let Some(rel) = line[from..].find(keyword) {
+        while let Some(rel) = masked[from..].find(keyword) {
             let pos = from + rel;
-            let before_ok = pos == 0 || {
-                let before = bytes[pos - 1];
-                !before.is_ascii_alphanumeric() && before != b'_'
-            };
             let after_kw = pos + keyword.len();
-            let spaced = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
-            if before_ok && spaced && item_name_at(line, after_kw, name) {
-                return true;
+            let before_ok = pos == 0 || !ident_byte(bytes[pos - 1]);
+            if before_ok && name_after_separator(masked, after_kw, name) {
+                hits.push(line_index_at(masked, pos));
             }
             from = after_kw;
         }
-        false
+        hits
     }
 
-    fn item_name_at(line: &str, after_keyword: usize, name: &str) -> bool {
-        let bytes = line.as_bytes();
-        let mut i = after_keyword;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+    fn line_index_at(text: &str, offset: usize) -> usize {
+        text[..offset].bytes().filter(|&b| b == b'\n').count()
+    }
+
+    /// `text[after_keyword..]` starts with a separator run, then an optional
+    /// `r#`, then `name` at an identifier boundary. The run is at least one
+    /// `char::is_whitespace` character and may cross lines.
+    fn name_after_separator(text: &str, after_keyword: usize, name: &str) -> bool {
+        let mut skipped = 0usize;
+        let mut saw_separator = false;
+        for c in text[after_keyword..].chars() {
+            if !c.is_whitespace() {
+                break;
+            }
+            saw_separator = true;
+            skipped += c.len_utf8();
         }
-        if line[i..].starts_with("r#") {
-            i += 2;
-        }
-        if !line[i..].starts_with(name) {
+        if !saw_separator {
             return false;
         }
-        let end = i + name.len();
-        end >= bytes.len() || {
-            let next = bytes[end];
-            !next.is_ascii_alphanumeric() && next != b'_'
+        let mut rest = &text[after_keyword + skipped..];
+        if let Some(after_raw) = rest.strip_prefix("r#") {
+            rest = after_raw;
         }
+        let Some(after_name) = rest.strip_prefix(name) else {
+            return false;
+        };
+        after_name
+            .bytes()
+            .next()
+            .is_none_or(|next| !ident_byte(next))
     }
 
     fn mask_strings_and_comments(src: &str) -> String {

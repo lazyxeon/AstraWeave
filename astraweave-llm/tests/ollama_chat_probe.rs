@@ -1177,16 +1177,17 @@ fn read_http_request_drains_the_post_body() {
     // ignores `Content-Length` and reads until that timeout returns the
     // bytes it took, which is the full request. The count has to arrive
     // before half of that timeout, while this write side is still open.
+    // `recv_timeout` is that bound. A later `elapsed` sample is not a
+    // second, tighter one: time after the wait returns would count against
+    // a count that already arrived inside the timeout.
+    let limit = MOCK_READ_TIMEOUT / 2;
     let started = std::time::Instant::now();
-    let drained = drained_rx.recv_timeout(MOCK_READ_TIMEOUT / 2).expect(
-        "Content-Length count did not arrive before half the read timeout while the write side was open",
-    );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < MOCK_READ_TIMEOUT / 2,
-        "Content-Length count arrived in {elapsed:?}, not before {:?}",
-        MOCK_READ_TIMEOUT / 2
-    );
+    let drained = drained_rx.recv_timeout(limit).unwrap_or_else(|_| {
+        panic!(
+            "Content-Length count did not arrive before {limit:?} while the write side was open (waited {:?})",
+            started.elapsed()
+        )
+    });
     assert_eq!(
         drained,
         header.len() + body.len(),
