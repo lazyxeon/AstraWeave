@@ -984,6 +984,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "syn 2.0.106",
  "time",
  "tokenizers",
  "tokio",
