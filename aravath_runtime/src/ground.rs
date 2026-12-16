@@ -879,4 +879,38 @@ mod tests {
         let mut staged = Ground::stage_demolition(&bytes).unwrap();
         assert_eq!(staged.state_hash(), live);
     }
+
+    fn logged_brush(shape: BrushShape, radius: u16, half: [u16; 3]) -> Vec<u8> {
+        use astraweave_destruction::command::{CommandKind, DestructionCommand};
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .enqueue(DestructionCommand {
+                tick: 0,
+                seq: 0,
+                entity_id: 0,
+                kind: CommandKind::Brush(Brush {
+                    shape,
+                    op: BrushOp::Subtract,
+                    origin: [0, 0, 0],
+                    radius,
+                    half_extents: half,
+                    strength: 1,
+                }),
+            })
+            .unwrap();
+        world.tick();
+        world.persist_bytes()
+    }
+
+    #[test]
+    fn stage_demolition_loads_at_most_four_brush_chunks() {
+        let box_bytes = logged_brush(BrushShape::Box, u16::MAX, [1, 1, 1]);
+        let staged = Ground::stage_demolition(&box_bytes).unwrap();
+        let loads = staged.chunk_loads();
+        assert!(loads >= 1 && loads <= 4, "{loads}");
+        let sphere_bytes = logged_brush(BrushShape::Sphere, 1, [u16::MAX, 1, 1]);
+        let staged = Ground::stage_demolition(&sphere_bytes).unwrap();
+        let loads = staged.chunk_loads();
+        assert!(loads >= 1 && loads <= 4, "{loads}");
+    }
 }

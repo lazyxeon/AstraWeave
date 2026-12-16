@@ -205,6 +205,7 @@ pub struct Terrain {
     slots: Box<[ChunkSlot; MAX_CHUNKS]>,
     remesh: [(i32, i32); 8],
     remesh_len: usize,
+    chunk_loads: u32,
 }
 
 impl Terrain {
@@ -220,6 +221,7 @@ impl Terrain {
             ]),
             remesh: [(0, 0); 8],
             remesh_len: 0,
+            chunk_loads: 0,
         }
     }
 
@@ -233,10 +235,15 @@ impl Terrain {
     }
 
     pub fn load(&mut self, chunk: (i32, i32)) {
+        self.chunk_loads = self.chunk_loads.saturating_add(1);
         let base = self.base;
         let slot = self.slot_mut(chunk);
         slot.loaded = true;
         rebuild_slot(&base, slot);
+    }
+
+    pub(crate) fn chunk_loads(&self) -> u32 {
+        self.chunk_loads
     }
 
     pub fn unload(&mut self, chunk: (i32, i32)) {
@@ -426,6 +433,7 @@ impl Terrain {
             *slot = ChunkSlot::empty();
         }
         self.remesh_len = 0;
+        self.chunk_loads = 0;
         let (used, mut bytes) = take_u8(bytes)?;
         if used as usize > MAX_CHUNKS {
             return Err(CommandError::BadSnapshot);
@@ -758,21 +766,31 @@ fn chunk_of(x: i32, z: i32) -> (i32, i32) {
     (x.div_euclid(CHUNK), z.div_euclid(CHUNK))
 }
 
-fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
+pub(crate) fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
     let radius = i32::from(brush.radius.max(brush.half_extents[0]));
     let min_x = brush.origin[0] - radius;
     let max_x = brush.origin[0] + radius;
     let min_z = brush.origin[2] - radius;
     let max_z = brush.origin[2] + radius;
     let mut count = 0usize;
+    let cap = out.len().min(4);
+    if cap == 0 {
+        return 0;
+    }
     let mut x = min_x;
     while x <= max_x {
         let mut z = min_z;
         while z <= max_z {
             push_unique(out, &mut count, chunk_of(x, z));
+            if count >= cap {
+                return count;
+            }
             z += CHUNK;
         }
         push_unique(out, &mut count, chunk_of(x, max_z));
+        if count >= cap {
+            return count;
+        }
         x += CHUNK;
     }
     push_unique(out, &mut count, chunk_of(max_x, max_z));
@@ -925,6 +943,24 @@ mod tests {
                 .expect("coord fits");
             terrain
                 .read_saved(&one_slot(-67_108_864, 0, loaded))
+                .expect("coord fits");
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(0, 67_108_864, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(0, -67_108_865, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            terrain
+                .read_saved(&one_slot(0, 67_108_863, loaded))
+                .expect("coord fits");
+            terrain
+                .read_saved(&one_slot(0, -67_108_864, loaded))
                 .expect("coord fits");
         }
     }

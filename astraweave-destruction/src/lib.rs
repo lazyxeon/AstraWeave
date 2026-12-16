@@ -236,29 +236,18 @@ impl DestructionWorld {
     }
 
     fn load_brush_chunks(&mut self, brush: crate::command::Brush) {
-        let extent = crate::octree::CHUNK_EXTENT;
-        let radius = i32::from(brush.radius);
-        let x0 = brush.origin[0].saturating_sub(radius).div_euclid(extent);
-        let x1 = brush.origin[0].saturating_add(radius).div_euclid(extent);
-        let z0 = brush.origin[2].saturating_sub(radius).div_euclid(extent);
-        let z1 = brush.origin[2].saturating_add(radius).div_euclid(extent);
-        let mut x = x0;
-        loop {
-            let mut z = z0;
-            loop {
-                if !self.terrain.is_loaded((x, z)) {
-                    self.terrain.load((x, z));
-                }
-                if z == z1 {
-                    break;
-                }
-                z += 1;
+        let mut chunks = [(0i32, 0i32); 4];
+        let count = terrain::touched_chunks(brush, &mut chunks);
+        for index in 0..count {
+            let chunk = chunks[index];
+            if !self.terrain.is_loaded(chunk) {
+                self.terrain.load(chunk);
             }
-            if x == x1 {
-                break;
-            }
-            x += 1;
         }
+    }
+
+    pub fn chunk_loads(&self) -> u32 {
+        self.terrain.chunk_loads()
     }
 
     pub fn debris(&self) -> &DebrisPool {
