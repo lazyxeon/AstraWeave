@@ -3016,7 +3016,7 @@ mod tests {
 
     /// This check reads `lib.rs` only (#876). In that file, code outside
     /// `#[cfg(test)] mod tests` must not carry the prompt banner, the response
-    /// banner, or `eprintln!`. Other files in this crate are not scanned.
+    /// banner, or `eprintln!`. Other files are not scanned.
     ///
     /// `syn::parse_file` parses `lib.rs`. A module is skipped only when its
     /// name is `tests` and an outer attribute is `#[cfg(test)]`. An inner
@@ -3026,11 +3026,7 @@ mod tests {
     /// last path segment contains `eprintln` is `eprintln!`, and so is an
     /// ident containing `eprintln` followed by `!` in a token stream.
     /// `my_eprintln!` counts. An unparseable file is an error. A token walk
-    /// that returns an error is an error too. A `struct $name` or `fn $name`
-    /// in a `macro_rules!` body counts when an invocation passes `ReadWait`
-    /// or `next_read_wait`. An `include!` invocation or a `#[path]` module
-    /// outside `#[cfg(test)] mod tests` is an error. The other file is not
-    /// read.
+    /// that returns an error is an error too.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3044,33 +3040,36 @@ mod tests {
     /// has to carry the same gate. Without it, clippy of a default build
     /// (`-D warnings`) rejects the struct as dead code.
     ///
-    /// The file is parsed with `syn`. Exactly one `struct ReadWait` and one
-    /// `fn next_read_wait` may exist outside `#[cfg(test)] mod tests`, at any
-    /// module depth. `pub` and `pub(crate)` count. A function in an impl, a
-    /// trait, or an extern block counts. `r#ReadWait` and `r#next_read_wait`
-    /// are those names: the ident is compared with `unraw()`. Zero of either
-    /// item fails, and so does a second one. The attribute directly above the
-    /// item is its last outer attribute, and that attribute has to parse as
-    /// `cfg(feature = "ollama")` with no extra tokens. The path is `cfg`, the
-    /// key is `feature`, and the value is `ollama`. `cfg_attr` is not that
-    /// attribute. A doc comment before the gate still leaves the gate last.
-    /// An attribute after the gate does not. An inner attribute, including
+    /// `syn` parses `lib.rs` only. Exactly one `struct ReadWait` and one
+    /// `fn next_read_wait` may be written in this file outside
+    /// `#[cfg(test)] mod tests`. An out-of-line `mod name;` is not opened, so
+    /// items in that file are not scanned (#876). `pub` and `pub(crate)`
+    /// count. A function in an impl, a trait, or an extern block counts.
+    /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
+    /// compared with `unraw()`. Zero of either item fails, and so does a
+    /// second one. The attribute directly above the item is its last outer
+    /// attribute, and that attribute has to parse as `cfg(feature = "ollama")`
+    /// with no extra tokens. The path is `cfg`, the key is `feature`, and the
+    /// value is `ollama`. `cfg_attr` is not that attribute. A doc comment
+    /// before the gate still leaves the gate last. An attribute after the
+    /// gate does not. An inner attribute, including
     /// `#![cfg(feature = "ollama")]` on the function body, is not the gate.
     /// Spacing inside the attribute is not significant.
     ///
     /// A `struct ReadWait` or `fn next_read_wait` written in a macro body or
     /// in a macro invocation's tokens counts as an ungated item, including an
     /// optional `r#` before the name. A `macro_rules!` body that writes
-    /// `struct $name` or `fn $name` counts the same way when any macro
-    /// invocation in this file passes `ReadWait` or `next_read_wait`,
-    /// including `r#`. The metavar is not bound arm by arm: those two facts
-    /// together are an ungated hit. A string, byte string, or C string in
-    /// those tokens does not. The same tokens inside `#[cfg(test)] mod tests`
-    /// are skipped with that module. A `#[cfg(test)]` module with any other
-    /// name is scanned.
+    /// `struct $name` or `fn $name` is an error, at any nesting depth. The
+    /// metavar is not bound, and an invocation is not required. A string,
+    /// byte string, or C string in those tokens does not. The same tokens
+    /// inside `#[cfg(test)] mod tests` are skipped with that module. A
+    /// `#[cfg(test)]` module with any other name is scanned.
     ///
-    /// An `include!` invocation or a `#[path = "..."]` module outside that
-    /// test module is an error. The other file is not read.
+    /// `include!` and `r#include!` outside that test module are errors,
+    /// including when the macro is only tokens in a macro body. `#[path]`,
+    /// `#[r#path]`, a `cfg_attr` whose tokens contain `path =`, and a `#[path]`
+    /// written in a macro body are errors. The other file is not read. A
+    /// plain `mod name;` is not one of those errors.
     ///
     /// A `mod` is skipped only when its ident is `tests` and it carries outer
     /// `#[cfg(test)]`. `mod r#tests` is not that name. `#[cfg(any())]` on that
@@ -3090,10 +3089,10 @@ mod tests {
     /// definitions. The ollama attribute has to be the last outer attribute:
     /// one that follows it is not the gate, and a doc comment before it still
     /// is. A `mod tests` written in a string or a comment does not hide a
-    /// later struct. A `struct $name` or `fn $name` in a `macro_rules!` body
-    /// counts when an invocation passes `ReadWait` or `next_read_wait`.
-    /// `include!` and a `#[path]` module outside `#[cfg(test)] mod tests`
-    /// fail closed.
+    /// later struct. `mod r#tests` is scanned. A `macro_rules!` body that
+    /// writes `struct $name` or `fn $name` is an error. `include!`,
+    /// `r#include!`, `#[path]`, `#[r#path]`, and a `cfg_attr` that contains
+    /// `path =` are errors. A plain `mod name;` is not.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3601,47 +3600,52 @@ mod tests {
         assert_eq!(ollama_gate_error(&src, "struct ReadWait"), None);
     }
 
-    /// `struct $name` in a `macro_rules!` body plus an invocation that passes
-    /// `ReadWait` or `r#ReadWait` is an ungated struct. An invocation that
-    /// passes a different name is not.
+    /// `struct $name` in a `macro_rules!` body is an error. The metavar is
+    /// not bound, so the invocation's argument does not matter.
     #[test]
-    fn ollama_gate_counts_a_struct_metavar_invocation() {
+    fn ollama_gate_rejects_a_struct_metavar() {
         for tail in [
             "macro_rules! aw_hide {\n($name:ident) => {\nstruct $name { y: u8 }\n};\n}\naw_hide!(ReadWait);\n",
             "macro_rules! aw_hide {\n($name:ident) => {\nstruct $name { y: u8 }\n};\n}\naw_hide!(r#ReadWait);\n",
             "macro_rules! aw_hide {\n($name:ident) => {\nstruct $name { y: u8 }\n};\n}\nfn aw_use() { aw_hide!(ReadWait); }\n",
-        ] {
-            assert_second_struct(&read_wait_fixture(tail));
-        }
-        let quiet = read_wait_fixture(
             "macro_rules! aw_hide {\n($name:ident) => {\nstruct $name { y: u8 }\n};\n}\naw_hide!(Other);\n",
-        );
-        assert_eq!(
-            ollama_gate_error(&quiet, "struct ReadWait"),
-            None,
-            "a metavar invocation of another name was counted"
-        );
+            "macro_rules! aw_hide {\n($name:ident) => {\nstruct $name { y: u8 }\n};\n}\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
     }
 
-    /// `fn $name` in a `macro_rules!` body plus an invocation that passes
-    /// `next_read_wait` or `r#next_read_wait` is an ungated function.
+    /// `fn $name` in a `macro_rules!` body is an error.
     #[test]
-    fn ollama_gate_counts_a_fn_metavar_invocation() {
+    fn ollama_gate_rejects_a_fn_metavar() {
         for tail in [
             "macro_rules! aw_hide {\n($name:ident) => {\nfn $name() {}\n};\n}\naw_hide!(next_read_wait);\n",
             "macro_rules! aw_hide {\n($name:ident) => {\nfn $name() {}\n};\n}\naw_hide!(r#next_read_wait);\n",
             "macro_rules! aw_hide {\n($name:ident) => {\nfn $name() {}\n};\n}\nfn aw_use() { aw_hide!(next_read_wait); }\n",
-        ] {
-            assert_second_fn(&read_wait_fixture(tail));
-        }
-        let quiet = read_wait_fixture(
             "macro_rules! aw_hide {\n($name:ident) => {\nfn $name() {}\n};\n}\naw_hide!(other);\n",
+            "macro_rules! aw_hide {\n($name:ident) => {\nfn $name() {}\n};\n}\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
+    }
+
+    /// A gated name passed only through a second `macro_rules!` still fails.
+    /// The `struct $name` is visible in the defining body.
+    #[test]
+    fn ollama_gate_rejects_a_nested_struct_metavar() {
+        let src = read_wait_fixture(
+            "macro_rules! nest_def {\n($name:ident) => {\nstruct $name { y: u8 }\n};\n}\nmacro_rules! nest_call {\n() => {\nnest_def!(ReadWait);\n};\n}\nnest_call!();\n",
         );
-        assert_eq!(
-            ollama_gate_error(&quiet, "fn next_read_wait"),
-            None,
-            "a metavar invocation of another name was counted"
+        assert_metavar_rejected(&src);
+    }
+
+    /// The nested `fn $name` form fails the same way.
+    #[test]
+    fn ollama_gate_rejects_a_nested_fn_metavar() {
+        let src = read_wait_fixture(
+            "macro_rules! nest_def {\n($name:ident) => {\nfn $name() {}\n};\n}\nmacro_rules! nest_call {\n() => {\nnest_def!(next_read_wait);\n};\n}\nnest_call!();\n",
         );
+        assert_metavar_rejected(&src);
     }
 
     /// `include!` outside `#[cfg(test)] mod tests` is an error. The included
@@ -3660,6 +3664,66 @@ mod tests {
         let src = read_wait_fixture("#[path = \"aw874_read_wait.rs\"]\nmod aw874_read_wait;\n");
         let err = require_gate_error(&src, "struct ReadWait", "#[path] module was accepted");
         assert!(err.contains("#[path]"), "{err}");
+    }
+
+    /// `r#include!` is the same error as `include!`.
+    #[test]
+    fn ollama_gate_rejects_a_raw_include() {
+        let src = read_wait_fixture("r#include!(\"aw874_read_wait.rs\");\n");
+        let err = require_gate_error(&src, "struct ReadWait", "r#include! was accepted");
+        assert!(err.contains("include!"), "{err}");
+    }
+
+    /// `include!` written in a `macro_rules!` body is an error.
+    #[test]
+    fn ollama_gate_rejects_an_include_in_a_macro() {
+        let src = read_wait_fixture(
+            "macro_rules! inc {\n($p:literal) => {\ninclude!($p);\n};\n}\ninc!(\"aw874_read_wait.rs\");\n",
+        );
+        let err = require_gate_error(&src, "struct ReadWait", "include! in a macro was accepted");
+        assert!(err.contains("include!"), "{err}");
+    }
+
+    /// `#[r#path = "..."]` is the same error as `#[path]`.
+    #[test]
+    fn ollama_gate_rejects_a_raw_path_module() {
+        let src = read_wait_fixture("#[r#path = \"aw874_read_wait.rs\"]\nmod aw874_read_wait;\n");
+        let err = require_gate_error(&src, "struct ReadWait", "#[r#path] module was accepted");
+        assert!(err.contains("#[path]"), "{err}");
+    }
+
+    /// `#[cfg_attr(..., path = "...")]` is the same error as `#[path]`.
+    #[test]
+    fn ollama_gate_rejects_a_cfg_attr_path_module() {
+        let src = read_wait_fixture(
+            "#[cfg_attr(all(), path = \"aw874_read_wait.rs\")]\nmod aw874_read_wait;\n",
+        );
+        let err = require_gate_error(&src, "struct ReadWait", "cfg_attr path was accepted");
+        assert!(err.contains("#[path]"), "{err}");
+    }
+
+    /// `#[path]` written in a `macro_rules!` body is an error.
+    #[test]
+    fn ollama_gate_rejects_a_path_module_in_a_macro() {
+        let src = read_wait_fixture(
+            "macro_rules! aw_mod {\n() => {\n#[path = \"aw874_read_wait.rs\"]\nmod aw874_read_wait;\n};\n}\naw_mod!();\n",
+        );
+        let err = require_gate_error(&src, "struct ReadWait", "#[path] in a macro was accepted");
+        assert!(err.contains("#[path]"), "{err}");
+    }
+
+    /// A plain out-of-line module is not an error. Its file is not read.
+    #[test]
+    fn ollama_gate_accepts_an_out_of_line_module() {
+        let src = read_wait_fixture("mod aw874_read_wait;\n");
+        assert_eq!(ollama_gate_error(&src, "struct ReadWait"), None);
+    }
+
+    /// `#[cfg(test)] mod r#tests` is not the skipped test module.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_mod_r_tests() {
+        let src = read_wait_fixture("#[cfg(test)]\nmod r#tests {\npub struct ReadWait {}\n}\n");
+        assert_second_struct(&src);
     }
 
     /// `include!` and `#[path]` inside `#[cfg(test)] mod tests` are skipped
@@ -3874,8 +3938,6 @@ mod tests {
         token_error: Option<String>,
         struct_metavar: bool,
         fn_metavar: bool,
-        invoked_read_wait: bool,
-        invoked_next_read_wait: bool,
         in_macro_rules: bool,
     }
 
@@ -3892,8 +3954,6 @@ mod tests {
                 token_error: None,
                 struct_metavar: false,
                 fn_metavar: false,
-                invoked_read_wait: false,
-                invoked_next_read_wait: false,
                 in_macro_rules: false,
             }
         }
@@ -4035,13 +4095,16 @@ mod tests {
                 }
                 if input.peek(syn::Ident) {
                     let ident: syn::Ident = input.parse()?;
-                    if !self.in_macro_rules {
-                        if is_named(&ident, "ReadWait") {
-                            self.invoked_read_wait = true;
-                        }
-                        if is_named(&ident, "next_read_wait") {
-                            self.invoked_next_read_wait = true;
-                        }
+                    if is_named(&ident, "include") && input.peek(syn::Token![!]) {
+                        self.token_error = Some(
+                            "include! is not scanned; the gate cannot see that file".to_string(),
+                        );
+                    }
+                    if is_named(&ident, "path") && input.peek(syn::Token![=]) {
+                        self.token_error = Some(
+                            "#[path] module is not scanned; the gate cannot see that file"
+                                .to_string(),
+                        );
                     }
                     if ident_has_eprintln(&ident) && input.peek(syn::Token![!]) {
                         self.eprintln_hits += 1;
@@ -4102,7 +4165,7 @@ mod tests {
             if path_has_eprintln(&node.path) {
                 self.eprintln_hits += 1;
             }
-            if !self.in_macro_rules && path_last_is(&node.path, "include") {
+            if path_last_is(&node.path, "include") {
                 self.token_error =
                     Some("include! is not scanned; the gate cannot see that file".to_string());
             }
@@ -4167,23 +4230,27 @@ mod tests {
     }
 
     fn is_path_attr(attr: &syn::Attribute) -> bool {
-        match &attr.meta {
-            syn::Meta::NameValue(meta) => meta.path.is_ident("path"),
-            _ => false,
-        }
+        path_last_is(attr.path(), "path")
     }
 
     fn path_last_is(path: &syn::Path, name: &str) -> bool {
-        path.segments.last().is_some_and(|seg| seg.ident == name)
+        path.segments
+            .last()
+            .is_some_and(|seg| seg.ident.unraw() == name)
     }
 
-    fn apply_metavar_hits(scan: &mut GateScan) {
-        if scan.struct_metavar && scan.invoked_read_wait {
-            scan.structs.push(false);
+    fn reject_unbound_metavar(scan: &mut GateScan) {
+        if scan.token_error.is_none() && (scan.struct_metavar || scan.fn_metavar) {
+            scan.token_error = Some(
+                "macro_rules metavar item is not bound; the gate cannot see the expanded name"
+                    .to_string(),
+            );
         }
-        if scan.fn_metavar && scan.invoked_next_read_wait {
-            scan.fns.push(false);
-        }
+    }
+
+    fn assert_metavar_rejected(src: &str) {
+        let err = require_gate_error(src, "struct ReadWait", "metavar item was accepted");
+        assert!(err.contains("metavar"), "{err}");
     }
 
     fn is_ollama_gate(attr: &syn::Attribute) -> bool {
@@ -4252,7 +4319,7 @@ mod tests {
         let file = syn::parse_file(src).map_err(|err| format!("parse error: {err}"))?;
         let mut scan = GateScan::new();
         scan.visit_file(&file);
-        apply_metavar_hits(&mut scan);
+        reject_unbound_metavar(&mut scan);
         reject_token_error(scan)
     }
 
