@@ -434,6 +434,9 @@ impl Terrain {
         for (seen_len, index) in (0..used as usize).enumerate() {
             let (x, rest) = take_i32(bytes)?;
             let (z, rest) = take_i32(rest)?;
+            if x.checked_mul(CHUNK).is_none() || z.checked_mul(CHUNK).is_none() {
+                return Err(CommandError::BadSnapshot);
+            }
             if seen[..seen_len].contains(&(x, z)) {
                 return Err(CommandError::BadSnapshot);
             }
@@ -616,8 +619,16 @@ fn rebuild_slot(base: &FlatColumnBase, slot: &mut ChunkSlot) {
     rebuild_dag(base, slot);
 }
 
+fn chunk_origin(coord: (i32, i32)) -> Option<[i32; 3]> {
+    let x = coord.0.checked_mul(CHUNK)?;
+    let z = coord.1.checked_mul(CHUNK)?;
+    Some([x, 0, z])
+}
+
 fn rebuild_dag(base: &FlatColumnBase, slot: &mut ChunkSlot) {
-    let origin = [slot.coord.0 * CHUNK, 0, slot.coord.1 * CHUNK];
+    let Some(origin) = chunk_origin(slot.coord) else {
+        return;
+    };
     let occ_height = slot.occ.height_len;
     let occ_density = slot.occ.density_len;
     // Split borrows: sample through indices copied into the dag callback via raw reads.
@@ -878,5 +889,43 @@ mod tests {
         one.extend_from_slice(&0u16.to_le_bytes());
         one.push(0);
         terrain.read_saved(&one).expect("one slot");
+    }
+
+    fn one_slot(x: i32, z: i32, loaded: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.push(1);
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.extend_from_slice(&z.to_le_bytes());
+        bytes.push(loaded);
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.push(0);
+        bytes
+    }
+
+    #[test]
+    fn snapshot_rejects_a_chunk_coord_that_does_not_fit() {
+        let mut terrain = Terrain::new(0);
+        for loaded in [0u8, 1] {
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(67_108_864, 0, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(-67_108_865, 0, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            terrain
+                .read_saved(&one_slot(67_108_863, 0, loaded))
+                .expect("coord fits");
+            terrain
+                .read_saved(&one_slot(-67_108_864, 0, loaded))
+                .expect("coord fits");
+        }
     }
 }

@@ -478,7 +478,9 @@ impl DestructionWorld {
         }
         due[..due_len].sort_by_key(command_ord);
         for cmd in due.iter().take(due_len).copied() {
-            self.apply(cmd);
+            if self.apply(cmd).is_err() {
+                continue;
+            }
             self.log.push(cmd);
             if self.applied_len < MAX_DUE {
                 self.applied[self.applied_len] = cmd;
@@ -558,7 +560,7 @@ impl DestructionWorld {
         out
     }
 
-    fn apply(&mut self, cmd: DestructionCommand) {
+    fn apply(&mut self, cmd: DestructionCommand) -> Result<(), CommandError> {
         match cmd.kind {
             CommandKind::Impact(impact) => self.apply_impact(cmd.entity_id, impact),
             CommandKind::Explosion(explosion) => self.apply_explosion(cmd.entity_id, explosion),
@@ -583,21 +585,24 @@ impl DestructionWorld {
                 self.graph.set_anchor(node_id, anchored);
             }
             CommandKind::SpawnNode(node) => {
-                let _ = self.graph.add_node(
+                self.graph.add_node(
                     node.structure,
                     node.mass,
                     node.pos,
                     node.half,
                     PieceFlags::from_bits_truncate(node.flags),
-                );
+                )?;
             }
             CommandKind::SpawnBond(bond) => {
-                let _ = self
-                    .graph
-                    .add_bond(bond.a, bond.b, bond.strength, bond.area);
+                if self.graph.node(bond.a).is_none() || self.graph.node(bond.b).is_none() {
+                    return Err(CommandError::BadSnapshot);
+                }
+                self.graph
+                    .add_bond(bond.a, bond.b, bond.strength, bond.area)?;
             }
             CommandKind::Weave(weave) => self.apply_weave(weave),
         }
+        Ok(())
     }
 
     fn apply_weave(&mut self, weave: Weave) {
@@ -1793,5 +1798,146 @@ mod tests {
         restored.reload_logged_brushes();
         assert_eq!(restored.state_hash(), live);
         assert_eq!(restored.persist_bytes(), bytes);
+    }
+
+    fn with_slot_brush(shape: u8, radius: u16, half: [u16; 3]) -> Vec<u8> {
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .apply_brush_now(Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [40_001, 40_002, 40_003],
+                radius: 1,
+                half_extents: [1, 1, 1],
+                strength: 1,
+            })
+            .unwrap();
+        let mut bytes = world.persist_bytes();
+        let magic = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state");
+        let mut needle = Vec::with_capacity(12);
+        for value in [40_001i32, 40_002, 40_003] {
+            needle.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut at = None;
+        let mut search = magic;
+        while let Some(found) = bytes[search..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            let abs = search + found;
+            if abs >= 2 && bytes[abs - 2] == 1 && bytes[abs - 1] == 1 {
+                at = Some(abs);
+            }
+            search = abs + 1;
+        }
+        let brush = at.expect("slot brush") - 2;
+        bytes[brush] = shape;
+        bytes[brush + 1] = 1;
+        bytes[brush + 14..brush + 16].copy_from_slice(&radius.to_le_bytes());
+        for (index, value) in half.iter().enumerate() {
+            let start = brush + 16 + index * 2;
+            bytes[start..start + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn snapshot_rejects_a_capsule_past_its_swept_extent() {
+        let swept = |radius: u16, half: [u16; 3]| {
+            let radius = u32::from(radius);
+            let axis = |half: u16| {
+                u32::from(half)
+                    .saturating_add(radius)
+                    .saturating_mul(2)
+                    .saturating_add(1)
+            };
+            axis(half[0])
+                .saturating_mul(axis(half[1]))
+                .saturating_mul(axis(half[2]))
+        };
+        let accepted_half = [226u16, 0, 0];
+        let rejected_half = [227u16, 0, 0];
+        assert_eq!(swept(1, accepted_half), 4095);
+        assert_eq!(swept(1, rejected_half), 4113);
+        assert!(swept(1, [30, 30, 30]) > budget::MAX_BRUSH_CELLS);
+        let accepted = with_slot_brush(3, 1, accepted_half);
+        let mut restored = DestructionWorld::restore(&accepted).unwrap();
+        assert_eq!(restored.state_hash().len(), 32);
+        assert_eq!(
+            restore_err(&with_slot_brush(3, 1, rejected_half)),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(
+            restore_err(&with_slot_brush(3, 1, [30, 30, 30])),
+            CommandError::BadSnapshot
+        );
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_debris_and_a_max_counter() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        let (_, node_at) = state_at(&bytes);
+        let debris = node_at + 8;
+        let slot = 126usize;
+        let mut duplicate = bytes.clone();
+        duplicate[debris..debris + 8].copy_from_slice(&5u64.to_le_bytes());
+        for index in 0..2 {
+            let at = debris + 8 + index * slot;
+            duplicate[at] = 1;
+            duplicate[at + 1..at + 9].copy_from_slice(&4u64.to_le_bytes());
+        }
+        assert_eq!(restore_err(&duplicate), CommandError::BadSnapshot);
+        let mut maxed = bytes;
+        maxed[debris..debris + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(restore_err(&maxed), CommandError::BadSnapshot);
+    }
+
+    #[test]
+    fn a_bond_on_an_empty_world_reloads() {
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .enqueue(spawn_bond(0, 1, 2, Fixed64::ZERO, Fixed64::ZERO))
+            .unwrap();
+        world.tick();
+        assert!(world.graph().bonds.is_empty());
+        assert!(world
+            .log
+            .iter()
+            .all(|cmd| !matches!(cmd.kind, CommandKind::SpawnBond(_))));
+        let bytes = world.persist_bytes();
+        let mut back = DestructionWorld::restore(&bytes).unwrap();
+        assert_eq!(back.state_hash(), world.state_hash());
+        assert_eq!(back.persist_bytes(), bytes);
+    }
+
+    #[test]
+    fn an_exhausted_spawn_is_not_logged() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        let saved = with_graph(&bytes, u64::MAX, u64::MAX, &[], &[]);
+        let mut world = DestructionWorld::restore(&saved).unwrap();
+        world
+            .enqueue(spawn_node(
+                0,
+                1,
+                Fixed64::ZERO,
+                [Fixed64::ZERO; 3],
+                [Fixed64::ZERO; 3],
+                0,
+            ))
+            .unwrap();
+        world
+            .enqueue(spawn_bond(0, 1, 1, Fixed64::ZERO, Fixed64::ZERO))
+            .unwrap();
+        world.tick();
+        assert!(world.graph().nodes.is_empty());
+        assert!(world.graph().bonds.is_empty());
+        assert!(world.log.is_empty());
+        let stored = world.persist_bytes();
+        let mut back = DestructionWorld::restore(&stored).unwrap();
+        assert_eq!(back.state_hash(), world.state_hash());
+        assert!(back.graph().nodes.is_empty());
     }
 }

@@ -187,9 +187,21 @@ pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {
 
 pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     let cells = match brush.shape {
-        BrushShape::Sphere | BrushShape::Capsule => {
+        BrushShape::Sphere => {
             let d = u32::from(brush.radius).saturating_mul(2).saturating_add(1);
             d.saturating_mul(d).saturating_mul(d)
+        }
+        BrushShape::Capsule => {
+            let radius = u32::from(brush.radius);
+            let axis = |half: u16| {
+                u32::from(half)
+                    .saturating_add(radius)
+                    .saturating_mul(2)
+                    .saturating_add(1)
+            };
+            axis(brush.half_extents[0])
+                .saturating_mul(axis(brush.half_extents[1]))
+                .saturating_mul(axis(brush.half_extents[2]))
         }
         BrushShape::Box => {
             let x = u32::from(brush.half_extents[0])

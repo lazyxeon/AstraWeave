@@ -355,7 +355,8 @@ impl Ground {
         Ok(())
     }
 
-    /// Replay `log` into a new demolition world. Does not change `self`.
+    /// Restore `log` into a new demolition world. A save with a state section is copied.
+    /// A log with no state section is replayed. Does not change `self`.
     pub(crate) fn stage_demolition(log: &[u8]) -> anyhow::Result<Box<DestructionWorld>> {
         if log.is_empty() {
             return Ok(Box::new(column_demolition()));
@@ -732,9 +733,21 @@ mod tests {
 
     fn brush_cells(shape: BrushShape, radius: u16, half: [u16; 3]) -> u32 {
         match shape {
-            BrushShape::Sphere | BrushShape::Capsule => {
+            BrushShape::Sphere => {
                 let d = u32::from(radius).saturating_mul(2).saturating_add(1);
                 d.saturating_mul(d).saturating_mul(d)
+            }
+            BrushShape::Capsule => {
+                let radius = u32::from(radius);
+                let axis = |half: u16| {
+                    u32::from(half)
+                        .saturating_add(radius)
+                        .saturating_mul(2)
+                        .saturating_add(1)
+                };
+                axis(half[0])
+                    .saturating_mul(axis(half[1]))
+                    .saturating_mul(axis(half[2]))
             }
             BrushShape::Box => {
                 let axis = |half: u16| u32::from(half).saturating_mul(2).saturating_add(1);
@@ -807,7 +820,7 @@ mod tests {
         use astraweave_destruction::budget::MAX_BRUSH_CELLS;
         let cases = [
             (BrushShape::Sphere, 7u16, [1u16, 1, 1], 8u16, [1u16, 1, 1]),
-            (BrushShape::Capsule, 7, [1, 1, 1], 8, [1, 1, 1]),
+            (BrushShape::Capsule, 1, [226, 0, 0], 1, [227, 0, 0]),
             (BrushShape::Box, 1, [2047, 0, 0], 1, [2048, 0, 0]),
         ];
         for (shape, ok_radius, ok_half, bad_radius, bad_half) in cases {
@@ -831,6 +844,8 @@ mod tests {
         assert_eq!(brush_cells(BrushShape::Box, 1, [2048, 0, 0]), 4097);
         assert_eq!(brush_cells(BrushShape::Sphere, 7, [1, 1, 1]), 3375);
         assert_eq!(brush_cells(BrushShape::Sphere, 8, [1, 1, 1]), 4913);
+        assert_eq!(brush_cells(BrushShape::Capsule, 1, [226, 0, 0]), 4095);
+        assert_eq!(brush_cells(BrushShape::Capsule, 1, [227, 0, 0]), 4113);
     }
 
     #[test]

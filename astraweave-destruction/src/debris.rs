@@ -78,9 +78,12 @@ impl DebrisPool {
         {
             return;
         }
+        let Some(next) = self.next_id.checked_add(1) else {
+            return;
+        };
         let index = self.free_index().unwrap_or_else(|| self.evict());
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = next;
         self.slots[index] = DebrisSlot {
             occupied: true,
             id,
@@ -229,11 +232,21 @@ impl DebrisPool {
             };
             bytes = rest;
         }
+        if next_id == u64::MAX {
+            return Err(CommandError::BadSnapshot);
+        }
         let mut max_id = None;
-        for slot in &slots {
-            if slot.occupied {
-                max_id = Some(max_id.map_or(slot.id, |max: u64| max.max(slot.id)));
+        for (index, slot) in slots.iter().enumerate() {
+            if !slot.occupied {
+                continue;
             }
+            if slots[..index]
+                .iter()
+                .any(|prev| prev.occupied && prev.id == slot.id)
+            {
+                return Err(CommandError::BadSnapshot);
+            }
+            max_id = Some(max_id.map_or(slot.id, |max: u64| max.max(slot.id)));
         }
         if let Some(max_id) = max_id {
             if next_id <= max_id {
