@@ -880,7 +880,12 @@ mod tests {
         assert_eq!(staged.state_hash(), live);
     }
 
-    fn logged_brush(shape: BrushShape, radius: u16, half: [u16; 3]) -> Vec<u8> {
+    fn logged_brush_at(
+        shape: BrushShape,
+        radius: u16,
+        half: [u16; 3],
+        origin: [i32; 3],
+    ) -> Vec<u8> {
         use astraweave_destruction::command::{CommandKind, DestructionCommand};
         let mut world = DestructionWorld::new(1, 0);
         world
@@ -891,7 +896,7 @@ mod tests {
                 kind: CommandKind::Brush(Brush {
                     shape,
                     op: BrushOp::Subtract,
-                    origin: [0, 0, 0],
+                    origin,
                     radius,
                     half_extents: half,
                     strength: 1,
@@ -904,13 +909,42 @@ mod tests {
 
     #[test]
     fn stage_demolition_loads_at_most_four_brush_chunks() {
-        let box_bytes = logged_brush(BrushShape::Box, u16::MAX, [1, 1, 1]);
+        let origin = [16, 0, 16];
+        let box_bytes = logged_brush_at(BrushShape::Box, u16::MAX, [1, 1, 1], origin);
         let staged = Ground::stage_demolition(&box_bytes).unwrap();
-        let loads = staged.chunk_loads();
-        assert!(loads >= 1 && loads <= 4, "{loads}");
-        let sphere_bytes = logged_brush(BrushShape::Sphere, 1, [u16::MAX, 1, 1]);
+        assert!(staged.terrain().is_loaded((0, 0)));
+        assert!(!staged.terrain().is_loaded((-2048, -2048)));
+        assert!(!staged.terrain().is_loaded((-2048, -2047)));
+        assert!(!staged.terrain().is_loaded((0, 1)));
+        assert_eq!(staged.chunk_loads(), 0);
+        let sphere_bytes = logged_brush_at(BrushShape::Sphere, 1, [u16::MAX, 1, 1], origin);
         let staged = Ground::stage_demolition(&sphere_bytes).unwrap();
-        let loads = staged.chunk_loads();
-        assert!(loads >= 1 && loads <= 4, "{loads}");
+        assert!(staged.terrain().is_loaded((0, 0)));
+        assert!(!staged.terrain().is_loaded((-2048, -2048)));
+        assert!(!staged.terrain().is_loaded((0, 1)));
+        assert_eq!(staged.chunk_loads(), 0);
+    }
+
+    #[test]
+    fn stage_demolition_loads_the_sphere_corner_chunk() {
+        let bytes = logged_brush_at(BrushShape::Sphere, 7, [1, 1, 1], [31, 2, 31]);
+        let staged = Ground::stage_demolition(&bytes).unwrap();
+        assert!(staged.terrain().is_loaded((1, 0)));
+        assert!(staged.terrain().is_loaded((0, 0)));
+        assert!(staged.terrain().is_loaded((0, 1)));
+        assert!(staged.terrain().is_loaded((1, 1)));
+        assert_eq!(staged.chunk_loads(), 3);
+    }
+
+    #[test]
+    fn stage_demolition_loads_the_box_cell_chunks() {
+        let bytes = logged_brush_at(BrushShape::Box, 1, [1, 1, 20], [0, 0, 20]);
+        let staged = Ground::stage_demolition(&bytes).unwrap();
+        assert!(staged.terrain().is_loaded((0, 1)));
+        assert!(staged.terrain().is_loaded((0, 0)));
+        assert!(staged.terrain().is_loaded((-1, 0)));
+        assert!(staged.terrain().is_loaded((-1, 1)));
+        assert!(!staged.terrain().is_loaded((0, 2)));
+        assert_eq!(staged.chunk_loads(), 3);
     }
 }

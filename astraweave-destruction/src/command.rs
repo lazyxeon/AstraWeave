@@ -185,9 +185,49 @@ pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {
     }
 }
 
-fn radius_cells(radius: u16) -> u32 {
+pub(crate) fn radius_cells(radius: u16) -> u32 {
     let d = u32::from(radius).saturating_mul(2).saturating_add(1);
     d.saturating_mul(d).saturating_mul(d)
+}
+
+fn fits_extent(origin: i32, extent: i32) -> bool {
+    origin.checked_add(extent).is_some() && origin.checked_sub(extent).is_some()
+}
+
+/// Extent walked on each axis: sphere radius, box half extents, capsule swept.
+pub(crate) fn walk_extents(brush: Brush) -> Option<[i32; 3]> {
+    match brush.shape {
+        BrushShape::Sphere => {
+            let radius = i32::from(brush.radius);
+            Some([radius, radius, radius])
+        }
+        BrushShape::Box => Some([
+            i32::from(brush.half_extents[0]),
+            i32::from(brush.half_extents[1]),
+            i32::from(brush.half_extents[2]),
+        ]),
+        BrushShape::Capsule => {
+            let radius = i32::from(brush.radius);
+            let axis = |half: u16| i32::from(half).checked_add(radius);
+            Some([
+                axis(brush.half_extents[0])?,
+                axis(brush.half_extents[1])?,
+                axis(brush.half_extents[2])?,
+            ])
+        }
+    }
+}
+
+/// Inclusive cell bounds on X and Z. `None` when the origin plus or minus the
+/// walked extent does not fit in `i32`.
+pub(crate) fn brush_cell_bounds(brush: Brush) -> Option<(i32, i32, i32, i32)> {
+    let extents = walk_extents(brush)?;
+    Some((
+        brush.origin[0].checked_sub(extents[0])?,
+        brush.origin[0].checked_add(extents[0])?,
+        brush.origin[2].checked_sub(extents[2])?,
+        brush.origin[2].checked_add(extents[2])?,
+    ))
 }
 
 fn validate_weave(weave: Weave) -> Result<(), CommandError> {
@@ -235,6 +275,20 @@ pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     }
     if cells > MAX_BRUSH_CELLS {
         return Err(CommandError::BrushTooLarge);
+    }
+    let Some(extents) = walk_extents(brush) else {
+        return Err(CommandError::BrushTooLarge);
+    };
+    for (origin, extent) in brush.origin.into_iter().zip(extents) {
+        if !fits_extent(origin, extent) {
+            return Err(CommandError::BrushTooLarge);
+        }
+    }
+    let notice = i32::from(brush.radius.max(brush.half_extents[0]));
+    for origin in brush.origin {
+        if !fits_extent(origin, notice) {
+            return Err(CommandError::BrushTooLarge);
+        }
     }
     Ok(())
 }

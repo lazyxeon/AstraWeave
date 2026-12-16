@@ -15,6 +15,24 @@ pub const MAX_REMESHES_PER_TICK: usize = 4;
 /// Cells a single brush may touch. Larger brushes are rejected.
 pub const MAX_BRUSH_CELLS: u32 = 4096;
 
+/// Chunk extent used by the cell-to-chunk count. Matches `terrain::CHUNK`.
+const CHUNK_EXTENT: u32 = 32;
+
+/// Chunks one axis of `extent` cells on each side of the origin can cover.
+const fn chunks_along(extent: u32) -> usize {
+    let span = extent * 2;
+    if span % CHUNK_EXTENT == 0 {
+        (span / CHUNK_EXTENT) as usize + 1
+    } else {
+        (span / CHUNK_EXTENT) as usize + 2
+    }
+}
+
+/// Chunks one validated brush can occupy.
+/// The longest odd cell run inside [`MAX_BRUSH_CELLS`] is 4095 (extent 2047).
+/// That run covers 129 chunks, and the other axis is then one cell.
+pub const MAX_TOUCHED_CHUNKS: usize = chunks_along(2047);
+
 /// Ticks under the sleep threshold before a slot merges to static.
 pub const SLEEP_TICKS: u16 = 30;
 

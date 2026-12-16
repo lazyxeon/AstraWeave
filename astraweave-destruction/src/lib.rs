@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use astraweave_math::Fixed64;
 
 use budget::{
-    DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK, MAX_REPLAY_TICKS, MAX_SNAPSHOT_NODES,
+    DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK, MAX_REPLAY_TICKS,
+    MAX_SNAPSHOT_NODES, MAX_TOUCHED_CHUNKS,
 };
 use command::{
     command_ord, push_command, take_bytes, take_i32, take_u32, take_u64, take_u8, validate, Anchor,
@@ -212,15 +213,17 @@ impl DestructionWorld {
         self.terrain.set_column_fns(fns);
     }
 
-    /// Load every chunk the brush can touch, record the command, and apply it on this tick.
+    /// Load the chunks the brush cells occupy, record the command, and apply it on this tick.
     pub fn apply_brush_now(&mut self, brush: crate::command::Brush) -> Result<(), CommandError> {
-        self.load_brush_chunks(brush);
-        self.enqueue(DestructionCommand {
+        let cmd = DestructionCommand {
             tick: self.tick,
             seq: 0,
             entity_id: 0,
             kind: CommandKind::Brush(brush),
-        })?;
+        };
+        validate(&cmd)?;
+        self.load_brush_chunks(brush);
+        self.enqueue(cmd)?;
         self.tick();
         Ok(())
     }
@@ -236,7 +239,7 @@ impl DestructionWorld {
     }
 
     fn load_brush_chunks(&mut self, brush: crate::command::Brush) {
-        let mut chunks = [(0i32, 0i32); 4];
+        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
         let count = terrain::touched_chunks(brush, &mut chunks);
         for index in 0..count {
             let chunk = chunks[index];
@@ -1373,6 +1376,122 @@ mod tests {
         assert!(err.is_err());
         world.tick();
         assert_eq!(world.log_len(), 0);
+    }
+
+    fn sphere_at(origin: [i32; 3]) -> Brush {
+        Brush {
+            shape: BrushShape::Sphere,
+            op: BrushOp::Subtract,
+            origin,
+            radius: 1,
+            half_extents: [1, 1, 1],
+            strength: 1,
+        }
+    }
+
+    #[test]
+    fn brush_origin_must_fit_the_walk() {
+        let legal = [40_001, 2, 40_003];
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .enqueue(DestructionCommand {
+                tick: 0,
+                seq: 0,
+                entity_id: 0,
+                kind: CommandKind::Brush(sphere_at(legal)),
+            })
+            .unwrap();
+        world.tick();
+        let saved = world.persist_bytes();
+        let origin_at = LOG_HEADER + 23;
+        assert_eq!(
+            i32::from_le_bytes(saved[origin_at..origin_at + 4].try_into().unwrap()),
+            legal[0]
+        );
+        assert_eq!(
+            i32::from_le_bytes(saved[origin_at + 8..origin_at + 12].try_into().unwrap()),
+            legal[2]
+        );
+        for (axis, value) in [
+            (0usize, i32::MAX),
+            (0, i32::MIN),
+            (2, i32::MAX),
+            (2, i32::MIN),
+        ] {
+            let mut bytes = saved.clone();
+            let at = origin_at + axis * 4;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(restore_err(&bytes), CommandError::BrushTooLarge);
+            let mut live = [legal[0], legal[1], legal[2]];
+            live[axis] = value;
+            let mut fresh = DestructionWorld::new(1, 0);
+            assert_eq!(
+                fresh
+                    .enqueue(DestructionCommand {
+                        tick: 0,
+                        seq: 0,
+                        entity_id: 0,
+                        kind: CommandKind::Brush(sphere_at(live)),
+                    })
+                    .unwrap_err(),
+                CommandError::BrushTooLarge
+            );
+            assert_eq!(
+                fresh.apply_brush_now(sphere_at(live)).unwrap_err(),
+                CommandError::BrushTooLarge
+            );
+        }
+        let long = Brush {
+            shape: BrushShape::Box,
+            op: BrushOp::Subtract,
+            origin: [0, 0, i32::MAX - 1],
+            radius: 1,
+            half_extents: [1, 1, 2],
+            strength: 1,
+        };
+        let mut fresh = DestructionWorld::new(1, 0);
+        assert_eq!(
+            fresh
+                .enqueue(DestructionCommand {
+                    tick: 0,
+                    seq: 0,
+                    entity_id: 0,
+                    kind: CommandKind::Brush(long),
+                })
+                .unwrap_err(),
+            CommandError::BrushTooLarge
+        );
+        let wide_notice = Brush {
+            shape: BrushShape::Box,
+            op: BrushOp::Subtract,
+            origin: [i32::MAX - 1, 0, 0],
+            radius: 5,
+            half_extents: [1, 1, 1],
+            strength: 1,
+        };
+        assert_eq!(
+            fresh
+                .enqueue(DestructionCommand {
+                    tick: 0,
+                    seq: 0,
+                    entity_id: 0,
+                    kind: CommandKind::Brush(wide_notice),
+                })
+                .unwrap_err(),
+            CommandError::BrushTooLarge
+        );
+        for origin in [
+            [i32::MAX - 1, 2, 0],
+            [i32::MIN + 1, 2, 0],
+            [0, 2, i32::MAX - 1],
+            [0, 2, i32::MIN + 1],
+        ] {
+            let mut fresh = DestructionWorld::new(1, 0);
+            fresh.apply_brush_now(sphere_at(origin)).unwrap();
+            let bytes = fresh.persist_bytes();
+            let mut restored = DestructionWorld::restore(&bytes).unwrap();
+            assert_eq!(restored.state_hash(), fresh.state_hash());
+        }
     }
 
     #[test]
