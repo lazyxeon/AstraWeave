@@ -3041,11 +3041,14 @@ mod tests {
     /// blanks the brace-matched body of every `#[cfg(test)] mod tests` and
     /// keeps scanning. An earlier test module does not hide a later item,
     /// and a `mod tests` inside a string, a comment, or one of those
-    /// literals does not either. In what remains it requires exactly one
-    /// `struct ReadWait` and one `fn next_read_wait`, including a `pub` or
-    /// `pub(crate)` prefix. The line immediately above that hit is read
-    /// from the source with those bodies blanked, and it has to be
-    /// `#[cfg(feature = "ollama")]`.
+    /// literals does not either. One hit is the keyword `struct` or `fn`,
+    /// then whitespace, then an optional `r#`, then the name `ReadWait` or
+    /// `next_read_wait`. `pub` and `pub(crate)` count when they precede
+    /// that keyword. `struct r#ReadWait` and `fn r#next_read_wait` are
+    /// those hits, with or without that prefix. The checker requires
+    /// exactly one such hit for each name. The line immediately above that
+    /// hit is read from the source with those bodies blanked, and it has
+    /// to be `#[cfg(feature = "ollama")]`.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
@@ -3058,7 +3061,9 @@ mod tests {
     /// character or byte literal is not the struct. An ordinary string may
     /// span lines. `'"'` and `b'"'` are literals, so their quote does not
     /// open a string. Lifetimes and labels (`'a`, `'static`, `'outer:`) are
-    /// not character literals. `pub` and `pub(crate)` are definitions.
+    /// not character literals. `pub` and `pub(crate)` are definitions, and
+    /// so is an `r#` before the name (`struct r#ReadWait`,
+    /// `fn r#next_read_wait`).
     /// Blanking a `#[cfg(test)] mod tests` body does not hide a later
     /// struct, including when that body holds `'{'`, `'}'`, `b'{'`, `b'}'`,
     /// or `'\''` next to a brace. A `mod tests` in a string or a comment
@@ -3352,15 +3357,36 @@ mod tests {
         );
     }
 
-    /// Kills a lexer that treats a lifetime or a label as a character
-    /// literal. `fn f<'a>` and `'outer:` keep their braces, and the struct
-    /// after the test module stays visible.
+    /// `fn f<'a>` and `'outer:` inside a test module leave the following
+    /// struct visible. A lifetime or a label is not a character literal.
     #[test]
     fn ollama_gate_keeps_a_struct_after_a_lifetime_and_label() {
         let src = read_wait_fixture(&brace_module(
             "fn f<'a>(x: &'a str) { let _ = x; }\n'outer: loop { break 'outer; }",
         ));
         assert_second_struct(&src);
+    }
+
+    /// Kills a matcher that does not treat `struct r#ReadWait` as
+    /// `struct ReadWait`. Bare, `pub`, and `pub(crate)` each count.
+    #[test]
+    fn ollama_gate_counts_an_ungated_raw_struct() {
+        for prefix in ["", "pub ", "pub(crate) "] {
+            let src = read_wait_fixture(&format!("{prefix}struct r#ReadWait {{\n"));
+            assert_second_struct(&src);
+        }
+    }
+
+    /// Kills a matcher that does not treat `fn r#next_read_wait` as
+    /// `fn next_read_wait`. Bare, `pub`, and `pub(crate)` each count.
+    #[test]
+    fn ollama_gate_counts_an_ungated_raw_fn() {
+        for prefix in ["", "pub ", "pub(crate) "] {
+            let src = read_wait_fixture(&format!("{prefix}fn r#next_read_wait(\n"));
+            let prod = source_outside_test_modules(&src);
+            let err = ollama_gate_error(&prod, "fn next_read_wait").expect("ungated fn was hidden");
+            assert!(err.contains("found 2"), "{prefix:?} {err}");
+        }
     }
 
     /// Kills a brace count that treats `'{'` as a module brace.
@@ -3415,8 +3441,8 @@ mod tests {
         );
     }
 
-    /// Kills a lexer that treats a lifetime or a label as a character
-    /// literal and blanks through the banner.
+    /// `fn f<'a>` and `'outer:` inside a test module leave the following
+    /// banner visible. A lifetime or a label is not a character literal.
     #[test]
     fn prompt_dump_keeps_text_after_a_lifetime_and_label() {
         assert_prompt_once(&prompt_around_literal(
@@ -3605,24 +3631,46 @@ mod tests {
         None
     }
 
+    /// `needle` is `keyword name`. A hit is that keyword, then whitespace,
+    /// then an optional `r#`, then that name. `pub` and `pub(crate)` sit
+    /// in front of the keyword.
     fn line_has_item(line: &str, needle: &str) -> bool {
-        let mut rest = line;
-        while let Some(pos) = rest.find(needle) {
+        let (keyword, name) = needle.split_once(' ').expect("keyword and name");
+        let bytes = line.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(keyword) {
+            let pos = from + rel;
             let before_ok = pos == 0 || {
-                let before = rest.as_bytes()[pos - 1];
+                let before = bytes[pos - 1];
                 !before.is_ascii_alphanumeric() && before != b'_'
             };
-            let after = pos + needle.len();
-            let after_ok = after >= rest.len() || {
-                let next = rest.as_bytes()[after];
-                !next.is_ascii_alphanumeric() && next != b'_'
-            };
-            if before_ok && after_ok {
+            let after_kw = pos + keyword.len();
+            let spaced = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
+            if before_ok && spaced && item_name_at(line, after_kw, name) {
                 return true;
             }
-            rest = &rest[after.min(rest.len())..];
+            from = after_kw;
         }
         false
+    }
+
+    fn item_name_at(line: &str, after_keyword: usize, name: &str) -> bool {
+        let bytes = line.as_bytes();
+        let mut i = after_keyword;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if line[i..].starts_with("r#") {
+            i += 2;
+        }
+        if !line[i..].starts_with(name) {
+            return false;
+        }
+        let end = i + name.len();
+        end >= bytes.len() || {
+            let next = bytes[end];
+            !next.is_ascii_alphanumeric() && next != b'_'
+        }
     }
 
     fn mask_strings_and_comments(src: &str) -> String {
@@ -3727,27 +3775,12 @@ mod tests {
             return None;
         }
         let content = j + 1;
-        if !byte_lit && lifetime_or_label(bytes, content) {
-            return None;
-        }
         let close = char_content_end(bytes, content, byte_lit)?;
         if bytes.get(close) == Some(&b'\'') {
             Some(close + 1)
         } else {
             None
         }
-    }
-
-    /// `'a` and `'outer:` are lifetimes or labels. `'a'` is a character
-    /// literal, because the byte after `a` is the closing quote.
-    fn lifetime_or_label(bytes: &[u8], content: usize) -> bool {
-        let Some(first) = bytes.get(content).copied() else {
-            return false;
-        };
-        if bytes.get(content + 1) == Some(&b'\'') {
-            return false;
-        }
-        first.is_ascii_alphabetic() || first == b'_'
     }
 
     fn char_content_end(bytes: &[u8], content: usize, byte_lit: bool) -> Option<usize> {
