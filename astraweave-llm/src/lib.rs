@@ -3014,7 +3014,7 @@ mod tests {
         assert!(msg.contains("64 KiB"), "{msg}");
     }
 
-    /// This check reads `lib.rs` only. In that file, code outside
+    /// This check reads `lib.rs` only (#876). In that file, code outside
     /// `#[cfg(test)] mod tests` must not carry the prompt banner, the response
     /// banner, or `eprintln!`. Other files in this crate are not scanned.
     ///
@@ -3026,7 +3026,11 @@ mod tests {
     /// last path segment contains `eprintln` is `eprintln!`, and so is an
     /// ident containing `eprintln` followed by `!` in a token stream.
     /// `my_eprintln!` counts. An unparseable file is an error. A token walk
-    /// that returns an error is an error too.
+    /// that returns an error is an error too. A `struct $name` or `fn $name`
+    /// in a `macro_rules!` body counts when an invocation passes `ReadWait`
+    /// or `next_read_wait`. An `include!` invocation or a `#[path]` module
+    /// outside `#[cfg(test)] mod tests` is an error. The other file is not
+    /// read.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3086,7 +3090,10 @@ mod tests {
     /// definitions. The ollama attribute has to be the last outer attribute:
     /// one that follows it is not the gate, and a doc comment before it still
     /// is. A `mod tests` written in a string or a comment does not hide a
-    /// later struct.
+    /// later struct. A `struct $name` or `fn $name` in a `macro_rules!` body
+    /// counts when an invocation passes `ReadWait` or `next_read_wait`.
+    /// `include!` and a `#[path]` module outside `#[cfg(test)] mod tests`
+    /// fail closed.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
