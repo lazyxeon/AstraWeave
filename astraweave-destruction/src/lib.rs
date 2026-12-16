@@ -1940,4 +1940,69 @@ mod tests {
         assert_eq!(back.state_hash(), world.state_hash());
         assert!(back.graph().nodes.is_empty());
     }
+
+    #[test]
+    fn weave_radius_follows_the_brush_cell_cap() {
+        let cells = |radius: u16| {
+            let d = u32::from(radius).saturating_mul(2).saturating_add(1);
+            d.saturating_mul(d).saturating_mul(d)
+        };
+        assert_eq!(cells(7), 3375);
+        assert!(cells(7) <= MAX_BRUSH_CELLS);
+        assert_eq!(cells(8), 4913);
+        assert!(cells(8) > MAX_BRUSH_CELLS);
+
+        let origin = [4i32, 2, 4];
+        let mut live = DestructionWorld::new(1, 0);
+        live.enqueue_weave(
+            0,
+            1,
+            Weave {
+                origin,
+                radius: 7,
+                density_delta: 1,
+                decay: Fixed64::ZERO,
+            },
+        )
+        .unwrap();
+        live.tick();
+        let bytes = live.persist_bytes();
+        live.tick();
+
+        let mut from_state = DestructionWorld::restore(&bytes).unwrap();
+        from_state.tick();
+        assert_eq!(from_state.state_hash(), live.state_hash());
+
+        let magic = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state");
+        let mut from_log = DestructionWorld::restore(&bytes[..magic]).unwrap();
+        from_log.tick();
+        assert_eq!(from_log.state_hash(), live.state_hash());
+
+        let mut needle = Vec::with_capacity(12);
+        for value in origin {
+            needle.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut over = bytes;
+        let at = over[..magic]
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .expect("weave origin");
+        assert_eq!(
+            u16::from_le_bytes(over[at + 12..at + 14].try_into().unwrap()),
+            7
+        );
+        over[at + 12..at + 14].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(restore_err(&over), CommandError::BrushTooLarge);
+        let legacy_end = over
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state");
+        assert_eq!(
+            restore_err(&over[..legacy_end]),
+            CommandError::BrushTooLarge
+        );
+    }
 }

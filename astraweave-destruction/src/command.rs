@@ -180,17 +180,29 @@ pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {
         CommandKind::Explosion(explosion) if explosion.radius.raw() <= 0 => {
             Err(CommandError::ZeroExtent)
         }
-        CommandKind::Weave(weave) if weave.radius == 0 => Err(CommandError::ZeroExtent),
+        CommandKind::Weave(weave) => validate_weave(weave),
         _ => Ok(()),
     }
 }
 
+fn radius_cells(radius: u16) -> u32 {
+    let d = u32::from(radius).saturating_mul(2).saturating_add(1);
+    d.saturating_mul(d).saturating_mul(d)
+}
+
+fn validate_weave(weave: Weave) -> Result<(), CommandError> {
+    if weave.radius == 0 {
+        return Err(CommandError::ZeroExtent);
+    }
+    if radius_cells(weave.radius) > MAX_BRUSH_CELLS {
+        return Err(CommandError::BrushTooLarge);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     let cells = match brush.shape {
-        BrushShape::Sphere => {
-            let d = u32::from(brush.radius).saturating_mul(2).saturating_add(1);
-            d.saturating_mul(d).saturating_mul(d)
-        }
+        BrushShape::Sphere => radius_cells(brush.radius),
         BrushShape::Capsule => {
             let radius = u32::from(brush.radius);
             let axis = |half: u16| {
