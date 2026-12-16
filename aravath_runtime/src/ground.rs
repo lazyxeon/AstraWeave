@@ -818,12 +818,12 @@ mod tests {
     #[test]
     fn slot_brushes_follow_the_live_cell_cap() {
         use astraweave_destruction::budget::MAX_BRUSH_CELLS;
-        let cases = [
+        let cell_cap = [
             (BrushShape::Sphere, 7u16, [1u16, 1, 1], 8u16, [1u16, 1, 1]),
-            (BrushShape::Capsule, 1, [226, 0, 0], 1, [227, 0, 0]),
-            (BrushShape::Box, 1, [2047, 0, 0], 1, [2048, 0, 0]),
+            (BrushShape::Capsule, 1, [15, 0, 0], 1, [227, 0, 0]),
+            (BrushShape::Box, 1, [16, 0, 0], 1, [2048, 0, 0]),
         ];
-        for (shape, ok_radius, ok_half, bad_radius, bad_half) in cases {
+        for (shape, ok_radius, ok_half, bad_radius, bad_half) in cell_cap {
             let accepted_cells = brush_cells(shape, ok_radius, ok_half);
             let rejected_cells = brush_cells(shape, bad_radius, bad_half);
             assert!(accepted_cells <= MAX_BRUSH_CELLS);
@@ -839,9 +839,22 @@ mod tests {
                 "{shape:?} {rejected_cells}"
             );
         }
-        // 4096 is not a product of odd extents. The box sides are 4095 and 4097.
+        for (shape, radius, half) in [
+            (BrushShape::Capsule, 1u16, [226u16, 0, 0]),
+            (BrushShape::Box, 1, [2047, 0, 0]),
+        ] {
+            assert!(brush_cells(shape, radius, half) <= MAX_BRUSH_CELLS);
+            assert!(
+                stage_message(&saved_with_slot_brush(shape, radius, half)).contains("BadSnapshot")
+            );
+        }
+        // 4096 is not a product of odd extents. A 4095-cell run spans more than two chunks.
         assert_eq!(brush_cells(BrushShape::Box, 1, [2047, 0, 0]), 4095);
         assert_eq!(brush_cells(BrushShape::Box, 1, [2048, 0, 0]), 4097);
+        assert!(
+            stage_message(&saved_with_slot_brush(BrushShape::Box, 1, [2048, 0, 0]))
+                .contains("BadSnapshot")
+        );
         assert_eq!(brush_cells(BrushShape::Sphere, 7, [1, 1, 1]), 3375);
         assert_eq!(brush_cells(BrushShape::Sphere, 8, [1, 1, 1]), 4913);
         assert_eq!(brush_cells(BrushShape::Capsule, 1, [226, 0, 0]), 4095);
@@ -933,7 +946,7 @@ mod tests {
         assert!(staged.terrain().is_loaded((0, 0)));
         assert!(staged.terrain().is_loaded((0, 1)));
         assert!(staged.terrain().is_loaded((1, 1)));
-        assert_eq!(staged.chunk_loads(), 3);
+        assert_eq!(staged.chunk_loads(), 0);
     }
 
     #[test]
@@ -945,6 +958,6 @@ mod tests {
         assert!(staged.terrain().is_loaded((-1, 0)));
         assert!(staged.terrain().is_loaded((-1, 1)));
         assert!(!staged.terrain().is_loaded((0, 2)));
-        assert_eq!(staged.chunk_loads(), 3);
+        assert_eq!(staged.chunk_loads(), 0);
     }
 }

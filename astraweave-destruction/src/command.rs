@@ -3,7 +3,8 @@
 use astraweave_math::Fixed64;
 use serde::{Deserialize, Serialize};
 
-use crate::budget::MAX_BRUSH_CELLS;
+use crate::budget::{MAX_BRUSH_CELLS, MAX_CHUNKS_PER_AXIS};
+use crate::octree::CHUNK_EXTENT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestructionCommand {
@@ -218,10 +219,13 @@ pub(crate) fn walk_extents(brush: Brush) -> Option<[i32; 3]> {
     }
 }
 
-/// Inclusive cell bounds on X and Z. `None` when the origin plus or minus the
-/// walked extent does not fit in `i32`.
-pub(crate) fn brush_cell_bounds(brush: Brush) -> Option<(i32, i32, i32, i32)> {
+/// Inclusive XZ cell footprint. Sphere uses `radius`, box uses `half_extents`,
+/// capsule uses half plus radius. `None` when an endpoint does not fit in `i32`.
+pub fn xz_footprint(brush: Brush) -> Option<(i32, i32, i32, i32)> {
     let extents = walk_extents(brush)?;
+    if !fits_extent(brush.origin[1], extents[1]) {
+        return None;
+    }
     Some((
         brush.origin[0].checked_sub(extents[0])?,
         brush.origin[0].checked_add(extents[0])?,
@@ -230,11 +234,45 @@ pub(crate) fn brush_cell_bounds(brush: Brush) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
+/// Inclusive XZ cell footprint of a weave. The radius is the sphere footprint.
+pub fn weave_xz_footprint(weave: Weave) -> Option<(i32, i32, i32, i32)> {
+    xz_footprint(Brush {
+        shape: BrushShape::Sphere,
+        op: BrushOp::Subtract,
+        origin: weave.origin,
+        radius: weave.radius,
+        half_extents: [0, 0, 0],
+        strength: 1,
+    })
+}
+
+/// How many chunks `[min, max]` covers. `None` when the chunk indices do not fit.
+pub fn chunks_on_axis(min: i32, max: i32) -> Option<i32> {
+    let lo = min.div_euclid(CHUNK_EXTENT);
+    let hi = max.div_euclid(CHUNK_EXTENT);
+    hi.checked_sub(lo)?.checked_add(1)
+}
+
+/// True when each axis covers at most [`MAX_CHUNKS_PER_AXIS`] chunks.
+pub fn footprint_fits_slots(min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
+    matches!(
+        (chunks_on_axis(min_x, max_x), chunks_on_axis(min_z, max_z)),
+        (Some(x), Some(z)) if (1..=MAX_CHUNKS_PER_AXIS as i32).contains(&x)
+            && (1..=MAX_CHUNKS_PER_AXIS as i32).contains(&z)
+    )
+}
+
 fn validate_weave(weave: Weave) -> Result<(), CommandError> {
     if weave.radius == 0 {
         return Err(CommandError::ZeroExtent);
     }
     if radius_cells(weave.radius) > MAX_BRUSH_CELLS {
+        return Err(CommandError::BrushTooLarge);
+    }
+    let Some((min_x, max_x, min_z, max_z)) = weave_xz_footprint(weave) else {
+        return Err(CommandError::BrushTooLarge);
+    };
+    if !footprint_fits_slots(min_x, max_x, min_z, max_z) {
         return Err(CommandError::BrushTooLarge);
     }
     Ok(())
@@ -276,13 +314,11 @@ pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     if cells > MAX_BRUSH_CELLS {
         return Err(CommandError::BrushTooLarge);
     }
-    let Some(extents) = walk_extents(brush) else {
+    let Some((min_x, max_x, min_z, max_z)) = xz_footprint(brush) else {
         return Err(CommandError::BrushTooLarge);
     };
-    for (origin, extent) in brush.origin.into_iter().zip(extents) {
-        if !fits_extent(origin, extent) {
-            return Err(CommandError::BrushTooLarge);
-        }
+    if !footprint_fits_slots(min_x, max_x, min_z, max_z) {
+        return Err(CommandError::BrushTooLarge);
     }
     let notice = i32::from(brush.radius.max(brush.half_extents[0]));
     for origin in brush.origin {

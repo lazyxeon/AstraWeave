@@ -22,8 +22,7 @@ use sha2::{Digest, Sha256};
 use astraweave_math::Fixed64;
 
 use budget::{
-    DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK, MAX_REPLAY_TICKS,
-    MAX_SNAPSHOT_NODES, MAX_TOUCHED_CHUNKS,
+    DEMOLITION_TICKS, MAX_LOG_COMMANDS, MAX_REMESHES_PER_TICK, MAX_REPLAY_TICKS, MAX_SNAPSHOT_NODES,
 };
 use command::{
     command_ord, push_command, take_bytes, take_i32, take_u32, take_u64, take_u8, validate, Anchor,
@@ -239,14 +238,7 @@ impl DestructionWorld {
     }
 
     fn load_brush_chunks(&mut self, brush: crate::command::Brush) {
-        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
-        let count = terrain::touched_chunks(brush, &mut chunks);
-        for index in 0..count {
-            let chunk = chunks[index];
-            if !self.terrain.is_loaded(chunk) {
-                self.terrain.load(chunk);
-            }
-        }
+        self.terrain.prepare_brush(brush);
     }
 
     pub fn chunk_loads(&self) -> u32 {
@@ -560,15 +552,16 @@ impl DestructionWorld {
                 let origin = brush.origin;
                 let radius = i32::from(brush.radius.max(brush.half_extents[0]));
                 self.terrain.apply_brush(brush);
-                self.push_notice(
-                    origin[0] - radius,
-                    origin[1] - radius,
-                    origin[2] - radius,
-                    origin[0] + radius,
-                    origin[1] + radius,
-                    origin[2] + radius,
-                    1,
-                );
+                if let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) = (
+                    origin[0].checked_sub(radius),
+                    origin[1].checked_sub(radius),
+                    origin[2].checked_sub(radius),
+                    origin[0].checked_add(radius),
+                    origin[1].checked_add(radius),
+                    origin[2].checked_add(radius),
+                ) {
+                    self.push_notice(x0, y0, z0, x1, y1, z1, 1);
+                }
             }
             CommandKind::Detach(Detach { bond_id }) => {
                 self.graph.detach(bond_id);
@@ -599,6 +592,16 @@ impl DestructionWorld {
 
     fn apply_weave(&mut self, weave: Weave) {
         let radius = i32::from(weave.radius);
+        let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) = (
+            weave.origin[0].checked_sub(radius),
+            weave.origin[1].checked_sub(radius),
+            weave.origin[2].checked_sub(radius),
+            weave.origin[0].checked_add(radius),
+            weave.origin[1].checked_add(radius),
+            weave.origin[2].checked_add(radius),
+        ) else {
+            return;
+        };
         self.terrain
             .apply_density_delta(weave.origin, radius, weave.density_delta);
         let center = [
@@ -632,15 +635,7 @@ impl DestructionWorld {
             seen = true;
             self.graph.add_damage(*bond_id, weave.decay);
         }
-        self.push_notice(
-            weave.origin[0] - radius,
-            weave.origin[1] - radius,
-            weave.origin[2] - radius,
-            weave.origin[0] + radius,
-            weave.origin[1] + radius,
-            weave.origin[2] + radius,
-            3,
-        );
+        self.push_notice(x0, y0, z0, x1, y1, z1, 3);
     }
 
     fn notice_collapsed(&mut self) {
@@ -1494,6 +1489,143 @@ mod tests {
         }
     }
 
+    fn shape_at(shape: BrushShape, origin: [i32; 3], radius: u16, half: [u16; 3]) -> Brush {
+        Brush {
+            shape,
+            op: BrushOp::Subtract,
+            origin,
+            radius,
+            half_extents: half,
+            strength: 4,
+        }
+    }
+
+    fn assert_rejected(brush: Brush) {
+        let mut world = DestructionWorld::new(8, 0);
+        assert_eq!(
+            world
+                .enqueue(DestructionCommand {
+                    tick: 0,
+                    seq: 0,
+                    entity_id: 0,
+                    kind: CommandKind::Brush(brush),
+                })
+                .unwrap_err(),
+            CommandError::BrushTooLarge
+        );
+        assert_eq!(
+            world.apply_brush_now(brush).unwrap_err(),
+            CommandError::BrushTooLarge
+        );
+    }
+
+    #[test]
+    fn box_and_capsule_origins_match_the_sphere_bounds() {
+        for shape in [BrushShape::Box, BrushShape::Capsule] {
+            let half = match shape {
+                BrushShape::Capsule => [0, 0, 0],
+                _ => [1, 1, 1],
+            };
+            for origin in [
+                [i32::MAX, 0, 0],
+                [i32::MIN, 0, 0],
+                [0, 0, i32::MAX],
+                [0, 0, i32::MIN],
+            ] {
+                assert_rejected(shape_at(shape, origin, 1, half));
+            }
+            for origin in [
+                [i32::MAX - 1, 0, 0],
+                [i32::MIN + 1, 0, 0],
+                [0, 0, i32::MAX - 1],
+                [0, 0, i32::MIN + 1],
+            ] {
+                let mut world = DestructionWorld::new(8, 0);
+                world
+                    .apply_brush_now(shape_at(shape, origin, 1, half))
+                    .unwrap();
+                let bytes = world.persist_bytes();
+                DestructionWorld::restore(&bytes).unwrap();
+            }
+        }
+        assert_rejected(shape_at(
+            BrushShape::Box,
+            [i32::MAX - 10, 0, 0],
+            1,
+            [1, 1, 100],
+        ));
+        assert_rejected(shape_at(BrushShape::Box, [0, 0, 0], 1, [100, 1, 1]));
+        assert_rejected(shape_at(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 16]));
+    }
+
+    #[test]
+    fn weave_origin_must_fit_the_radius() {
+        let mut world = DestructionWorld::new(8, 0);
+        for origin in [
+            [i32::MAX, 0, 0],
+            [i32::MIN, 0, 0],
+            [0, 0, i32::MAX],
+            [0, 0, i32::MIN],
+        ] {
+            assert_eq!(
+                world
+                    .enqueue_weave(
+                        0,
+                        0,
+                        Weave {
+                            origin,
+                            radius: 1,
+                            density_delta: -1,
+                            decay: Fixed64::from_int(1),
+                        },
+                    )
+                    .unwrap_err(),
+                CommandError::BrushTooLarge
+            );
+        }
+        for origin in [
+            [i32::MAX - 1, 0, 0],
+            [i32::MIN + 1, 0, 0],
+            [0, 0, i32::MAX - 1],
+            [0, 0, i32::MIN + 1],
+        ] {
+            world
+                .enqueue_weave(
+                    0,
+                    0,
+                    Weave {
+                        origin,
+                        radius: 1,
+                        density_delta: -1,
+                        decay: Fixed64::from_int(1),
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn sphere_corner_lowers_the_cell_and_keeps_every_chunk() {
+        let mut world = DestructionWorld::new(8, 0);
+        let before = world.terrain().surface_y(33, 25);
+        let mut sphere = shape_at(BrushShape::Sphere, [31, 2, 31], 7, [1, 1, 1]);
+        sphere.strength = 7;
+        world.apply_brush_now(sphere).unwrap();
+        assert!(world.terrain().surface_y(33, 25) < before);
+        for chunk in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert!(world.terrain().is_loaded(chunk), "{chunk:?}");
+        }
+        let mut world = DestructionWorld::new(8, 0);
+        world
+            .apply_brush_now(shape_at(BrushShape::Box, [0, 0, 0], 1, [1, 1, 1]))
+            .unwrap();
+        assert!(world.terrain().surface_y(-1, -1) < 8);
+        assert!(world.terrain().surface_y(0, 0) < 8);
+        for chunk in [(-1, -1), (-1, 0), (0, -1), (0, 0)] {
+            assert!(world.terrain().is_loaded(chunk), "{chunk:?}");
+        }
+    }
+
     #[test]
     fn insertion_order_does_not_change_the_hash() {
         let mut a = DestructionWorld::new(1, 0);
@@ -1966,14 +2098,18 @@ mod tests {
                 .saturating_mul(axis(half[1]))
                 .saturating_mul(axis(half[2]))
         };
-        let accepted_half = [226u16, 0, 0];
+        let accepted_half = [15u16, 0, 0];
         let rejected_half = [227u16, 0, 0];
-        assert_eq!(swept(1, accepted_half), 4095);
+        assert_eq!(swept(1, [226, 0, 0]), 4095);
         assert_eq!(swept(1, rejected_half), 4113);
         assert!(swept(1, [30, 30, 30]) > budget::MAX_BRUSH_CELLS);
         let accepted = with_slot_brush(3, 1, accepted_half);
         let mut restored = DestructionWorld::restore(&accepted).unwrap();
         assert_eq!(restored.state_hash().len(), 32);
+        assert_eq!(
+            restore_err(&with_slot_brush(3, 1, [226, 0, 0])),
+            CommandError::BadSnapshot
+        );
         assert_eq!(
             restore_err(&with_slot_brush(3, 1, rejected_half)),
             CommandError::BadSnapshot
