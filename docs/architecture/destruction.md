@@ -10,7 +10,7 @@ integration_status: wired
 summary: "Greybox digs with a sphere Subtract brush on ColumnFns. FlatColumnBase keeps the destruction replay hash."
 owns: [astraweave-destruction]
 doc_version: "1.14"
-last_verified_commit: 00d09003c738c151c3d90e276103526072dced88
+last_verified_commit: fb7ae163647cefcf11db0da5265c90265a58ef31
 runtime_edges:
   - to: astraweave-core
     note: "The core replay test calls demolition_bytes."
@@ -27,7 +27,7 @@ runtime_edges:
 | **System name** | Deterministic destruction |
 | **Primary crates** | `astraweave-destruction` |
 | **Document version** | 1.14 |
-| **Last verified against commit** | `00d09003c738c151c3d90e276103526072dced88` |
+| **Last verified against commit** | `fb7ae163647cefcf11db0da5265c90265a58ef31` |
 | **Last verified date** | 2026-12-17 |
 | **Status** | Active. Headless showcase and the required replay case. The Aravath greybox binds integer columns through `ColumnFns` and digs with a sphere `Subtract` brush. `Greybox::step` calls `BridgeAgent::step` after the motor. `apply_brush_now` matches `enqueue` then `tick` when every brush for this tick has a slot, then loads the chunks the carve writes. `command_error` is cleared at the start of `tick` and at the start of `apply_brush_now`, before `validate`. It is `None` when `apply_brush_now` returns `Ok`, and when `validate` or a full log rejects that call. It is `NoChunkSlot` when that call does not apply a brush because it has no slot. When this brush, or a brush already pending for this tick, has no slot, the call returns an error before any load, log entry, notice, or tick advance, and pending commands stay pending. A full log returns an error the same way `enqueue` does: late join closes, the tick does not advance, and a command already due stays pending. A brush passed to `tick` that has no slot stays out of the log and the terrain, `command_error` is `NoChunkSlot`, and that tick still advances. A capsule load is the sphere of `radius` plus the box of `half_extents`. That load does not replace a slot whose columns have been edited. A validated brush spans at most two chunks on x and two on z, so at most four chunks. A checkpoint stores `persist_bytes` and `restore_dug` installs that world before the next dig. `persist_bytes` stores the post-tick state after the command log, and `restore` copies that state. A brush shape byte or op byte other than 1, 2, or 3 returns an error, the same check the slot decoder uses. `reload_logged_brushes` leaves chunks the saved state already loaded. A command log with no state section replays at most 300 ticks. A save written before that state section does not load when its demolition tick is above 300. The greybox installs that world only after `restore` returns. `FlatColumnBase` remains the terrain when no functions are bound, so the `destruction` replay hash is unchanged. The greybox golden is `b6a9d5a2c5da28a6` (#330). The earlier #329 value was `0a576578512f25d2`. |
 | **Owner notes** | Design: `docs/current/DESTRUCTION_DESIGN.md`. Survey: `docs/current/DESTRUCTION_ARCHAEOLOGY.md`. `Fixed64` lives in `astraweave-math` (PR #245). |
