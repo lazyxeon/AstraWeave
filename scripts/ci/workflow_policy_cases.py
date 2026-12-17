@@ -3106,15 +3106,43 @@ def assert_ci_checkouts_drop_credentials(text: str) -> None:
         raise AssertionError("persist-credentials: false count is not 14")
 
 
-# A path token, not a suffix of a longer name (`myscripts/` does not match).
-_CI_REPO_SCRIPT = re.compile(r"(?:^|[^\w./-])(?:\./)?scripts/")
+# `scripts/` as its own path segment. `/`, `$`, and `.` may precede it.
+# `myscripts/` does not match.
+_CI_REPO_SCRIPT = re.compile(r"(?:^|[^A-Za-z0-9_])scripts/")
+_CI_CHECKOUT_USES = "actions/checkout@" + _CI_ACTION_PINS["actions/checkout"][0]
+_CI_CHECKOUT_BLOCK_KEYS = frozenset({"path", "repository", "sparse-checkout"})
+
+
+def _ci_step_checks_out_this_repo(step: dict) -> bool:
+    """This repo, at the workspace root, unconditionally.
+
+    `uses` is exactly the pinned checkout. A prefix of that SHA does not
+    count. `if`, `path`, `repository`, and `sparse-checkout` do not count.
+    Other `with` keys (persist-credentials, fetch-depth, lfs) stay.
+    """
+    if step.get("if") is not None:
+        return False
+    if str(step.get("uses") or "") != _CI_CHECKOUT_USES:
+        return False
+    with_ = step.get("with")
+    if with_ is None:
+        return True
+    if not isinstance(with_, dict):
+        return False
+    for key in with_:
+        if str(key).lower() in _CI_CHECKOUT_BLOCK_KEYS:
+            return False
+    return True
 
 
 def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
-    """A run that names scripts/ must follow actions/checkout in that job.
+    """A run that contains a `scripts/` path segment must follow a checkout of this repo.
 
-    The credential count stays the same when a checkout step is only moved
-    below the script. GitHub still starts that step with an empty workspace.
+    The checkout is `_ci_step_checks_out_this_repo`: `uses` is exactly
+    `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`, the step has
+    no `if`, and `with` has no `path`, `repository`, or `sparse-checkout`.
+    The path segment matches after `/` or `$GITHUB_WORKSPACE/`, and inside
+    `.github/scripts/`. `myscripts/` does not match.
     """
     doc = _ci_load(text)
     for job_name, job in (doc.get("jobs") or {}).items():
@@ -3124,8 +3152,7 @@ def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
         for index, step in enumerate(job.get("steps") or [], 1):
             if not isinstance(step, dict):
                 continue
-            uses = str(step.get("uses") or "")
-            if uses.startswith("actions/checkout@"):
+            if _ci_step_checks_out_this_repo(step):
                 saw_checkout = True
             run = step.get("run")
             if isinstance(run, str) and _CI_REPO_SCRIPT.search(run) and not saw_checkout:
@@ -3213,23 +3240,30 @@ def ci_run_expression_hits(text: str) -> list[str]:
 
 
 def _ci_expression_env_names(doc: dict) -> set[str]:
-    """Step and job env names whose value contains ${{ . Workflow env is not included."""
+    """Workflow, job, and step env names whose value contains ${{ .
+
+    An `env:` value that is not a mapping is an error. A scalar expression
+    would bind names this scan cannot list.
+    """
     names: set[str] = set()
 
-    def take(env: object) -> None:
-        if not isinstance(env, dict):
+    def take(env: object, where: str) -> None:
+        if env is None:
             return
+        if not isinstance(env, dict):
+            raise AssertionError(f"{where} env is not a mapping")
         for key, value in env.items():
             if isinstance(value, str) and "${{" in value:
                 names.add(str(key))
 
-    for job in (doc.get("jobs") or {}).values():
+    take(doc.get("env"), "workflow")
+    for job_name, job in (doc.get("jobs") or {}).items():
         if not isinstance(job, dict):
             continue
-        take(job.get("env"))
-        for step in job.get("steps") or []:
+        take(job.get("env"), f"{job_name} job")
+        for index, step in enumerate(job.get("steps") or [], 1):
             if isinstance(step, dict):
-                take(step.get("env"))
+                take(step.get("env"), f"{job_name} step {index}")
     return names
 
 
@@ -3309,12 +3343,32 @@ def _ci_watched_occurrences(script: str, names: set[str]) -> list[tuple[int, int
     return found
 
 
+def _ci_span_inside(span: tuple[int, int], regions: set[tuple[int, int]] | list[tuple[int, int]]) -> bool:
+    start, end = span
+    return any(region_start <= start and end <= region_end for region_start, region_end in regions)
+
+
+def _ci_bare_name_occurrences(script: str, names: set[str]) -> list[tuple[int, int, str]]:
+    """Whole-word NAME that is not an assignment target (`NAME=`)."""
+    found: list[tuple[int, int, str]] = []
+    for name in names:
+        for match in re.finditer(
+            rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_=])",
+            script,
+        ):
+            found.append((match.start(), match.end(), name))
+    return found
+
+
 def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
-    """Expansions of watched names outside the two allowlisted forms.
+    """Watched names outside the two allowlisted forms.
 
     name="$WATCHED" and name="${WATCHED}" are allowed, and the target becomes
     watched for the rest of this script. [ "$WATCHED" = ... ] and
-    [ "$WATCHED" != ... ] are allowed when the expansion is the whole left operand.
+    [ "$WATCHED" != ... ] are allowed when that expansion is the whole left
+    operand. Any other whole-word occurrence fails, including `printenv
+    WATCHED`, `os.environ["WATCHED"]`, and a name inside `${...}`. An
+    expansion written `$WATCHED` or `${WATCHED}` is that same rule.
     """
     watched = set(names)
     edges = _ci_assignment_edges(script)
@@ -3327,20 +3381,33 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
                 changed = True
     allowed = {span for _target, source, span in edges if source in watched}
     allowed |= _ci_test_spans(script, watched)
+    expansions = _ci_watched_occurrences(script, watched)
+    expansion_spans = [(start, end) for start, end, _name in expansions]
     violations: list[str] = []
-    for start, end, name in _ci_watched_occurrences(script, watched):
+    for start, end, name in expansions:
         if (start, end) not in allowed:
             violations.append(name)
+    for start, end, name in _ci_bare_name_occurrences(script, watched):
+        if _ci_span_inside((start, end), expansion_spans):
+            continue
+        if _ci_span_inside((start, end), allowed):
+            continue
+        violations.append(name)
     return violations
 
 
-def _ci_bare_segments(script: str) -> list[str]:
-    """Split on command separators outside quotes. '(' starts a nested command."""
-    parts: list[str] = []
+def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
+    """Split on command separators outside quotes. '(' starts a nested command.
+
+    The bool is true when this segment follows `|`, so the command reads the
+    previous command's stdout.
+    """
+    parts: list[tuple[str, bool]] = []
     buf: list[str] = []
     state = "bare"
     index = 0
     length = len(script)
+    after_pipe = False
     while index < length:
         ch = script[index]
         if state == "single":
@@ -3375,13 +3442,14 @@ def _ci_bare_segments(script: str) -> list[str]:
             index += 2
             continue
         if ch in "\n;&|(":
-            parts.append("".join(buf))
+            parts.append(("".join(buf), after_pipe))
             buf = []
+            after_pipe = ch == "|"
             index += 1
             continue
         buf.append(ch)
         index += 1
-    parts.append("".join(buf))
+    parts.append(("".join(buf), after_pipe))
     return parts
 
 
@@ -3436,44 +3504,201 @@ _CI_KEYWORDS = frozenset(
 )
 
 
-def ci_reparse_bans(script: str) -> list[str]:
-    """Command-word eval, and bash/sh/dash/zsh invoked with a -c option.
+_CI_WRAPPERS = frozenset(
+    {"command", "builtin", "exec", "env", "xargs", "nice", "timeout", "sudo"}
+)
+_CI_NAMEREF = frozenset({"declare", "local", "typeset"})
+_CI_OPTION_TAKES_ARG = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "xargs": frozenset(
+        {
+            "-I",
+            "-i",
+            "-n",
+            "-P",
+            "-L",
+            "-s",
+            "-a",
+            "-E",
+            "--max-args",
+            "--max-procs",
+            "--max-lines",
+            "--max-chars",
+            "--arg-file",
+            "--eof",
+            "--replace",
+        }
+    ),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "sudo": frozenset(
+        {
+            "-u",
+            "-g",
+            "-p",
+            "-C",
+            "-D",
+            "-h",
+            "-T",
+            "--user",
+            "--group",
+            "--prompt",
+            "--close-from",
+            "--chdir",
+            "--host",
+        }
+    ),
+    "command": frozenset(),
+    "builtin": frozenset(),
+    "exec": frozenset(),
+}
 
-    Combined short flags (-lc, -ec) count. A long option may precede -c
-    (bash --posix -c). --command counts as -c. Assignments and shell keywords
-    before the command word are skipped.
+
+def _ci_literal_command(word: str) -> bool:
+    return not any(ch in word for ch in "$`\\")
+
+
+def _ci_basename(word: str) -> str:
+    return word.rsplit("/", 1)[-1]
+
+
+def _ci_skip_options(words: list[str], index: int, takes_arg: frozenset[str]) -> int:
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return index + 1
+        if not word.startswith("-"):
+            return index
+        if word in takes_arg:
+            index += 2
+            continue
+        index += 1
+    return index
+
+
+def _ci_command_index(words: list[str], index: int) -> int | None:
+    """Index of the command word after keywords, assignments, and wrappers."""
+    assign = re.compile(rf"{_CI_NAME}=.*")
+    while index < len(words) and (
+        words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
+    ):
+        index += 1
+    while index < len(words):
+        raw = words[index]
+        if not _ci_literal_command(raw):
+            return index
+        base = _ci_basename(raw)
+        if base not in _CI_WRAPPERS:
+            return index
+        index = _ci_skip_options(words, index + 1, _CI_OPTION_TAKES_ARG[base])
+        if base == "env":
+            while index < len(words) and assign.fullmatch(words[index]):
+                index += 1
+        elif base == "timeout" and index < len(words) and not words[index].startswith("-"):
+            index += 1
+    return None
+
+
+def _ci_nameref(words: list[str]) -> bool:
+    for word in words:
+        if word == "--":
+            break
+        if word in ("-n", "--nameref"):
+            return True
+        if word.startswith("-") and not word.startswith("--") and "n" in word[1:]:
+            return True
+        if not word.startswith("-"):
+            break
+    return False
+
+
+def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
+    """Flags among {c, s}, and the script operand when one is present.
+
+    `<<<` and other redirections are not a script operand.
+    """
+    flags: set[str] = set()
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            index += 1
+            break
+        if word in ("-c", "--command"):
+            flags.add("c")
+            index += 1
+            continue
+        if word == "-s":
+            flags.add("s")
+            index += 1
+            continue
+        if word.startswith("--"):
+            index += 1
+            continue
+        if word.startswith("-"):
+            if "c" in word[1:]:
+                flags.add("c")
+            if "s" in word[1:]:
+                flags.add("s")
+            index += 1
+            continue
+        break
+    operand = None
+    if index < len(words):
+        word = words[index]
+        if word != "<<<" and not word.startswith("<<<") and not word.startswith("<"):
+            operand = word
+    return flags, operand
+
+
+def ci_reparse_bans(script: str) -> list[str]:
+    """Ban re-parse and nameref forms in a ci.yml run script.
+
+    A command word is the first word after assignments, shell keywords, and
+    the wrappers `command`, `builtin`, `exec`, `env`, `xargs`, `nice`,
+    `timeout`, and `sudo` (their options, `env` assignments, and `timeout`'s
+    duration are skipped). The word's basename is what is matched.
+
+    Banned:
+    - a command word that is not literal (`$`, backtick, or backslash),
+      including `"$SHELL"` and `b\\ash`
+    - `eval`
+    - `bash`, `sh`, `dash`, or `zsh` with `-c`, `--command`, or a combined
+      short flag that contains `c`, including when a long option precedes it
+    - those shells with `-s`
+    - those shells with no script operand when the segment follows `|` or
+      contains `<<<` (`env | bash`, `bash <<< text`)
+    - the text `${!`
+    - `declare`, `local`, or `typeset` with `-n` or `--nameref`
+
+    `bash scripts/ci/...` with a script operand and no `-c` or `-s` is not
+    banned.
     """
     hits: list[str] = []
-    assign = re.compile(rf"{_CI_NAME}=.*")
-    for segment in _ci_bare_segments(script):
+    if "${!" in script:
+        hits.append("${!")
+    for segment, after_pipe in _ci_bare_segments(script):
         words = _ci_words(segment)
-        index = 0
-        while index < len(words) and (
-            words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
-        ):
-            index += 1
-        if index >= len(words):
+        command_at = _ci_command_index(words, 0)
+        if command_at is None:
             continue
-        word = words[index]
-        if word == "eval":
+        raw = words[command_at]
+        if not _ci_literal_command(raw):
+            hits.append("non-literal")
+            continue
+        base = _ci_basename(raw)
+        if base in _CI_NAMEREF and _ci_nameref(words[command_at + 1 :]):
+            hits.append(f"{base} -n")
+            continue
+        if base == "eval":
             hits.append("eval")
             continue
-        if word not in _CI_SHELLS:
+        if base not in _CI_SHELLS:
             continue
-        for option in words[index + 1 :]:
-            if option == "--":
-                break
-            if option in ("-c", "--command"):
-                hits.append(word)
-                break
-            if option.startswith("--"):
-                continue
-            if option.startswith("-") and "c" in option[1:]:
-                hits.append(word)
-                break
-            if option.startswith("-"):
-                continue
-            break
+        flags, operand = _ci_shell_invocation(words[command_at + 1 :])
+        here = "<<<" in segment
+        if "c" in flags or "s" in flags or ((after_pipe or here) and operand is None):
+            hits.append(base)
     return hits
 
 
@@ -3498,6 +3723,49 @@ def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
         bare = ci_watched_use_violations(body, watched)
         if bare:
             raise AssertionError(f"{where} expands a watched name: {', '.join(bare)}")
+    assert_ci_crate_select_status(text)
+
+
+_CI_CRATE_SELECT = re.compile(
+    r"(?m)^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)=0\n"
+    r"\1bash scripts/ci/crate_is_selected\.sh ([A-Za-z0-9_-]+) \|\| \2=\$\?\n"
+    r"\1if \[ \"\$\2\" -eq 0 \]; then\n"
+    r"(?:.*\n)*?"
+    r"\1elif \[ \"\$\2\" -eq 1 \]; then\n"
+    r"(?:.*\n)*?"
+    r"\1else\n"
+    r"\1  echo \"crate_is_selected\.sh failed: \$\2\" >&2\n"
+    r"\1  exit \"\$\2\"\n"
+    r"\1fi\n"
+)
+
+
+def assert_ci_crate_select_status(text: str) -> None:
+    """crate_is_selected.sh: 0 runs, 1 skips, any other status fails the step.
+
+    Each call is `var=0`, then `bash scripts/ci/crate_is_selected.sh CRATE || var=$?`,
+    then `if [ "$var" -eq 0 ]`, `elif [ "$var" -eq 1 ]`, and `else` exits `$var`.
+    `if bash scripts/ci/crate_is_selected.sh` is rejected: under `if`, every
+    non-zero status, including a missing helper, takes the not-selected branch.
+    """
+    doc = _ci_load(text)
+    calls = 0
+    matched = 0
+    for where, body in _ci_run_scripts(doc):
+        if "if bash scripts/ci/crate_is_selected.sh" in body:
+            raise AssertionError(
+                f"{where} treats every non-zero crate_is_selected status as not selected"
+            )
+        found = len(re.findall(r"bash scripts/ci/crate_is_selected\.sh ", body))
+        forms = len(_CI_CRATE_SELECT.findall(body))
+        if found != forms:
+            raise AssertionError(
+                f"{where} crate_is_selected calls {found}, status branches {forms}"
+            )
+        calls += found
+        matched += forms
+    if calls != 5 or matched != 5:
+        raise AssertionError(f"crate_is_selected calls: {calls}, expected 5")
 
 
 
@@ -4672,6 +4940,75 @@ class WorkflowPolicyTest(unittest.TestCase):
         assert_ci_action_pins(moved)
         with self.assertRaises(AssertionError):
             assert_ci_repo_scripts_follow_checkout(moved)
+        archive = (
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n"
+        )
+        self.assertEqual(text.count(archive), 1)
+        decoys = [
+            archive.replace(
+                "      - name: Checkout\n",
+                "      - name: Checkout\n        if: false\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          path: elsewhere\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          repository: octocat/Hello-World\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          sparse-checkout: .github\n",
+                1,
+            ),
+            archive.replace(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1extra # v7.0.1",
+                1,
+            ),
+        ]
+        for decoy in decoys:
+            mutant_checkout = text.replace(archive, decoy, 1)
+            self.assertNotEqual(mutant_checkout, text)
+            with self.assertRaises(AssertionError):
+                assert_ci_repo_scripts_follow_checkout(mutant_checkout)
+        prefixed = text.replace(
+            "bash scripts/ci/log-check-inputs.sh pr-rust",
+            'bash "$GITHUB_WORKSPACE/scripts/ci/log-check-inputs.sh" pr-rust',
+            1,
+        )
+        self.assertNotEqual(prefixed, text)
+        assert_ci_repo_scripts_follow_checkout(prefixed)
+        dot_github = text.replace(
+            "bash scripts/ci/log-check-inputs.sh windows-full",
+            "bash .github/scripts/cache-config.sh",
+            1,
+        )
+        self.assertNotEqual(dot_github, text)
+        assert_ci_repo_scripts_follow_checkout(dot_github)
+        for rewritten in (
+            moved.replace(
+                "bash scripts/ci/log-check-inputs.sh pr-rust",
+                'bash "$GITHUB_WORKSPACE/scripts/ci/log-check-inputs.sh" pr-rust',
+                1,
+            ),
+            moved.replace(
+                "bash scripts/ci/log-check-inputs.sh pr-rust",
+                "bash .github/scripts/cache-config.sh",
+                1,
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                assert_ci_repo_scripts_follow_checkout(rewritten)
 
     def test_ci_yml_permissions_stay_contents_read(self) -> None:
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
@@ -4782,6 +5119,30 @@ class WorkflowPolicyTest(unittest.TestCase):
             'echo ${x+$EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'echo ${x:-$EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'printenv EVENT_NAME\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'n=EVENT_NAME; echo "${!n}"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'declare -n x=EVENT_NAME\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'python3 -c \'import os; os.environ["EVENT_NAME"]\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'source /dev/stdin <<< "$(printenv EVENT_NAME)"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${!n}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'declare -n x=y\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'local -n x=y\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'typeset -n x=y\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'command eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'builtin eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'exec bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'xargs bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'xargs -I {} bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            '/bin/bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            '"$SHELL" -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'b\\ash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env | bash\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo x | bash -s\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash <<< true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'nice bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'timeout 1 bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'sudo bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
         ]
         for bare in nested:
             unquoted = text.replace(
@@ -4862,6 +5223,47 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertEqual(moved.count("${{"), text.count("${{"))
             with self.assertRaises(AssertionError):
                 assert_ci_run_blocks_have_no_expressions(moved)
+        workflow_env = text.replace(token, "name: Test full (matrix.os)", 1).replace(
+            "  CARGO_TERM_COLOR: always\n",
+            "  CARGO_TERM_COLOR: always\n"
+            "  PR_TITLE: ${{ github.event.pull_request.title }}\n",
+            1,
+        ).replace(
+            'if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo $PR_TITLE\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            1,
+        )
+        self.assertEqual(workflow_env.count("${{"), text.count("${{"))
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(workflow_env)
+        scalar_env = text.replace(
+            "        env:\n          EVENT_NAME: ${{ github.event_name }}\n",
+            "        env: ${{ fromJSON(github.event.pull_request.body) }}\n",
+            1,
+        )
+        self.assertNotIn("EVENT_NAME:", scalar_env)
+        self.assertEqual(scalar_env.count("${{"), text.count("${{"))
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(scalar_env)
+        loose = text.replace(
+            "          net=0\n"
+            "          bash scripts/ci/crate_is_selected.sh aw-net-client || net=$?\n"
+            '          if [ "$net" -eq 0 ]; then\n',
+            "          if bash scripts/ci/crate_is_selected.sh aw-net-client; then\n",
+            1,
+        )
+        self.assertNotEqual(loose, text)
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(loose)
+        skipped = text.replace(
+            '            echo "crate_is_selected.sh failed: $net" >&2\n'
+            '            exit "$net"\n',
+            '            echo "not selected"\n',
+            1,
+        )
+        self.assertNotEqual(skipped, text)
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(skipped)
         selected = ROOT / "scripts" / "ci" / "crate_is_selected.sh"
         env = os.environ.copy()
         env["AW_CI_FULL"] = "false"
@@ -4882,6 +5284,18 @@ class WorkflowPolicyTest(unittest.TestCase):
                 ["bash", str(selected), "astraweave-embeddings"], env=env
             ).returncode,
             0,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected)], env=env, stderr=subprocess.DEVNULL
+            ).returncode,
+            2,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected), ""], env=env, stderr=subprocess.DEVNULL
+            ).returncode,
+            2,
         )
         logged = subprocess.run(
             ["bash", str(ROOT / "scripts" / "ci" / "log-check-inputs.sh"), "pr-rust"],

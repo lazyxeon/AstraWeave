@@ -312,7 +312,7 @@ Dialogue path: DialoguePlayer::speak_current(dlg, st)  (dialogue_runtime.rs:33-1
 ### Decision: rodio as the runtime audio backend
 - **Date:** Pre-`a2474c5b7` (no recovered commit boundary)
 - **Status:** Accepted
-- **Context:** `Cargo.toml:195` pins `rodio = "0.17"` at the workspace level. Direct dep of `astraweave-audio`. No alternative audio crate (kira, cpal-direct, oddio, etc.) appears in `Cargo.lock`.
+- **Context:** `Cargo.toml:219` pins `rodio = "0.17"` at the workspace level. Direct dep of `astraweave-audio`. No alternative audio crate (kira, cpal-direct, oddio, etc.) appears in `Cargo.lock`.
 - **Decision:** Use rodio 0.17.3 as sole audio runtime.
 - **Alternatives considered:** [Reasoning not recovered from available sources]
 - **Consequences:**
@@ -421,8 +421,8 @@ Dialogue path: DialoguePlayer::speak_current(dlg, st)  (dialogue_runtime.rs:33-1
 
 ## 10. Testing & Validation
 
-- **Unit tests:** Inline `#[cfg(test)] mod tests` blocks inside each source file. ~80 tests in `engine.rs` (lines 484-1885), ~25 in `dialogue_runtime.rs` (lines 109-834), ~10 in `voice.rs` (lines 95-241).
-- **Integration tests:** 14 files under `astraweave-audio/tests/` totaling ~7,063 LoC:
+- **Unit tests:** Inline `#[cfg(test)] mod tests` blocks inside each source file. 83 tests in `engine.rs` (`mod tests` at `:725`; the file ends at `:2159`), 19 in `dialogue_runtime.rs` (`mod tests` at `:122`; the file ends at `:846`), and 8 in `voice.rs` (`mod tests` at `:96`; the file ends at `:241`).
+- **Integration tests:** 15 files under `astraweave-audio/tests/` totaling 7,326 lines:
   - `audio_engine_tests.rs`, `integration_tests.rs` (workflows; some `#[ignore]`-gated on fixtures)
   - `behavioral_correctness_tests.rs`, `dialogue_and_voice_tests.rs`, `dialogue_file_tests.rs`
   - `edge_case_tests.rs`, `advanced_edge_cases.rs`, `error_handling_tests.rs`
@@ -431,7 +431,7 @@ Dialogue path: DialoguePlayer::speak_current(dlg, st)  (dialogue_runtime.rs:33-1
   - `test_asset_generator.rs`, `generate_fixtures.rs` (asset-prep harness, not test runners)
 - **Test isolation:** Several test files use `#[serial]` from `serial_test` 3.x (Cargo.toml:28; observed in `dialogue_file_tests.rs`, `file_based_audio_tests.rs`, `test_asset_generator.rs`, `advanced_edge_cases.rs`) because all tests share the global OS default audio device — parallel tests would contend.
 - **Mutation testing:** Dedicated `src/mutation_tests.rs` (2008 lines, all `#[cfg(test)]`) plus `tests/mutation_resistant_comprehensive_tests.rs` (569 lines). Targets cargo-mutants survivor classes — boundary conditions, operator substitutions, return-value mutations on test accessors. See invariants 1–10 above for individual covered properties.
-- **Miri validation:** Confirmed not present in `.github/workflows/miri.yml` (workspace grep `grep -l astraweave-audio .github/workflows/miri.yml` returns no match as of `a2474c5b7`). `#![forbid(unsafe_code)]` (`lib.rs:1`) leaves nothing for Miri to validate at the crate boundary; any UB would live in rodio/cpal. Similarly absent from `kani.yml`, `mutation-testing.yml`, `coverage.yml`; present in `ci.yml` only (lines 176, 292, 314).
+- **Miri validation:** Confirmed not present in `.github/workflows/miri.yml` (workspace grep `grep -l astraweave-audio .github/workflows/miri.yml` returns no match as of `a2474c5b7`). `#![forbid(unsafe_code)]` (`lib.rs:1`) leaves nothing for Miri to validate at the crate boundary; any UB would live in rodio/cpal. Similarly absent from `kani.yml`, `mutation-testing.yml`, `coverage.yml`. `ci.yml` builds the `aw_audio_probe` bin at `.github/workflows/ci.yml:201`, `:618`, and `:735`. The release build names `-p astraweave-audio` at `.github/workflows/release.yml:62`.
 - **Benchmarks:** `benches/audio_benchmarks.rs` — criterion 0.5 (323 lines). Includes inline `[CORRECTNESS FAILURE]`-prefixed assertions in the bench loops (lines 5-15 header, lines 17-67 validators) so benchmark runs double as smoke tests.
 - **Manual validation:** Audible — `examples/audio_spatial_demo`, `examples/dialogue_voice_demo`, `examples/dialogue_audio_cli`, `examples/npc_town_demo` all surface audio interactively.
 
@@ -457,7 +457,7 @@ Dialogue path: DialoguePlayer::speak_current(dlg, st)  (dialogue_runtime.rs:33-1
 
 - **`examples/veilweaver_demo` dependency on `astraweave-audio`** is declared in Cargo.toml but unused in `src/`. `git log --all -S "astraweave_audio" -- examples/veilweaver_demo` (2026-05-12) returns **zero** matching commits — confirming the import was never written, the dependency was added pre-emptively (commit `d6f114681` "veilweaver verticle slice second commit" added it, but `astraweave_audio` was never `use`d in the demo's source). Stale residue, or planned wiring that never landed? Andrew's call.
 
-- **Parked scripting↔audio integration:** `astraweave-scripting/src/lib.rs:536-547` carries a TODO comment block titled `TODO(scripting-audio-integration)` that lays out a sequence (add dep, create `AudioEngineResource` wrapper, `world.get_resource_mut::<AudioEngineResource>()`, call `play_sfx_file`/`play_sfx_3d_file`). The comment claims "Add astraweave-audio to Cargo.toml dependencies (already added)" but workspace grep confirms `astraweave-scripting/Cargo.toml` does **not** depend on `astraweave-audio` as of `a2474c5b7`, and no `AudioEngineResource` type exists in the codebase. Resolution depends on the Send/Sync question above — wrapping AudioEngine in any ECS Resource shape requires Send + Sync, which the current rodio/cpal stack precludes. Andrew's call.
+- **Parked scripting↔audio integration:** `astraweave-scripting/src/lib.rs:525-536` carries a TODO comment block titled `TODO(scripting-audio-integration)` that lays out a sequence (add dep, create `AudioEngineResource` wrapper, `world.get_resource_mut::<AudioEngineResource>()`, call `play_sfx_file`/`play_sfx_3d_file`). The comment claims "Add astraweave-audio to Cargo.toml dependencies (already added)" but workspace grep confirms `astraweave-scripting/Cargo.toml` does **not** depend on `astraweave-audio` as of `a2474c5b7`, and no `AudioEngineResource` type exists in the codebase. Resolution depends on the Send/Sync question above — wrapping AudioEngine in any ECS Resource shape requires Send + Sync, which the current rodio/cpal stack precludes. Andrew's call.
 
 - **`EmitterId` allocator-less design:** `EmitterId` is `u64` (`engine.rs:9`) with no allocator and no "no-emitter" sentinel. Two callers picking the same value silently share a `SpatialSink` and overwrite each other's positions (see §6 trap). Current callers in production code: editor uses `rand::random::<u64>()` (`audio_bridge.rs:192`) — high-entropy, collision-unlikely; NPC runtime uses hardcoded `10` for guards (`runtime.rs:49`); demos use small integers 1, 42, 100, 101, 102, etc. (`examples/audio_spatial_demo/src/main.rs:119-148`, `examples/npc_town_demo`). There is no documented coordination scheme. Is the design intent "any caller picks any u64, collisions are caller responsibility", "use entity ID as emitter ID", or "the engine should manage allocation"? No code, doc, or comment provides guidance. Andrew's call.
 
