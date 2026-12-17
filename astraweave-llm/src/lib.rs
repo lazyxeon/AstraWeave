@@ -3044,24 +3044,33 @@ mod tests {
     /// so does `b'\x7b'`. A `"` inside `'"'` or `b'"'` does not start a
     /// string. A lifetime or a label (`'a`, `'static`, `'outer:`) is not a
     /// character literal and is left in place. After that mask, the checker
-    /// blanks the brace-matched body of a `#[cfg(test)] mod tests` when
-    /// only whitespace, `pub`, or `pub(crate)` separates that attribute
-    /// from `mod`, and keeps scanning. An earlier test module does not hide
-    /// a later textual item in this file, and a `mod tests` inside a
-    /// string, a comment, or one of those literals does not either. One hit
-    /// is the keyword `struct` or `fn`, then a separator run, then an
-    /// optional `r#`, then the name `ReadWait` or `next_read_wait`. The run
-    /// may mix newlines, every character for which `char::is_whitespace` is
-    /// true (including U+0085, U+2028, and U+2029), U+200E, U+200F, line
-    /// comments, and block comments, including multi-line and nested ones.
-    /// `pub` and `pub(crate)` count when they precede that keyword.
-    /// `struct r#ReadWait` and `fn r#next_read_wait` are those hits, with or
-    /// without that prefix, including when the separator puts the name on a
-    /// later line. The checker requires exactly one such textual hit in
-    /// this file for each name. The line immediately above the keyword is
-    /// read after comments are masked, from the source with those bodies
-    /// blanked, and it has to be `#[cfg(feature = "ollama")]`. A block
-    /// comment that contains that attribute is not the gate.
+    /// blanks the brace-matched body of `mod tests` or `mod r#tests` when
+    /// `#[cfg(test)]` or `#[cfg(all(test))]` applies to that module, and
+    /// keeps scanning. Rust whitespace, other outer attributes, and one
+    /// visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(self)`, or
+    /// `pub(in path)`) may sit between that cfg and `mod`. A real item in
+    /// between does not, and that module stays in the scan. An earlier test
+    /// module does not hide a later textual item in this file, and a
+    /// `mod tests` inside a string, a comment, or one of those literals
+    /// does not either. One hit is the keyword `struct` or `fn`, then a
+    /// separator run, then an optional `r#`, then the name `ReadWait` or
+    /// `next_read_wait`. The run may mix newlines, every character for
+    /// which `char::is_whitespace` is true (including U+0085, U+2028, and
+    /// U+2029), U+200E, U+200F, line comments, and block comments, including
+    /// multi-line and nested ones. `pub` and `pub(crate)` count when they
+    /// precede that keyword. `struct r#ReadWait` and `fn r#next_read_wait`
+    /// are those hits, with or without that prefix, including when the
+    /// separator puts the name on a later line. The checker requires
+    /// exactly one such textual hit in this file for each name. The gate
+    /// is the outer attribute `#[cfg(feature = "ollama")]` on that item.
+    /// Rust whitespace, comments, and a visibility may sit between the
+    /// attribute and the keyword, including on the keyword's line. An
+    /// earlier item takes the attribute, so the hit is then ungated.
+    /// Comments and strings are skipped while that attribute is read:
+    /// ordinary strings, raw strings (`r"..."` and `r#"..."#` with any hash
+    /// count), byte strings, and byte raw strings, including multi-line
+    /// ones. Gate text that sits only inside one of those is not the gate.
+    /// The quotes inside the real attribute stay.
     ///
     /// A macro-generated item (`struct $name` invoked with `ReadWait`) is
     /// in this file but is not counted by this literal-text check. The text
@@ -3486,15 +3495,106 @@ mod tests {
         assert!(err.contains("missing the ollama cfg"), "{err}");
     }
 
+    /// Kills a gate check that reads the trimmed line above the keyword.
+    /// The attribute on that line binds to the earlier item, so the struct
+    /// is ungated. The char-const form puts `';'` on the struct's line.
+    #[test]
+    fn ollama_gate_rejects_an_earlier_item_on_the_struct_line() {
+        for tail in [
+            "#[cfg(feature = \"ollama\")]\nconst _: () = (); pub struct ReadWait {\n",
+            "#[cfg(feature = \"ollama\")]\nconst C: char = ';'; pub struct ReadWait {\n",
+        ] {
+            let src = format!("{tail}#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n");
+            let prod = source_outside_test_modules(&src);
+            let err =
+                ollama_gate_error(&prod, "struct ReadWait").expect("earlier item kept the gate");
+            assert!(err.contains("missing the ollama cfg"), "{err}");
+        }
+    }
+
+    /// The gate may share the keyword's line. `pub` sits between the
+    /// attribute and the keyword. A mark between them is Rust whitespace.
+    #[test]
+    fn ollama_gate_accepts_a_gate_on_the_items_line() {
+        let src = "#[cfg(feature = \"ollama\")] pub struct ReadWait {\n#[cfg(feature = \"ollama\")] pub fn next_read_wait(\n";
+        let prod = source_outside_test_modules(src);
+        assert_eq!(ollama_gate_error(&prod, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(&prod, "fn next_read_wait"), None);
+        let marked = "#[cfg(feature = \"ollama\")]\u{200e}struct ReadWait {\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n";
+        let prod = source_outside_test_modules(marked);
+        assert_eq!(ollama_gate_error(&prod, "struct ReadWait"), None);
+    }
+
+    /// Kills a gate check that reads string contents. The raw forms put the
+    /// gate text on the line above the struct and close the string on the
+    /// struct's line. An ordinary string cannot hold a raw quote, so its
+    /// gate is escaped. A raw string needs a hash to hold one.
+    #[test]
+    fn ollama_gate_rejects_a_gate_inside_a_string() {
+        for tail in [
+            "const S: &str = r#\"\n#[cfg(feature = \"ollama\")]\n\"#; pub struct ReadWait {\n",
+            "const S: &str = r##\"\n#[cfg(feature = \"ollama\")]\n\"##; pub struct ReadWait {\n",
+            "const S: &[u8] = br#\"\n#[cfg(feature = \"ollama\")]\n\"#; pub struct ReadWait {\n",
+            "const S: &str = r\"\nollama\n\"; pub struct ReadWait {\n",
+            "const S: &str = \"\n#[cfg(feature = \\\"ollama\\\")]\n\"; pub struct ReadWait {\n",
+            "const S: &[u8] = b\"\n#[cfg(feature = \\\"ollama\\\")]\n\"; pub struct ReadWait {\n",
+        ] {
+            let src = format!("{tail}#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n");
+            let prod = source_outside_test_modules(&src);
+            let err =
+                ollama_gate_error(&prod, "struct ReadWait").expect("string gate was accepted");
+            assert!(err.contains("missing the ollama cfg"), "{tail} {err}");
+        }
+    }
+
     /// Kills a blank that treats `#[cfg(test)]` as applying to `mod tests`
-    /// when another item or attribute sits between them. The item form is
-    /// compiled, so the struct inside it is a second hit.
+    /// when another item sits between them. That module is compiled, so
+    /// the struct inside it is a second hit.
     #[test]
     fn ollama_gate_keeps_a_struct_when_cfg_test_does_not_apply() {
         let item = "#[cfg(test)]\nstruct Foo; mod tests {\npub struct ReadWait {\n}\n}\n";
         assert_second_struct(&read_wait_fixture(item));
-        let attr = "#[cfg(test)]\n#[allow(dead_code)] mod tests {\npub struct ReadWait {\n}\n}\n";
-        assert_second_struct(&read_wait_fixture(attr));
+    }
+
+    /// Outer attributes stack. `#[cfg(test)]` then `#[allow(dead_code)]`
+    /// still applies to `mod tests`, so the struct inside is not a hit.
+    #[test]
+    fn ollama_gate_blanks_a_stacked_test_attribute() {
+        let src = read_wait_fixture(
+            "#[cfg(test)]\n#[allow(dead_code)] mod tests {\npub struct ReadWait {\n}\n}\n",
+        );
+        let prod = source_outside_test_modules(&src);
+        assert_eq!(
+            ollama_gate_error(&prod, "struct ReadWait"),
+            None,
+            "stacked attribute was scanned"
+        );
+    }
+
+    /// These modules are test-only: `pub(super)`, `pub(in crate)`,
+    /// `#[cfg(all(test))]`, `mod r#tests`, and a Rust whitespace mark
+    /// between the tokens.
+    #[test]
+    fn ollama_gate_blanks_a_test_module_variant() {
+        let forms = [
+            "#[cfg(test)]\npub(super) mod tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(test)]\npub(self) mod tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(test)]\npub(in crate) mod tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(test)]\npub(\nin\ncrate\n) mod tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(all(test))]\nmod tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(all(\n test\n))]\nmod tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(test)]\nmod r#tests {\npub struct ReadWait {\n}\n}\n",
+            "#[cfg(test)]\u{200e}mod\u{200e}tests {\npub struct ReadWait {\n}\n}\n",
+        ];
+        for form in forms {
+            let src = read_wait_fixture(form);
+            let prod = source_outside_test_modules(&src);
+            assert_eq!(
+                ollama_gate_error(&prod, "struct ReadWait"),
+                None,
+                "test module was scanned: {form:?}"
+            );
+        }
     }
 
     /// `pub` and `pub(crate)` still leave `#[cfg(test)]` on `mod tests`, so
@@ -3630,9 +3730,12 @@ mod tests {
         )
     }
 
-    /// `src` with each `#[cfg(test)] mod tests` body blanked when only
-    /// whitespace, `pub`, or `pub(crate)` separates that attribute from
-    /// `mod`. The bodies are located after comments, strings, and character
+    /// `src` with each `mod tests` or `mod r#tests` body blanked when
+    /// `#[cfg(test)]` or `#[cfg(all(test))]` applies to that module. Rust
+    /// whitespace, other outer attributes, and one visibility (`pub`,
+    /// `pub(crate)`, `pub(super)`, `pub(self)`, or `pub(in path)`) may sit
+    /// between that cfg and `mod`. A real item in between does not. The
+    /// bodies are located after comments, strings, and character
     /// and byte literals are masked, then blanked in `src`. Newlines stay,
     /// so a later textual item in `src` keeps its line. An unclosed body is
     /// blanked through the end of `src`. A macro-generated item (`struct
@@ -3660,20 +3763,19 @@ mod tests {
         }
     }
 
-    /// End index of a `#[cfg(test)] mod tests` body that starts at `at`
-    /// (`mod`). `tests_x` is not that name. An unclosed body runs to the
-    /// end of `src`.
+    /// End index of a `#[cfg(test)]` or `#[cfg(all(test))]` `mod tests` body
+    /// that starts at `at` (`mod`). The name may be `r#tests`. `tests_x` is
+    /// not that name. An unclosed body runs to the end of `src`.
     fn cfg_test_mod_tests_body(src: &str, at: usize) -> Option<usize> {
-        let bytes = src.as_bytes();
         if !src[at..].starts_with("mod") || !item_boundary(src, at, 3) {
             return None;
         }
-        let mut i = at + 3;
-        if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        let mut i = skip_rust_ws(src, at + 3);
+        if i == at + 3 {
             return None;
         }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        if src[i..].starts_with("r#") {
+            i += 2;
         }
         if !src[i..].starts_with("tests") || !item_boundary(src, i, 5) {
             return None;
@@ -3690,8 +3792,20 @@ mod tests {
     fn module_body_end(src: &str, from: usize) -> Option<usize> {
         let bytes = src.as_bytes();
         let mut i = from;
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || ident_byte(bytes[i])) {
-            i += 1;
+        loop {
+            if i >= bytes.len() {
+                return None;
+            }
+            let ch = src[i..].chars().next()?;
+            if rust_whitespace(ch) {
+                i += ch.len_utf8();
+                continue;
+            }
+            if ident_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            break;
         }
         if bytes.get(i) != Some(&b'{') {
             return None;
@@ -3721,69 +3835,41 @@ mod tests {
         before_ok && after_ok
     }
 
-    /// `#[cfg(test)]` applies to the `mod` at `mod_at` when only whitespace,
-    /// `pub`, or `pub(crate)` separates the attribute from `mod`. Another
-    /// item or attribute in between means this `mod` is not that test module.
+    /// `#[cfg(test)]` or `#[cfg(all(test))]` applies to the `mod` at `mod_at`
+    /// when only Rust whitespace, outer attributes, and one visibility
+    /// separate that cfg from `mod`. A real item in between means this
+    /// `mod` is not that test module. Outer attributes stack, so another
+    /// attribute between the cfg and `mod` does not.
     fn cfg_test_introduces(src: &str, mod_at: usize) -> bool {
-        let bytes = src.as_bytes();
-        let mut i = skip_ascii_ws_back(src, mod_at);
-        i = strip_test_vis(src, i);
-        i = skip_ascii_ws_back(src, i);
-        if !src[..i].ends_with("#[cfg(test)]") {
-            return false;
+        let mut i = skip_rust_ws_back(src, mod_at);
+        if let Some(start) = visibility_start_before(src, i) {
+            i = skip_rust_ws_back(src, start);
         }
-        let at = i - "#[cfg(test)]".len();
-        at == 0 || !ident_byte(bytes[at - 1])
-    }
-
-    fn skip_ascii_ws_back(src: &str, mut i: usize) -> usize {
-        let bytes = src.as_bytes();
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
-        }
-        i
-    }
-
-    fn strip_test_vis(src: &str, i: usize) -> usize {
-        let bytes = src.as_bytes();
-        for vis in ["pub(crate)", "pub"] {
-            if src[..i].ends_with(vis) {
-                let at = i - vis.len();
-                if at == 0 || !ident_byte(bytes[at - 1]) {
-                    return at;
-                }
+        let mut saw = false;
+        while let Some(start) = outer_attr_start_before(src, i) {
+            if is_test_cfg(&src[start..i]) {
+                saw = true;
             }
+            i = skip_rust_ws_back(src, start);
         }
-        i
+        saw
     }
 
     fn ollama_gate_error(prod: &str, needle: &str) -> Option<String> {
         let gate = "#[cfg(feature = \"ollama\")]";
         let masked = mask_strings_and_comments(prod);
-        let lines: Vec<&str> = prod.lines().collect();
-        assert_eq!(lines.len(), masked.lines().count(), "mask dropped a line");
         let hits = item_hit_lines(&masked, needle);
         if hits.len() != 1 {
             return Some(format!("expected one `{needle}`, found {}", hits.len()));
         }
-        let index = hits[0];
-        if index == 0 {
-            return Some(format!("`{needle}` is the first line"));
+        let attrs = attributes_on_item(prod, hits[0]);
+        if attrs
+            .iter()
+            .any(|&(start, end)| prod[start..end].trim() == gate)
+        {
+            return None;
         }
-        let comment_masked = mask_comments(prod);
-        let comment_lines: Vec<&str> = comment_masked.lines().collect();
-        assert_eq!(
-            lines.len(),
-            comment_lines.len(),
-            "comment mask dropped a line"
-        );
-        let above = comment_lines[index - 1].trim();
-        if above != gate {
-            return Some(format!(
-                "`{needle}` is missing the ollama cfg on the line above it (found {above:?})"
-            ));
-        }
-        None
+        Some(format!("`{needle}` is missing the ollama cfg on that item"))
     }
 
     /// Line index of each textual hit in `masked`. `needle` is `keyword
@@ -3792,7 +3878,7 @@ mod tests {
     /// character, including newlines and U+0085, U+2028, and U+2029, plus
     /// U+200E and U+200F. Line comments and block comments, including
     /// multi-line and nested ones, are already blank in `masked`, so they
-    /// are part of that run. The index is the keyword's line. `pub` and
+    /// are part of that run. The offset is the keyword's byte index. `pub` and
     /// `pub(crate)` sit in front of the keyword. A macro metavar (`$name`)
     /// is not that name. A macro-generated item is in `masked` but is not
     /// counted. The text of an included or `#[path]` item is not in
@@ -3807,15 +3893,11 @@ mod tests {
             let after_kw = pos + keyword.len();
             let before_ok = pos == 0 || !ident_byte(bytes[pos - 1]);
             if before_ok && name_after_separator(masked, after_kw, name) {
-                hits.push(line_index_at(masked, pos));
+                hits.push(pos);
             }
             from = after_kw;
         }
         hits
-    }
-
-    fn line_index_at(text: &str, offset: usize) -> usize {
-        text[..offset].bytes().filter(|&b| b == b'\n').count()
     }
 
     /// `text[after_keyword..]` starts with a separator run, then an optional
@@ -3854,37 +3936,410 @@ mod tests {
         c.is_whitespace() || c == '\u{200e}' || c == '\u{200f}'
     }
 
-    /// `src` with comments blanked and string and character literals left
-    /// in place. Newlines stay. The cfg line is read from this text so a
-    /// gate inside a block comment does not match, and the quotes inside
-    /// `#[cfg(feature = "ollama")]` stay.
-    fn mask_comments(src: &str) -> String {
-        let mut out = src.as_bytes().to_vec();
-        let mut i = 0;
-        while i < out.len() {
-            if out[i] == b'\n' {
-                i += 1;
+    /// Pattern_White_Space. U+200E and U+200F are in that set and
+    /// `char::is_whitespace` is false for them.
+    fn rust_whitespace(c: char) -> bool {
+        matches!(
+            c,
+            '\u{0009}'
+                | '\u{000a}'
+                | '\u{000b}'
+                | '\u{000c}'
+                | '\u{000d}'
+                | '\u{0020}'
+                | '\u{0085}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+    }
+
+    fn skip_rust_ws(src: &str, mut i: usize) -> usize {
+        while i < src.len() {
+            let ch = src[i..].chars().next().unwrap();
+            if !rust_whitespace(ch) {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        i
+    }
+
+    fn skip_rust_ws_back(src: &str, mut i: usize) -> usize {
+        while i > 0 {
+            let ch = src[..i].chars().next_back().unwrap();
+            if !rust_whitespace(ch) {
+                break;
+            }
+            i -= ch.len_utf8();
+        }
+        i
+    }
+
+    fn skip_ws_comments(src: &str, mut i: usize) -> usize {
+        let bytes = src.as_bytes();
+        loop {
+            if i >= bytes.len() {
+                return i;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            if rust_whitespace(ch) {
+                i += ch.len_utf8();
                 continue;
             }
-            if starts_at(&out, i, b"//") {
-                blank_until_newline(&mut out, &mut i);
+            if starts_at(bytes, i, b"//") {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
                 continue;
             }
-            if starts_at(&out, i, b"/*") {
-                blank_block_comment(&mut out, &mut i);
+            if starts_at(bytes, i, b"/*") {
+                i = block_comment_end(bytes, i);
                 continue;
             }
-            if let Some(end) = char_or_byte_literal_end(&out, i) {
+            return i;
+        }
+    }
+
+    fn block_comment_end(bytes: &[u8], i: usize) -> usize {
+        let mut depth = 0usize;
+        let mut j = i;
+        while j < bytes.len() {
+            if starts_at(bytes, j, b"/*") {
+                depth += 1;
+                j += 2;
+                continue;
+            }
+            if starts_at(bytes, j, b"*/") {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    return j;
+                }
+                continue;
+            }
+            j += 1;
+        }
+        bytes.len()
+    }
+
+    /// `#[cfg(test)]` or `#[cfg(all(test))]`, with Rust whitespace ignored.
+    fn is_test_cfg(attr: &str) -> bool {
+        let flat: String = attr.chars().filter(|ch| !rust_whitespace(*ch)).collect();
+        flat == "#[cfg(test)]" || flat == "#[cfg(all(test))]"
+    }
+
+    fn outer_attr_start_before(src: &str, end: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if end == 0 || bytes[end - 1] != b']' {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut i = end;
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b']' => depth += 1,
+                b'[' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if i == 0 || bytes[i - 1] != b'#' {
+                            return None;
+                        }
+                        return Some(i - 1);
+                    }
+                }
+                b';' => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn visibility_start_before(src: &str, end: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if end > 0 && bytes[end - 1] == b')' {
+            let open = matching_paren_back(src, end)?;
+            if !restriction_ok(&src[open + 1..end - 1]) {
+                return None;
+            }
+            let pub_end = skip_rust_ws_back(src, open);
+            if !src[..pub_end].ends_with("pub") {
+                return None;
+            }
+            let start = pub_end - 3;
+            if start > 0 && ident_byte(bytes[start - 1]) {
+                return None;
+            }
+            return Some(start);
+        }
+        if !src[..end].ends_with("pub") {
+            return None;
+        }
+        let start = end - 3;
+        if start > 0 && ident_byte(bytes[start - 1]) {
+            return None;
+        }
+        Some(start)
+    }
+
+    fn matching_paren_back(src: &str, end: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if end == 0 || bytes[end - 1] != b')' {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut i = end;
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                b';' | b'{' | b'}' | b'[' | b']' => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn restriction_ok(src: &str) -> bool {
+        let mut i = skip_rust_ws(src, 0);
+        if let Some(n) = eat_word(src, i, "crate")
+            .or_else(|| eat_word(src, i, "super"))
+            .or_else(|| eat_word(src, i, "self"))
+        {
+            i = skip_rust_ws(src, n);
+            return i == src.len();
+        }
+        let Some(n) = eat_word(src, i, "in") else {
+            return false;
+        };
+        i = skip_rust_ws(src, n);
+        let Some(n) = eat_path(src, i) else {
+            return false;
+        };
+        skip_rust_ws(src, n) == src.len()
+    }
+
+    fn eat_word(src: &str, i: usize, word: &str) -> Option<usize> {
+        if !src[i..].starts_with(word) {
+            return None;
+        }
+        let n = i + word.len();
+        let bytes = src.as_bytes();
+        if n < bytes.len() && ident_byte(bytes[n]) {
+            return None;
+        }
+        Some(n)
+    }
+
+    fn eat_path(src: &str, mut i: usize) -> Option<usize> {
+        if src[i..].starts_with("::") {
+            i = skip_rust_ws(src, i + 2);
+        }
+        i = eat_ident(src, i)?;
+        loop {
+            let j = skip_rust_ws(src, i);
+            if !src[j..].starts_with("::") {
+                return Some(i);
+            }
+            i = eat_ident(src, skip_rust_ws(src, j + 2))?;
+        }
+    }
+
+    fn eat_ident(src: &str, mut i: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if src[i..].starts_with("r#") {
+            i += 2;
+        }
+        if i >= bytes.len() || !ident_byte(bytes[i]) || bytes[i].is_ascii_digit() {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && ident_byte(bytes[i]) {
+            i += 1;
+        }
+        Some(i)
+    }
+
+    /// Outer attributes that apply to the keyword at `kw_at`. Strings,
+    /// comments, and an earlier item do not contribute one. The attribute
+    /// text keeps its quotes.
+    fn attributes_on_item(src: &str, kw_at: usize) -> Vec<(usize, usize)> {
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        let mut pending = Vec::new();
+        while i < kw_at {
+            i = skip_ws_comments(src, i);
+            if i >= kw_at {
+                break;
+            }
+            if starts_at(bytes, i, b"#![") {
+                let Some(end) = attribute_end(src, i) else {
+                    break;
+                };
+                if end <= i {
+                    break;
+                }
                 i = end;
                 continue;
             }
-            if let Some(end) = string_literal_end(&out, i) {
+            if starts_at(bytes, i, b"#[") {
+                let Some(end) = attribute_end(src, i) else {
+                    break;
+                };
+                if end <= i {
+                    break;
+                }
+                pending.push((i, end));
                 i = end;
                 continue;
+            }
+            if let Some(end) = visibility_end(src, i) {
+                if end <= i {
+                    break;
+                }
+                i = end;
+                continue;
+            }
+            if let Some(end) = char_or_byte_literal_end(bytes, i) {
+                if end <= i {
+                    break;
+                }
+                pending.clear();
+                i = end;
+                continue;
+            }
+            if let Some(end) = string_literal_end(bytes, i) {
+                if end <= i {
+                    break;
+                }
+                pending.clear();
+                i = end;
+                continue;
+            }
+            pending.clear();
+            let next = advance_token(src, i);
+            if next <= i {
+                break;
+            }
+            i = next;
+        }
+        pending
+    }
+
+    fn attribute_end(src: &str, hash_at: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let mut i = hash_at + 1;
+        if bytes.get(i) == Some(&b'!') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'[') {
+            return None;
+        }
+        i += 1;
+        let mut depth = 1usize;
+        while i < bytes.len() && depth > 0 {
+            if let Some(end) = char_or_byte_literal_end(bytes, i) {
+                if end <= i {
+                    return None;
+                }
+                i = end;
+                continue;
+            }
+            if let Some(end) = string_literal_end(bytes, i) {
+                if end <= i {
+                    return None;
+                }
+                i = end;
+                continue;
+            }
+            if starts_at(bytes, i, b"//") {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if starts_at(bytes, i, b"/*") {
+                i = block_comment_end(bytes, i);
+                continue;
+            }
+            match bytes[i] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
             }
             i += 1;
         }
-        String::from_utf8(out).expect("comment mask kept utf-8")
+        if depth == 0 {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
+    fn visibility_end(src: &str, i: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if i > 0 && ident_byte(bytes[i - 1]) {
+            return None;
+        }
+        if !src[i..].starts_with("pub") {
+            return None;
+        }
+        let after = i + 3;
+        if after < bytes.len() && ident_byte(bytes[after]) {
+            return None;
+        }
+        let j = skip_ws_comments(src, after);
+        if bytes.get(j) != Some(&b'(') {
+            return Some(after);
+        }
+        vis_paren_end(src, j)
+    }
+
+    fn vis_paren_end(src: &str, open: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if !restriction_ok(&src[open + 1..i]) {
+                            return None;
+                        }
+                        return Some(i + 1);
+                    }
+                }
+                b';' | b'{' | b'}' | b'[' | b']' | b'"' => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn advance_token(src: &str, i: usize) -> usize {
+        let bytes = src.as_bytes();
+        if i >= bytes.len() {
+            return i;
+        }
+        if ident_byte(bytes[i]) {
+            let mut j = i + 1;
+            while j < bytes.len() && ident_byte(bytes[j]) {
+                j += 1;
+            }
+            return j;
+        }
+        i + utf8_char_width(bytes[i])
     }
 
     fn mask_strings_and_comments(src: &str) -> String {
