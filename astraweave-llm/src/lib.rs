@@ -3013,10 +3013,11 @@ mod tests {
     }
 
     /// Banners are sought in the text of this file only. No other file in
-    /// the crate is read. A macro-generated banner, or one brought in by
-    /// `include!` or a `#[path]` module, is in this source but is not
-    /// counted by this literal-text check. #874's parse gate is a separate
-    /// check. Prints outside this file are tracked in #876.
+    /// the crate is read. A macro-generated banner is in this file but is
+    /// not counted by this literal-text check. The text of an item brought
+    /// in by `include!` or a `#[path]` module is not in this file. #874's
+    /// parse gate is a separate check. Prints outside this file are tracked
+    /// in #876.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3043,27 +3044,29 @@ mod tests {
     /// so does `b'\x7b'`. A `"` inside `'"'` or `b'"'` does not start a
     /// string. A lifetime or a label (`'a`, `'static`, `'outer:`) is not a
     /// character literal and is left in place. After that mask, the checker
-    /// blanks the brace-matched body of every `#[cfg(test)] mod tests` and
-    /// keeps scanning. An earlier test module does not hide a later
-    /// textual item in this file, and a `mod tests` inside a string, a
-    /// comment, or one of those literals does not either. One hit is the
-    /// keyword `struct` or `fn`, then a separator run, then an optional
-    /// `r#`, then the name `ReadWait` or `next_read_wait`. The run may mix
-    /// newlines, every character for which `char::is_whitespace` is true
-    /// (including U+0085, U+2028, and U+2029), line comments, and block
-    /// comments, including multi-line and nested ones. `pub` and `pub(crate)`
-    /// count when they precede that keyword. `struct r#ReadWait` and
-    /// `fn r#next_read_wait` are those hits, with or without that prefix,
-    /// including when the separator puts the name on a later line. The
-    /// checker requires exactly one such textual hit in this file
-    /// for each name. The line immediately above the keyword is read from
-    /// the source with those bodies blanked, and it has to be
-    /// `#[cfg(feature = "ollama")]`.
+    /// blanks the brace-matched body of a `#[cfg(test)] mod tests` when
+    /// only whitespace, `pub`, or `pub(crate)` separates that attribute
+    /// from `mod`, and keeps scanning. An earlier test module does not hide
+    /// a later textual item in this file, and a `mod tests` inside a
+    /// string, a comment, or one of those literals does not either. One hit
+    /// is the keyword `struct` or `fn`, then a separator run, then an
+    /// optional `r#`, then the name `ReadWait` or `next_read_wait`. The run
+    /// may mix newlines, every character for which `char::is_whitespace` is
+    /// true (including U+0085, U+2028, and U+2029), U+200E, U+200F, line
+    /// comments, and block comments, including multi-line and nested ones.
+    /// `pub` and `pub(crate)` count when they precede that keyword.
+    /// `struct r#ReadWait` and `fn r#next_read_wait` are those hits, with or
+    /// without that prefix, including when the separator puts the name on a
+    /// later line. The checker requires exactly one such textual hit in
+    /// this file for each name. The line immediately above the keyword is
+    /// read after comments are masked, from the source with those bodies
+    /// blanked, and it has to be `#[cfg(feature = "ollama")]`. A block
+    /// comment that contains that attribute is not the gate.
     ///
-    /// A macro-generated item (`struct $name` invoked with `ReadWait`) or
-    /// an item included through `include!` or a `#[path]` module is in this
-    /// source but is not counted by this literal-text check. #874's parse
-    /// gate is a separate check.
+    /// A macro-generated item (`struct $name` invoked with `ReadWait`) is
+    /// in this file but is not counted by this literal-text check. The text
+    /// of an item included through `include!` or a `#[path]` module is not
+    /// in this file. #874's parse gate is a separate check.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
         let src = include_str!("lib.rs");
@@ -3083,10 +3086,11 @@ mod tests {
     /// textual struct in the string under test, including when that body
     /// holds `'{'`, `'}'`, `b'{'`, `b'}'`, or `'\''` next to a brace. A
     /// `mod tests` in a string or a comment does not hide one either.
-    /// A macro-generated item (`struct $name` invoked with `ReadWait`) or
-    /// an item included through `include!` or a `#[path]` module is in the
-    /// string under test but is not counted by this literal-text check.
-    /// #874's parse gate is a separate check.
+    /// A macro-generated item (`struct $name` invoked with `ReadWait`) is
+    /// in the string under test but is not counted by this literal-text
+    /// check. The text of an item included through `include!` or a
+    /// `#[path]` module is not in that string. #874's parse gate is a
+    /// separate check.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3458,6 +3462,58 @@ mod tests {
         ));
     }
 
+    /// Kills a separator run that stops at U+200E. Rust treats that mark as
+    /// token whitespace. `char::is_whitespace` does not.
+    #[test]
+    fn ollama_gate_counts_a_left_to_right_mark() {
+        assert_second_struct(&read_wait_fixture("struct\u{200e}ReadWait {\n"));
+    }
+
+    /// Kills a separator run that stops at U+200F.
+    #[test]
+    fn ollama_gate_counts_a_right_to_left_mark() {
+        assert_second_struct(&read_wait_fixture("struct\u{200f}ReadWait {\n"));
+    }
+
+    /// Kills a cfg check that reads the line above the keyword with comments
+    /// still in place. The gate text sits in a block comment that closes on
+    /// the struct's line.
+    #[test]
+    fn ollama_gate_rejects_a_gate_inside_a_block_comment() {
+        let src = "/*\n#[cfg(feature = \"ollama\")]\n*/ struct ReadWait {\n#[cfg(feature = \"ollama\")]\nfn next_read_wait(\n";
+        let prod = source_outside_test_modules(src);
+        let err = ollama_gate_error(&prod, "struct ReadWait").expect("commented gate was accepted");
+        assert!(err.contains("missing the ollama cfg"), "{err}");
+    }
+
+    /// Kills a blank that treats `#[cfg(test)]` as applying to `mod tests`
+    /// when another item or attribute sits between them. The item form is
+    /// compiled, so the struct inside it is a second hit.
+    #[test]
+    fn ollama_gate_keeps_a_struct_when_cfg_test_does_not_apply() {
+        let item = "#[cfg(test)]\nstruct Foo; mod tests {\npub struct ReadWait {\n}\n}\n";
+        assert_second_struct(&read_wait_fixture(item));
+        let attr = "#[cfg(test)]\n#[allow(dead_code)] mod tests {\npub struct ReadWait {\n}\n}\n";
+        assert_second_struct(&read_wait_fixture(attr));
+    }
+
+    /// `pub` and `pub(crate)` still leave `#[cfg(test)]` on `mod tests`, so
+    /// a struct inside that module is not a hit.
+    #[test]
+    fn ollama_gate_blanks_a_pub_test_module() {
+        for vis in ["pub", "pub(crate)"] {
+            let src = read_wait_fixture(&format!(
+                "#[cfg(test)]\n{vis} mod tests {{\npub struct ReadWait {{\n}}\n}}\n"
+            ));
+            let prod = source_outside_test_modules(&src);
+            assert_eq!(
+                ollama_gate_error(&prod, "struct ReadWait"),
+                None,
+                "{vis} test module was scanned"
+            );
+        }
+    }
+
     /// Kills a brace count that treats `'{'` as a module brace.
     #[test]
     fn prompt_dump_keeps_text_after_a_char_open_brace() {
@@ -3574,14 +3630,16 @@ mod tests {
         )
     }
 
-    /// `src` with every `#[cfg(test)] mod tests` body blanked. The bodies are
-    /// located after comments, strings, and character and byte literals are
-    /// masked, then blanked in `src`. Newlines stay, so a later textual item
-    /// in `src` keeps its line. An unclosed body is blanked through the end
-    /// of `src`. A macro-generated item (`struct $name` invoked with
-    /// `ReadWait`) or an item included through `include!` or a `#[path]`
-    /// module is in `src` but is not counted by this check. #874's parse
-    /// gate is a separate check. The prompt check reads this file only.
+    /// `src` with each `#[cfg(test)] mod tests` body blanked when only
+    /// whitespace, `pub`, or `pub(crate)` separates that attribute from
+    /// `mod`. The bodies are located after comments, strings, and character
+    /// and byte literals are masked, then blanked in `src`. Newlines stay,
+    /// so a later textual item in `src` keeps its line. An unclosed body is
+    /// blanked through the end of `src`. A macro-generated item (`struct
+    /// $name` invoked with `ReadWait`) is in `src` but is not counted by
+    /// this check. The text of an item included through `include!` or a
+    /// `#[path]` module is not in `src`. #874's parse gate is a separate
+    /// check. The prompt check reads this file only.
     fn source_outside_test_modules(src: &str) -> String {
         let masked = mask_strings_and_comments(src);
         let mut out = src.as_bytes().to_vec();
@@ -3663,17 +3721,40 @@ mod tests {
         before_ok && after_ok
     }
 
+    /// `#[cfg(test)]` applies to the `mod` at `mod_at` when only whitespace,
+    /// `pub`, or `pub(crate)` separates the attribute from `mod`. Another
+    /// item or attribute in between means this `mod` is not that test module.
     fn cfg_test_introduces(src: &str, mod_at: usize) -> bool {
-        let line_start = src[..mod_at].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        if src[line_start..mod_at].trim() == "#[cfg(test)]" {
-            return true;
-        }
-        if line_start == 0 {
+        let bytes = src.as_bytes();
+        let mut i = skip_ascii_ws_back(src, mod_at);
+        i = strip_test_vis(src, i);
+        i = skip_ascii_ws_back(src, i);
+        if !src[..i].ends_with("#[cfg(test)]") {
             return false;
         }
-        let prev = &src[..line_start - 1];
-        let prev_start = prev.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        prev[prev_start..].trim() == "#[cfg(test)]"
+        let at = i - "#[cfg(test)]".len();
+        at == 0 || !ident_byte(bytes[at - 1])
+    }
+
+    fn skip_ascii_ws_back(src: &str, mut i: usize) -> usize {
+        let bytes = src.as_bytes();
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn strip_test_vis(src: &str, i: usize) -> usize {
+        let bytes = src.as_bytes();
+        for vis in ["pub(crate)", "pub"] {
+            if src[..i].ends_with(vis) {
+                let at = i - vis.len();
+                if at == 0 || !ident_byte(bytes[at - 1]) {
+                    return at;
+                }
+            }
+        }
+        i
     }
 
     fn ollama_gate_error(prod: &str, needle: &str) -> Option<String> {
@@ -3689,7 +3770,14 @@ mod tests {
         if index == 0 {
             return Some(format!("`{needle}` is the first line"));
         }
-        let above = lines[index - 1].trim();
+        let comment_masked = mask_comments(prod);
+        let comment_lines: Vec<&str> = comment_masked.lines().collect();
+        assert_eq!(
+            lines.len(),
+            comment_lines.len(),
+            "comment mask dropped a line"
+        );
+        let above = comment_lines[index - 1].trim();
         if above != gate {
             return Some(format!(
                 "`{needle}` is missing the ollama cfg on the line above it (found {above:?})"
@@ -3701,13 +3789,14 @@ mod tests {
     /// Line index of each textual hit in `masked`. `needle` is `keyword
     /// name`. A hit is that keyword, then a separator run, then an optional
     /// `r#`, then that name. The run is every `char::is_whitespace`
-    /// character, including newlines and U+0085, U+2028, and U+2029. Line
-    /// comments and block comments, including multi-line and nested ones,
-    /// are already blank in `masked`, so they are part of that run. The
-    /// index is the keyword's line. `pub` and `pub(crate)` sit in front of
-    /// the keyword. A macro metavar (`$name`) is not that name. A
-    /// macro-generated or included item is in `masked` but is not counted.
-    /// #874's parse gate is a separate check.
+    /// character, including newlines and U+0085, U+2028, and U+2029, plus
+    /// U+200E and U+200F. Line comments and block comments, including
+    /// multi-line and nested ones, are already blank in `masked`, so they
+    /// are part of that run. The index is the keyword's line. `pub` and
+    /// `pub(crate)` sit in front of the keyword. A macro metavar (`$name`)
+    /// is not that name. A macro-generated item is in `masked` but is not
+    /// counted. The text of an included or `#[path]` item is not in
+    /// `masked`. #874's parse gate is a separate check.
     fn item_hit_lines(masked: &str, needle: &str) -> Vec<usize> {
         let (keyword, name) = needle.split_once(' ').expect("keyword and name");
         let bytes = masked.as_bytes();
@@ -3731,12 +3820,13 @@ mod tests {
 
     /// `text[after_keyword..]` starts with a separator run, then an optional
     /// `r#`, then `name` at an identifier boundary. The run is at least one
-    /// `char::is_whitespace` character and may cross lines.
+    /// separator character and may cross lines. U+200E and U+200F count
+    /// even though `char::is_whitespace` is false for them.
     fn name_after_separator(text: &str, after_keyword: usize, name: &str) -> bool {
         let mut skipped = 0usize;
         let mut saw_separator = false;
         for c in text[after_keyword..].chars() {
-            if !c.is_whitespace() {
+            if !separator_char(c) {
                 break;
             }
             saw_separator = true;
@@ -3756,6 +3846,45 @@ mod tests {
             .bytes()
             .next()
             .is_none_or(|next| !ident_byte(next))
+    }
+
+    /// Whitespace, plus the two Rust token separators that `is_whitespace`
+    /// rejects: U+200E (LEFT-TO-RIGHT MARK) and U+200F (RIGHT-TO-LEFT MARK).
+    fn separator_char(c: char) -> bool {
+        c.is_whitespace() || c == '\u{200e}' || c == '\u{200f}'
+    }
+
+    /// `src` with comments blanked and string and character literals left
+    /// in place. Newlines stay. The cfg line is read from this text so a
+    /// gate inside a block comment does not match, and the quotes inside
+    /// `#[cfg(feature = "ollama")]` stay.
+    fn mask_comments(src: &str) -> String {
+        let mut out = src.as_bytes().to_vec();
+        let mut i = 0;
+        while i < out.len() {
+            if out[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if starts_at(&out, i, b"//") {
+                blank_until_newline(&mut out, &mut i);
+                continue;
+            }
+            if starts_at(&out, i, b"/*") {
+                blank_block_comment(&mut out, &mut i);
+                continue;
+            }
+            if let Some(end) = char_or_byte_literal_end(&out, i) {
+                i = end;
+                continue;
+            }
+            if let Some(end) = string_literal_end(&out, i) {
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        String::from_utf8(out).expect("comment mask kept utf-8")
     }
 
     fn mask_strings_and_comments(src: &str) -> String {
