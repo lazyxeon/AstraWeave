@@ -382,6 +382,22 @@ impl Terrain {
         }
     }
 
+    pub(crate) fn slot_marks(&self) -> [SlotMark; MAX_CHUNKS] {
+        let mut marks = [SlotMark {
+            used: false,
+            coord: (0, 0),
+            edited: false,
+        }; MAX_CHUNKS];
+        for (index, slot) in self.slots.iter().enumerate() {
+            marks[index] = SlotMark {
+                used: slot.used,
+                coord: slot.coord,
+                edited: column_edited(slot),
+            };
+        }
+        marks
+    }
+
     pub(crate) fn brush_has_slots(&self, brush: Brush) -> bool {
         let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
         let count = touched_chunks(brush, &mut chunks);
@@ -840,6 +856,61 @@ fn smooth(occ: &mut Occupancy) {
 
 fn chunk_of(x: i32, z: i32) -> (i32, i32) {
     (x.div_euclid(CHUNK), z.div_euclid(CHUNK))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SlotMark {
+    pub used: bool,
+    pub coord: (i32, i32),
+    pub edited: bool,
+}
+
+pub(crate) fn chunk_buf(brush: Brush) -> ([(i32, i32); MAX_TOUCHED_CHUNKS], usize) {
+    let mut buf = [(0, 0); MAX_TOUCHED_CHUNKS];
+    let count = touched_chunks(brush, &mut buf);
+    (buf, count)
+}
+
+/// Assign every chunk when `all` is set. A partial claim keeps the chunks that fit.
+/// A failed `all` claim leaves `marks` unchanged. Claimed chunks are marked edited.
+pub(crate) fn claim_chunks(marks: &mut [SlotMark], chunks: &[(i32, i32)], all: bool) -> bool {
+    let mut trial = [SlotMark {
+        used: false,
+        coord: (0, 0),
+        edited: false,
+    }; MAX_CHUNKS];
+    if marks.len() != trial.len() {
+        return false;
+    }
+    trial.copy_from_slice(marks);
+    for &chunk in chunks {
+        if trial.iter().any(|slot| slot.used && slot.coord == chunk) {
+            continue;
+        }
+        let index = trial.iter().position(|slot| !slot.used).or_else(|| {
+            trial
+                .iter()
+                .position(|slot| slot.used && !chunks.contains(&slot.coord) && !slot.edited)
+        });
+        let Some(index) = index else {
+            if all {
+                return false;
+            }
+            continue;
+        };
+        trial[index] = SlotMark {
+            used: true,
+            coord: chunk,
+            edited: false,
+        };
+    }
+    for slot in &mut trial {
+        if slot.used && chunks.contains(&slot.coord) {
+            slot.edited = true;
+        }
+    }
+    marks.copy_from_slice(&trial);
+    true
 }
 
 pub fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
