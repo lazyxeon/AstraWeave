@@ -1026,14 +1026,16 @@ fn read_command(bytes: &[u8], seq: u32) -> Result<(DestructionCommand, usize), C
                 return Err(CommandError::ZeroExtent);
             }
             let shape = match bytes[cursor] {
+                1 => BrushShape::Sphere,
                 2 => BrushShape::Box,
                 3 => BrushShape::Capsule,
-                _ => BrushShape::Sphere,
+                _ => return Err(CommandError::BadSnapshot),
             };
             let op = match bytes[cursor + 1] {
+                1 => BrushOp::Subtract,
                 2 => BrushOp::Add,
                 3 => BrushOp::Smooth,
-                _ => BrushOp::Subtract,
+                _ => return Err(CommandError::BadSnapshot),
             };
             cursor += 2;
             let origin = [
@@ -1588,6 +1590,58 @@ mod tests {
     #[test]
     fn capsule_cell_count_includes_the_y_half() {
         assert_rejected(shape_at(BrushShape::Capsule, [0, 0, 0], 1, [0, 2047, 0]));
+    }
+
+    #[test]
+    fn capsule_carve_keeps_edited_columns() {
+        let mut world = DestructionWorld::new(1, 0);
+        assert!(world.terrain().is_loaded((0, 0)));
+        // Radius 1 stays inside one chunk: x 64..=95 is chunk 2, 96..=127 is chunk 3.
+        for origin in [[80, 0, 16], [112, 0, 16], [80, 0, 48]] {
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 1, [0, 0, 0]))
+                .unwrap();
+        }
+        let seeded = [(80, 16), (112, 16), (80, 48)];
+        for (x, z) in seeded {
+            assert!(world.terrain().surface_y(x, z) < 0);
+        }
+        world
+            .apply_brush_now(shape_at(BrushShape::Capsule, [16, 0, 0], 1, [15, 0, 0]))
+            .unwrap();
+        assert!(world.terrain().surface_y(31, 0) < 0);
+        assert_eq!(world.terrain().surface_y(32, 0), 0);
+        assert!(!world.terrain().is_loaded((1, 0)));
+        assert!(!world.terrain().is_loaded((1, -1)));
+        for (x, z) in seeded {
+            assert!(world
+                .terrain()
+                .is_loaded((x.div_euclid(32), z.div_euclid(32))));
+            assert!(world.terrain().surface_y(x, z) < 0);
+        }
+    }
+
+    #[test]
+    fn log_shape_byte_zero_is_rejected() {
+        let mut world = DestructionWorld::new(1, 0);
+        world
+            .apply_brush_now(shape_at(BrushShape::Sphere, [4, 0, 4], 1, [0, 0, 0]))
+            .unwrap();
+        let mut bytes = world.persist_bytes();
+        let state = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state");
+        let shape_at = LOG_HEADER + 21;
+        assert!(shape_at < state);
+        assert_eq!(bytes[shape_at], 1);
+        bytes[shape_at] = 0;
+        assert_eq!(restore_err(&bytes), CommandError::BadSnapshot);
+        bytes[shape_at] = 1;
+        let op_at = shape_at + 1;
+        assert_eq!(bytes[op_at], 1);
+        bytes[op_at] = 0;
+        assert_eq!(restore_err(&bytes), CommandError::BadSnapshot);
     }
 
     #[test]

@@ -236,9 +236,12 @@ impl Terrain {
     }
 
     pub fn load(&mut self, chunk: (i32, i32)) {
+        let Some(index) = self.slot_for(chunk, &[]) else {
+            return;
+        };
         self.chunk_loads = self.chunk_loads.saturating_add(1);
         let base = self.base;
-        let slot = self.slot_mut(chunk);
+        let slot = &mut self.slots[index];
         slot.loaded = true;
         rebuild_slot(&base, slot);
     }
@@ -390,7 +393,9 @@ impl Terrain {
             if self.is_loaded(chunk) {
                 continue;
             }
-            let index = self.slot_for(chunk, chunks);
+            let Some(index) = self.slot_for(chunk, chunks) else {
+                continue;
+            };
             self.chunk_loads = self.chunk_loads.saturating_add(1);
             let base = self.base;
             let slot = &mut self.slots[index];
@@ -399,33 +404,23 @@ impl Terrain {
         }
     }
 
-    fn slot_for(&mut self, chunk: (i32, i32), keep: &[(i32, i32)]) -> usize {
+    fn slot_for(&mut self, chunk: (i32, i32), keep: &[(i32, i32)]) -> Option<usize> {
         if let Some(index) = self
             .slots
             .iter()
             .position(|slot| slot.used && slot.coord == chunk)
         {
-            return index;
+            return Some(index);
         }
-        let index = self
-            .slots
-            .iter()
-            .position(|slot| !slot.used)
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .position(|slot| slot.used && !keep.contains(&slot.coord))
-            })
-            .unwrap_or(0);
+        let index = self.slots.iter().position(|slot| !slot.used).or_else(|| {
+            self.slots
+                .iter()
+                .position(|slot| slot.used && !keep.contains(&slot.coord) && !column_edited(slot))
+        })?;
         self.slots[index] = ChunkSlot::empty();
         self.slots[index].used = true;
         self.slots[index].coord = chunk;
-        index
-    }
-
-    fn slot_mut(&mut self, chunk: (i32, i32)) -> &mut ChunkSlot {
-        let index = self.slot_for(chunk, &[]);
-        &mut self.slots[index]
+        Some(index)
     }
 
     fn find(&self, chunk: (i32, i32)) -> Option<&ChunkSlot> {
@@ -835,8 +830,58 @@ pub fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
     }
     match brush.shape {
         BrushShape::Sphere => sphere_chunks(brush, out),
-        BrushShape::Box | BrushShape::Capsule => rect_chunks(min_x, max_x, min_z, max_z, out),
+        BrushShape::Box => rect_chunks(min_x, max_x, min_z, max_z, out),
+        BrushShape::Capsule => capsule_chunks(brush, out),
     }
+}
+
+/// Chunks that contain a cell `apply_one` writes for a capsule: the sphere
+/// disk of `radius`, plus the box of `half_extents`. The swept rim is not carved.
+fn capsule_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
+    let mut count = 0usize;
+    let radius = i32::from(brush.radius);
+    if radius > 0 {
+        let limit = i64::from(radius) * i64::from(radius);
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let dist = i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz);
+                if dist > limit {
+                    continue;
+                }
+                let Some(x) = brush.origin[0].checked_add(dx) else {
+                    return 0;
+                };
+                let Some(z) = brush.origin[2].checked_add(dz) else {
+                    return 0;
+                };
+                push_unique(out, &mut count, chunk_of(x, z));
+                if count >= out.len() {
+                    return count;
+                }
+            }
+        }
+    }
+    let hx = i32::from(brush.half_extents[0]);
+    let hz = i32::from(brush.half_extents[2]);
+    for dz in -hz..=hz {
+        for dx in -hx..=hx {
+            let Some(x) = brush.origin[0].checked_add(dx) else {
+                return 0;
+            };
+            let Some(z) = brush.origin[2].checked_add(dz) else {
+                return 0;
+            };
+            push_unique(out, &mut count, chunk_of(x, z));
+            if count >= out.len() {
+                return count;
+            }
+        }
+    }
+    count
+}
+
+fn column_edited(slot: &ChunkSlot) -> bool {
+    slot.brush_len > 0 || slot.occ.height_len > 0 || slot.occ.density_len > 0
 }
 
 fn sphere_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
@@ -1121,14 +1166,21 @@ mod tests {
     }
 
     #[test]
-    fn capsule_chunks_follow_the_swept_extent() {
+    fn capsule_chunks_follow_the_carved_cells() {
         let wide = brush_at(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 16]);
         assert!(validate_brush(wide).is_err());
         assert!(collect_chunks(wide).is_empty());
         let chunks = collect_chunks(brush_at(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 15]));
-        assert!(chunks.contains(&(0, 1)));
+        assert!(chunks.contains(&(0, 0)));
+        assert!(chunks.contains(&(-1, 0)));
+        assert!(!chunks.contains(&(0, 1)));
         assert!(
             !collect_chunks(brush_at(BrushShape::Box, [0, 0, 16], 1, [0, 0, 15])).contains(&(0, 1))
+        );
+        let corner = brush_at(BrushShape::Capsule, [31, 2, 31], 7, [0, 0, 0]);
+        assert_eq!(
+            collect_chunks(corner),
+            collect_chunks(brush_at(BrushShape::Sphere, [31, 2, 31], 7, [1, 1, 1]))
         );
     }
 
