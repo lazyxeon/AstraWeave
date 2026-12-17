@@ -212,7 +212,8 @@ impl DestructionWorld {
         self.terrain.set_column_fns(fns);
     }
 
-    /// Load the chunks the brush cells occupy, record the command, and apply it on this tick.
+    /// Load the chunks the carve writes, record the command, and apply it on this tick.
+    /// When a touched chunk has no slot, returns an error before any load, log entry, or notice.
     pub fn apply_brush_now(&mut self, brush: crate::command::Brush) -> Result<(), CommandError> {
         let cmd = DestructionCommand {
             tick: self.tick,
@@ -221,6 +222,9 @@ impl DestructionWorld {
             kind: CommandKind::Brush(brush),
         };
         validate(&cmd)?;
+        if !self.terrain.brush_has_slots(brush) {
+            return Err(CommandError::NoChunkSlot);
+        }
         self.load_brush_chunks(brush);
         self.enqueue(cmd)?;
         self.tick();
@@ -549,6 +553,9 @@ impl DestructionWorld {
             CommandKind::Impact(impact) => self.apply_impact(cmd.entity_id, impact),
             CommandKind::Explosion(explosion) => self.apply_explosion(cmd.entity_id, explosion),
             CommandKind::Brush(brush) => {
+                if !self.terrain.brush_has_slots(brush) {
+                    return Err(CommandError::NoChunkSlot);
+                }
                 let origin = brush.origin;
                 let extent = notice_extents(brush);
                 self.terrain.apply_brush(brush);
@@ -1592,23 +1599,31 @@ mod tests {
         assert_rejected(shape_at(BrushShape::Capsule, [0, 0, 0], 1, [0, 2047, 0]));
     }
 
+    fn capsule_brush() -> Brush {
+        shape_at(BrushShape::Capsule, [16, 0, 0], 1, [15, 0, 0])
+    }
+
     #[test]
     fn capsule_carve_keeps_edited_columns() {
         let mut world = DestructionWorld::new(1, 0);
         assert!(world.terrain().is_loaded((0, 0)));
         // Radius 1 stays inside one chunk: x 64..=95 is chunk 2, 96..=127 is chunk 3.
-        for origin in [[80, 0, 16], [112, 0, 16], [80, 0, 48]] {
+        for origin in [[80, 0, 16], [112, 0, 16]] {
             world
                 .apply_brush_now(shape_at(BrushShape::Sphere, origin, 1, [0, 0, 0]))
                 .unwrap();
         }
-        let seeded = [(80, 16), (112, 16), (80, 48)];
+        let seeded = [(80, 16), (112, 16)];
         for (x, z) in seeded {
             assert!(world.terrain().surface_y(x, z) < 0);
         }
-        world
-            .apply_brush_now(shape_at(BrushShape::Capsule, [16, 0, 0], 1, [15, 0, 0]))
-            .unwrap();
+        world.apply_brush_now(capsule_brush()).unwrap();
+        assert!(world.terrain().is_loaded((0, -1)));
+        assert!(!world
+            .terrain()
+            .dag((0, -1))
+            .expect("chunk")
+            .solid_at(16, 0, -1, |_, _, _| true));
         assert!(world.terrain().surface_y(31, 0) < 0);
         assert_eq!(world.terrain().surface_y(32, 0), 0);
         assert!(!world.terrain().is_loaded((1, 0)));
@@ -1619,6 +1634,86 @@ mod tests {
                 .is_loaded((x.div_euclid(32), z.div_euclid(32))));
             assert!(world.terrain().surface_y(x, z) < 0);
         }
+
+        let mut full = DestructionWorld::new(1, 0);
+        for origin in [[80, 0, 16], [112, 0, 16], [80, 0, 48]] {
+            full.apply_brush_now(shape_at(BrushShape::Sphere, origin, 1, [0, 0, 0]))
+                .unwrap();
+        }
+        let full_seeds: [(i32, i32); 3] = [(80, 16), (112, 16), (80, 48)];
+        let height = full.terrain().surface_y(31, 0);
+        let saved = full.persist_bytes();
+        assert_eq!(
+            full.apply_brush_now(capsule_brush()).unwrap_err(),
+            CommandError::NoChunkSlot
+        );
+        assert!(!full.terrain().is_loaded((0, -1)));
+        assert!(!full.terrain().is_loaded((1, 0)));
+        assert!(!full.terrain().is_loaded((1, -1)));
+        assert_eq!(full.terrain().surface_y(31, 0), height);
+        assert_eq!(full.persist_bytes(), saved);
+        for (x, z) in full_seeds {
+            assert!(full
+                .terrain()
+                .is_loaded((x.div_euclid(32), z.div_euclid(32))));
+            assert!(full.terrain().surface_y(x, z) < 0);
+        }
+    }
+
+    #[test]
+    fn full_slot_table_refuses_the_brush() {
+        let mut world = DestructionWorld::new(1, 0);
+        for origin in [[16, 0, 16], [48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 2, [0, 0, 0]))
+                .unwrap();
+            assert!(world.terrain().surface_y(origin[0], origin[2]) < 0);
+        }
+        let mut notices = [GeometryNotice {
+            tick: 0,
+            x0: 0,
+            y0: 0,
+            z0: 0,
+            x1: 0,
+            y1: 0,
+            z1: 0,
+            reason: 0,
+        }; 8];
+        world.drain_geometry_notices(&mut notices);
+        let saved = world.persist_bytes();
+        let log_len = world.log_len();
+        let base = world.terrain().surface_y(80, 80);
+        assert_eq!(
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, [80, 0, 80], 2, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::NoChunkSlot
+        );
+        assert_eq!(world.terrain().surface_y(80, 80), base);
+        assert_eq!(world.log_len(), log_len);
+        assert_eq!(world.drain_geometry_notices(&mut notices), 0);
+        assert_eq!(world.persist_bytes(), saved);
+        let restored = DestructionWorld::restore(&saved).unwrap();
+        assert_eq!(restored.persist_bytes(), saved);
+        assert_eq!(restored.terrain().surface_y(80, 80), base);
+        assert_eq!(restored.log_len(), log_len);
+    }
+
+    #[test]
+    fn brush_with_slots_still_applies() {
+        let mut world = DestructionWorld::new(1, 0);
+        for origin in [[16, 0, 16], [48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 2, [0, 0, 0]))
+                .unwrap();
+        }
+        let before = world.terrain().surface_y(16, 16);
+        assert!(before < 0);
+        world
+            .apply_brush_now(shape_at(BrushShape::Sphere, [16, 0, 16], 2, [0, 0, 0]))
+            .unwrap();
+        assert!(world.terrain().surface_y(16, 16) < before);
+        assert!(world.terrain().is_loaded((0, 0)));
     }
 
     #[test]

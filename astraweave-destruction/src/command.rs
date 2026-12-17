@@ -114,6 +114,8 @@ pub enum CommandError {
     BadSnapshot,
     /// The next node or bond id does not fit in `u64`.
     CounterExhausted,
+    /// A chunk the brush writes has no slot.
+    NoChunkSlot,
 }
 
 pub(crate) fn take_bytes(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), CommandError> {

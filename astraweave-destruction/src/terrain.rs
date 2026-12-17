@@ -382,6 +382,30 @@ impl Terrain {
         }
     }
 
+    pub(crate) fn brush_has_slots(&self, brush: Brush) -> bool {
+        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
+        let count = touched_chunks(brush, &mut chunks);
+        let chunks = &chunks[..count];
+        let need = chunks
+            .iter()
+            .filter(|chunk| {
+                !self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.used && slot.coord == **chunk)
+            })
+            .count();
+        if need == 0 {
+            return true;
+        }
+        let free = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.used || (!chunks.contains(&slot.coord) && !column_edited(slot)))
+            .count();
+        free >= need
+    }
+
     pub(crate) fn prepare_brush(&mut self, brush: Brush) {
         let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
         let count = touched_chunks(brush, &mut chunks);
