@@ -3597,6 +3597,33 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertFalse(copy_dir.exists())
         return result
 
+    def _unpinned_third_party_uses(self, text: str) -> list[str]:
+        """Third-party `uses:` values that are not a 40-hex commit.
+
+        Matches a mapping key (`uses:`) and a sequence item (`- uses:`),
+        with an optional single- or double-quoted value. A local `./` or
+        `../` path is not a third-party action. A full-line comment is not
+        a use. A pinned use still needs a version comment on that line.
+        """
+        uses_re = re.compile(
+            r"""^\s*(?:-\s+)?uses:\s*(?P<q>["']?)(?P<value>[^"'#\s]+)(?P=q)\s*$"""
+        )
+        findings: list[str] = []
+        for line in text.splitlines():
+            code = line.split("#", 1)[0]
+            match = uses_re.match(code)
+            if match is None:
+                continue
+            value = match.group("value")
+            if value.startswith(("./", "../")) or "@" not in value:
+                continue
+            ref = value.rsplit("@", 1)[1]
+            pinned = len(ref) == 40 and all(ch in "0123456789abcdef" for ch in ref)
+            commented = "#" in line
+            if not pinned or not commented:
+                findings.append(line.strip())
+        return findings
+
     def test_composite_actions_pin_third_party_shas(self) -> None:
         dtolnay = (
             "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 "
@@ -3618,28 +3645,55 @@ class WorkflowPolicyTest(unittest.TestCase):
                 ),
             ),
         }
-        sha_uses = re.compile(r"uses:\s+\S+@[0-9a-f]{40}\s+#\s+\S+")
+        texts: dict[str, str] = {}
         for name, (path, required) in pins.items():
             text = path.read_text(encoding="utf-8")
+            texts[name] = text
             for pin in required:
                 self.assertIn(pin, text, name)
-            uses_lines = [
-                line
-                for line in text.splitlines()
-                if re.search(r"^\s*uses:\s+\S+@", line)
-            ]
-            self.assertTrue(uses_lines, name)
-            for line in uses_lines:
-                code = line.split("#", 1)[0]
-                self.assertRegex(line, sha_uses, name)
-                self.assertRegex(code, r"@[0-9a-f]{40}\s*$", name)
-                for bad in ("@master", "@main", "@v2", "@nextest", "@v0.0.11"):
-                    self.assertNotIn(bad, code, name)
-        setup = pins["rust-ci-setup"][0].read_text(encoding="utf-8")
+            self.assertEqual(self._unpinned_third_party_uses(text), [], name)
+        setup = texts["rust-ci-setup"]
         self.assertIn('version: "v0.19.0"', setup)
         nextest = setup.split("name: Install cargo-nextest", 1)[1]
         self.assertIn("tool: nextest", nextest)
         self.assertNotIn("@nextest", nextest.split("#", 1)[0])
+
+        # Annubis: a sequence item `- uses:` (and a quoted value) must fail
+        # the same scan. A pinned `- uses:` and a comment-only mention pass.
+        sha = "ab" * 20
+        mutants = (
+            "\n    - uses: some/other-action@v1\n",
+            '\n    - uses: "some/other-action@main"\n',
+            "\n    uses: 'some/other-action@v2'\n",
+        )
+        for mutant in mutants:
+            found = self._unpinned_third_party_uses(setup + mutant)
+            self.assertTrue(found, mutant)
+            self.assertTrue(any("some/other-action" in item for item in found), mutant)
+        self.assertEqual(
+            self._unpinned_third_party_uses(
+                setup + f"\n    - uses: example/action@{sha} # v1\n"
+            ),
+            [],
+        )
+        self.assertEqual(
+            self._unpinned_third_party_uses(
+                setup + f'\n    - uses: "example/action@{sha}" # v1\n'
+            ),
+            [],
+        )
+        self.assertEqual(
+            self._unpinned_third_party_uses(
+                setup + "\n    # - uses: some/other-action@v1\n"
+            ),
+            [],
+        )
+        self.assertEqual(
+            self._unpinned_third_party_uses(
+                setup + "\n    uses: ./.github/actions/rust-nightly\n"
+            ),
+            [],
+        )
 
     def test_toolchain_disables_microsoft_apt_source(self) -> None:
         workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
