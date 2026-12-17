@@ -3643,11 +3643,13 @@ class WorkflowPolicyTest(unittest.TestCase):
         return values
 
     def _uses_version_comment(self, line: str, value: str) -> bool:
-        """The source line ends with a version comment after `value`.
+        """The text after `value` is exactly one version comment.
 
-        The comment text is exactly `v<int>.<int>.<int>` or
-        `master YYYY-MM-DD`. A `#` with no token, a `#` glued to the ref,
-        or any other comment text does not match.
+        After one closing quote, when the scalar is quoted, the rest of
+        the line is one space, `#`, one space, then `v<int>`,
+        `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`,
+        and only trailing whitespace. Nothing else may appear before the
+        `#` or inside the comment.
         """
         idx = line.find(value)
         if idx < 0:
@@ -3656,8 +3658,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         if after[:1] in {"'", '"'}:
             after = after[1:]
         return (
-            re.search(
-                r"\s+#\s+(?:v\d+\.\d+\.\d+|master\s+\d{4}-\d{2}-\d{2})\s*$",
+            re.fullmatch(
+                r" # (?:v\d+(?:\.\d+){0,2}|master \d{4}-\d{2}-\d{2})\s*",
                 after,
             )
             is not None
@@ -3683,10 +3685,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         `./` or `../` path is exempt. `docker://` passes only when the value
         is `docker://...@sha256:` plus 64 lowercase hex digits. Any other
         third-party value passes only when it is `action@` plus 40 lowercase
-        hex digits. The source line that contains that value must end with a
-        YAML comment whose text is `v<int>.<int>.<int>` or
-        `master YYYY-MM-DD`. An alias `uses` is a finding. A `uses` string
-        that appears only in a comment is not a step.
+        hex digits. Immediately after that value, and after its closing
+        quote when the scalar is quoted, the line is one space, `#`, one
+        space, then `v<int>`, `v<int>.<int>`, `v<int>.<int>.<int>`, or
+        `master YYYY-MM-DD`, and only trailing whitespace. An alias `uses`
+        is a finding. A `uses` string that appears only in a comment is
+        not a step.
         """
         lines = text.splitlines()
         findings: list[str] = []
@@ -3741,6 +3745,8 @@ class WorkflowPolicyTest(unittest.TestCase):
             texts[name] = text
             self.assertEqual(self._parsed_step_uses(text), required, name)
             self.assertEqual(self._unpinned_third_party_uses(text), [], name)
+        workflow_text = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
+        self.assertEqual(self._unpinned_third_party_uses(workflow_text), [])
         setup = texts["rust-ci-setup"]
         self.assertIn('version: "v0.19.0"', setup)
         nextest = setup.split("name: Install cargo-nextest", 1)[1]
@@ -3787,8 +3793,39 @@ class WorkflowPolicyTest(unittest.TestCase):
         expect_fail(f"\n    - uses: example/action@{sha}#v1\n", f"example/action@{sha}#v1")
         expect_fail(f"\n    - uses: example/action@{sha} #\n", f"example/action@{sha}")
         expect_fail(f"\n    - uses: example/action@{sha} # nope\n", f"example/action@{sha}")
-        expect_fail(f"\n    - uses: example/action@{sha} # v1\n", f"example/action@{sha}")
         expect_fail(f"\n    - uses: example/action@{sha}\n", f"example/action@{sha}")
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # nope # v1.2.3\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # TODO verify pin # master 2026-12-10\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f'\n    - uses: "example/action@{sha}" # unverified # v1.2.3\n',
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} #x # v1.2.3\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # master  2026-12-10\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v1.2.3 extra\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(f"\n    - uses: example/action@{sha} # v\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # v7.\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # v7.x\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # 7.0.1\n", f"example/action@{sha}")
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v1.2.3.4\n",
+            f"example/action@{sha}",
+        )
         expect_fail(
             "\n    - uses: docker://ghcr.io/example/img:latest\n",
             "docker://ghcr.io/example/img:latest",
@@ -3816,6 +3853,9 @@ class WorkflowPolicyTest(unittest.TestCase):
             "alias:",
         )
         expect_clean(f"\n    - uses: example/action@{sha} # v1.2.3\n")
+        expect_clean(f"\n    - uses: example/action@{sha} # v1\n")
+        expect_clean(f"\n    - uses: example/action@{sha} # v7\n")
+        expect_clean(f"\n    - uses: example/action@{sha} # v4.2\n")
         expect_clean(
             f'\n    - uses: "example/action@{sha}" # master 2026-12-10\n'
         )
@@ -3848,6 +3888,18 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn(dtolnay, self._parsed_step_uses(spliced))
         self.assertIn("dtolnay/rust-toolchain@master", self._parsed_step_uses(spliced))
         self.assertTrue(self._unpinned_third_party_uses(spliced))
+        sccache_line = (
+            "      uses: mozilla-actions/sccache-action@"
+            "fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11"
+        )
+        self.assertEqual(setup.count(sccache_line), 1)
+        bumped = setup.replace(
+            sccache_line,
+            sccache_line.replace("# v0.0.11", "# unreviewed bump # v0.0.11"),
+            1,
+        )
+        self.assertIn(sccache, self._parsed_step_uses(bumped))
+        self.assertIn(sccache, self._unpinned_third_party_uses(bumped))
 
     def test_toolchain_disables_microsoft_apt_source(self) -> None:
         workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
