@@ -3643,13 +3643,13 @@ class WorkflowPolicyTest(unittest.TestCase):
         return values
 
     def _uses_version_comment(self, line: str, value: str) -> bool:
-        """The text after `value` is exactly one version comment.
+        """The text after `value` is one ASCII version comment.
 
         After one closing quote, when the scalar is quoted, the rest of
         the line is one space, `#`, one space, then `v<int>`,
-        `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`,
-        and only trailing whitespace. Nothing else may appear before the
-        `#` or inside the comment.
+        `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`.
+        Each `<int>` and the date are ASCII digits `[0-9]`. Only trailing
+        whitespace may follow.
         """
         idx = line.find(value)
         if idx < 0:
@@ -3659,11 +3659,61 @@ class WorkflowPolicyTest(unittest.TestCase):
             after = after[1:]
         return (
             re.fullmatch(
-                r" # (?:v\d+(?:\.\d+){0,2}|master \d{4}-\d{2}-\d{2})\s*",
+                r" # (?:v[0-9]+(?:\.[0-9]+){0,2}|master [0-9]{4}-[0-9]{2}-[0-9]{2})\s*",
                 after,
             )
             is not None
         )
+
+    def _uses_value_is_alias(self, lines: list[str], key: yaml.ScalarNode) -> bool:
+        """The `uses` value token on this line is a YAML alias `*name`."""
+        line_no = key.end_mark.line
+        if line_no != key.start_mark.line or not (0 <= line_no < len(lines)):
+            return False
+        rest = lines[line_no][key.end_mark.column :].lstrip()
+        if rest.startswith(":"):
+            rest = rest[1:].lstrip()
+        return rest.startswith("*")
+
+    def _action_name(self, value: str) -> str:
+        """`owner/repo[/path]` or a local path. The SHA is not part of the name."""
+        if value.startswith(("docker://", "./", "../")) or "@" not in value:
+            return value
+        return value.rsplit("@", 1)[0]
+
+    def _step_action_names(self, text: str) -> list[str]:
+        return [self._action_name(value) for value in self._parsed_step_uses(text)]
+
+    def _mapping_uses_pairs(
+        self, node: yaml.Node
+    ) -> list[tuple[yaml.ScalarNode, yaml.Node]]:
+        if not isinstance(node, yaml.MappingNode):
+            return []
+        pairs: list[tuple[yaml.ScalarNode, yaml.Node]] = []
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.value == "uses":
+                pairs.append((key, value))
+        return pairs
+
+    def _all_uses_pairs(self, text: str) -> list[tuple[yaml.ScalarNode, yaml.Node]]:
+        """Step `uses` and job-level `jobs.*.uses`, in document order."""
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+        if not isinstance(root, yaml.MappingNode):
+            return []
+        found: list[tuple[yaml.ScalarNode, yaml.Node]] = []
+        runs = self._yaml_get(root, "runs")
+        if isinstance(runs, yaml.MappingNode):
+            for step in self._yaml_step_maps(self._yaml_get(runs, "steps")):
+                found.extend(self._mapping_uses_pairs(step))
+        jobs = self._yaml_get(root, "jobs")
+        if isinstance(jobs, yaml.MappingNode):
+            for _name, job in jobs.value:
+                if not isinstance(job, yaml.MappingNode):
+                    continue
+                found.extend(self._mapping_uses_pairs(job))
+                for step in self._yaml_step_maps(self._yaml_get(job, "steps")):
+                    found.extend(self._mapping_uses_pairs(step))
+        return found
 
     def _uses_source_has_version_comment(
         self, lines: list[str], node: yaml.ScalarNode, value: str
@@ -3676,33 +3726,39 @@ class WorkflowPolicyTest(unittest.TestCase):
         return False
 
     def _unpinned_third_party_uses(self, text: str) -> list[str]:
-        """Third-party step `uses` values that are not a full pin.
+        """Third-party `uses` values that are not a full pin.
 
-        Parses the document with PyYAML and walks composite `runs.steps`
-        and workflow `jobs.*.steps`. The value is the parsed scalar, so a
-        sequence item, a key after other keys, quotes, a flow mapping, a
-        block scalar, or space before the colon are the same check. A local
-        `./` or `../` path is exempt. `docker://` passes only when the value
-        is `docker://...@sha256:` plus 64 lowercase hex digits. Any other
-        third-party value passes only when it is `action@` plus 40 lowercase
-        hex digits. Immediately after that value, and after its closing
-        quote when the scalar is quoted, the line is one space, `#`, one
-        space, then `v<int>`, `v<int>.<int>`, `v<int>.<int>.<int>`, or
-        `master YYYY-MM-DD`, and only trailing whitespace. An alias `uses`
-        is a finding. A `uses` string that appears only in a comment is
-        not a step.
+        Walks composite `runs.steps`, workflow `jobs.*.steps`, and
+        job-level `jobs.*.uses`. A local `./` or `../` path is exempt.
+        `docker://` passes only as `docker://...@sha256:` plus 64 ASCII
+        lowercase hex digits. Any other third-party value passes only as
+        `action@` plus 40 ASCII lowercase hex digits. Immediately after
+        that value, and after its closing quote when the scalar is quoted,
+        the line is one space, `#`, one space, then `v<int>`,
+        `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`.
+        Each `<int>` and the date are ASCII digits `[0-9]`. Only trailing
+        whitespace may follow.
+
+        A block scalar (`|` or `>`, including a chomping indicator or an
+        indent digit) is a finding. Its comment is not read. A YAML alias
+        `*name` is a finding, including when that alias is visited once.
+        A job-level `uses` that fails these rules is a finding. A `uses`
+        string that appears only in a comment is not a `uses`.
         """
         lines = text.splitlines()
         findings: list[str] = []
         seen: set[int] = set()
-        for node in self._step_uses_nodes(text):
-            if id(node) in seen:
-                shown = node.value.strip() if isinstance(node, yaml.ScalarNode) else ""
+        for key, node in self._all_uses_pairs(text):
+            shown = node.value.strip() if isinstance(node, yaml.ScalarNode) else ""
+            if self._uses_value_is_alias(lines, key) or id(node) in seen:
                 findings.append(f"alias: {shown}")
+                seen.add(id(node))
                 continue
             seen.add(id(node))
-            if not isinstance(node, yaml.ScalarNode):
-                findings.append(f"uses is not a scalar line {node.start_mark.line + 1}")
+            if not isinstance(node, yaml.ScalarNode) or node.style in {"|", ">"}:
+                findings.append(
+                    shown or f"uses is not a plain scalar line {node.start_mark.line + 1}"
+                )
                 continue
             value = node.value.strip()
             if value.startswith(("./", "../")):
@@ -3727,25 +3783,48 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_composite_actions_pin_third_party_shas(self) -> None:
         dtolnay = "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"
         sccache = "mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba"
-        rust_cache = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
-        install = "taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02"
         pins = {
             "rust-nightly": (
                 ROOT / ".github" / "actions" / "rust-nightly" / "action.yml",
-                [dtolnay],
+                ["dtolnay/rust-toolchain"],
             ),
             "rust-ci-setup": (
                 ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml",
-                [dtolnay, sccache, rust_cache, install],
+                [
+                    "dtolnay/rust-toolchain",
+                    "mozilla-actions/sccache-action",
+                    "Swatinem/rust-cache",
+                    "taiki-e/install-action",
+                ],
             ),
         }
         texts: dict[str, str] = {}
         for name, (path, required) in pins.items():
             text = path.read_text(encoding="utf-8")
             texts[name] = text
-            self.assertEqual(self._parsed_step_uses(text), required, name)
+            self.assertEqual(self._step_action_names(text), required, name)
             self.assertEqual(self._unpinned_third_party_uses(text), [], name)
         workflow_text = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self._step_action_names(workflow_text),
+            [
+                "actions/checkout",
+                "./.github/actions/rust-nightly",
+                "dtolnay/rust-toolchain",
+                "mozilla-actions/sccache-action",
+                "Swatinem/rust-cache",
+                "actions/checkout",
+                "dtolnay/rust-toolchain",
+                "Swatinem/rust-cache",
+                "actions/checkout",
+                "dtolnay/rust-toolchain",
+                "mozilla-actions/sccache-action",
+                "Swatinem/rust-cache",
+                "actions/upload-artifact",
+                "actions/checkout",
+                "actions/upload-artifact",
+            ],
+        )
         self.assertEqual(self._unpinned_third_party_uses(workflow_text), [])
         setup = texts["rust-ci-setup"]
         self.assertIn('version: "v0.19.0"', setup)
@@ -3827,6 +3906,37 @@ class WorkflowPolicyTest(unittest.TestCase):
             f"example/action@{sha}",
         )
         expect_fail(
+            f"\n    - uses: >- # example/action@{sha} # v1.2.3\n"
+            f"        example/action@{sha}\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: | # example/action@{sha} # v1.2.3\n"
+            f"        example/action@{sha}\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: |2-\n        example/action@{sha}\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v\u0667\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v\uff17\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v\uff12.\uff19.\uff13\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            "\n    - name: &zzq example/action@" + sha + " # v1.2.3\n"
+            "      uses: *zzq\n",
+            "alias:",
+        )
+        expect_fail(
             "\n    - uses: docker://ghcr.io/example/img:latest\n",
             "docker://ghcr.io/example/img:latest",
         )
@@ -3864,6 +3974,32 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         expect_clean("\n    # - uses: some/other-action@v1\n")
         expect_clean("\n    - uses: ./.github/actions/rust-nightly\n")
+        sccache_pin = (
+            "mozilla-actions/sccache-action@"
+            "fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11"
+        )
+        self.assertEqual(setup.count(sccache_pin), 1)
+        swapped = setup.replace(
+            sccache_pin,
+            f"mozilla-actions/sccache-action@{sha} # v1.2.3",
+            1,
+        )
+        self.assertEqual(self._step_action_names(swapped), self._step_action_names(setup))
+        self.assertEqual(self._unpinned_third_party_uses(swapped), [])
+        pinned_job = (
+            "jobs:\n  called:\n    uses: example/org/.github/workflows/called.yml@"
+            f"{sha} # v1.2.3\n"
+        )
+        self.assertEqual(self._unpinned_third_party_uses(pinned_job), [])
+        local_job = "jobs:\n  called:\n    uses: ./.github/workflows/called.yml\n"
+        self.assertEqual(self._unpinned_third_party_uses(local_job), [])
+        evil_job = "jobs:\n  evil:\n    uses: some/org/.github/workflows/evil.yml@main\n"
+        self.assertTrue(
+            any(
+                "evil.yml@main" in item
+                for item in self._unpinned_third_party_uses(evil_job)
+            )
+        )
         workflow = (
             "jobs:\n  build:\n    steps:\n      - name: bad\n"
             "        uses: some/other-action@v1\n"
