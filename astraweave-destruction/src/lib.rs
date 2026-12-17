@@ -85,6 +85,7 @@ pub struct DestructionWorld {
     query_marks: [u8; 4],
     fractured: [u64; 16],
     fractured_len: usize,
+    command_error: Option<CommandError>,
     hash_buf: Vec<u8>,
     dag_children: Box<[[u16; 8]; 2048]>,
     dag_density: Box<[i8; 2048]>,
@@ -132,6 +133,7 @@ impl DestructionWorld {
             query_marks: [0; 4],
             fractured: [0; 16],
             fractured_len: 0,
+            command_error: None,
             hash_buf: Vec::with_capacity(65_536),
             dag_children: Box::new([[0; 8]; 2048]),
             dag_density: Box::new([0; 2048]),
@@ -212,8 +214,12 @@ impl DestructionWorld {
         self.terrain.set_column_fns(fns);
     }
 
-    /// Load the chunks the carve writes, record the command, and apply it on this tick.
-    /// When a touched chunk has no slot, returns an error before any load, log entry, or notice.
+    /// Apply commands already pending for this tick, including a command restored
+    /// from a save, then load the chunks this brush writes and apply it.
+    /// When this brush has no slot, returns [`CommandError::NoChunkSlot`] and does
+    /// not load, log, or post a notice for it. A brush passed to `tick` that has
+    /// no slot stays out of the log and the terrain, and [`Self::command_error`]
+    /// is [`CommandError::NoChunkSlot`].
     pub fn apply_brush_now(&mut self, brush: crate::command::Brush) -> Result<(), CommandError> {
         let cmd = DestructionCommand {
             tick: self.tick,
@@ -222,12 +228,33 @@ impl DestructionWorld {
             kind: CommandKind::Brush(brush),
         };
         validate(&cmd)?;
+        self.command_error = None;
+        let due = self.take_due();
+        let had_due = due.1 > 0;
+        if had_due {
+            self.apply_listed(&due.0, due.1, true);
+        }
         if !self.terrain.brush_has_slots(brush) {
+            if had_due {
+                self.finish_tick();
+            }
+            self.command_error = Some(CommandError::NoChunkSlot);
             return Err(CommandError::NoChunkSlot);
         }
-        self.load_brush_chunks(brush);
-        self.enqueue(cmd)?;
-        self.tick();
+        if let Err(err) = self.enqueue(cmd) {
+            if had_due {
+                self.finish_tick();
+            }
+            return Err(err);
+        }
+        let pending_error = self.command_error.take();
+        let due = self.take_due();
+        self.apply_listed(&due.0, due.1, false);
+        self.finish_tick();
+        if let Some(err) = self.command_error {
+            return Err(err);
+        }
+        self.command_error = pending_error;
         Ok(())
     }
 
@@ -255,6 +282,12 @@ impl DestructionWorld {
 
     pub fn log_len(&self) -> usize {
         self.log.len()
+    }
+
+    /// The error from the last `tick` or [`Self::apply_brush_now`] whose command
+    /// was not applied. `None` when that call applied its commands.
+    pub fn command_error(&self) -> Option<CommandError> {
+        self.command_error
     }
 
     pub fn late_join_closed(&self) -> bool {
@@ -448,8 +481,14 @@ impl DestructionWorld {
     }
 
     pub fn tick(&mut self) {
+        self.command_error = None;
+        let due = self.take_due();
+        self.apply_listed(&due.0, due.1, true);
+        self.finish_tick();
+    }
+
+    fn take_due(&mut self) -> ([DestructionCommand; MAX_DUE], usize) {
         let now = self.tick;
-        self.applied_len = 0;
         let mut due = [self.applied[0]; MAX_DUE];
         let mut due_len = 0;
         let mut index = 0;
@@ -465,8 +504,23 @@ impl DestructionWorld {
             }
         }
         due[..due_len].sort_by_key(command_ord);
+        (due, due_len)
+    }
+
+    fn apply_listed(
+        &mut self,
+        due: &[DestructionCommand; MAX_DUE],
+        due_len: usize,
+        reset_applied: bool,
+    ) {
+        if reset_applied {
+            self.applied_len = 0;
+        }
         for cmd in due.iter().take(due_len).copied() {
-            if self.apply(cmd).is_err() {
+            if let Err(err) = self.apply(cmd) {
+                if self.command_error.is_none() {
+                    self.command_error = Some(err);
+                }
                 continue;
             }
             self.log.push(cmd);
@@ -475,6 +529,10 @@ impl DestructionWorld {
                 self.applied_len += 1;
             }
         }
+    }
+
+    fn finish_tick(&mut self) {
+        let now = self.tick;
         if self.graph.dirty {
             self.graph.snapshot_dynamic();
             self.graph.solve();
@@ -1714,6 +1772,164 @@ mod tests {
             .unwrap();
         assert!(world.terrain().surface_y(16, 16) < before);
         assert!(world.terrain().is_loaded((0, 0)));
+    }
+
+    fn enqueue_at(world: &mut DestructionWorld, brush: Brush) {
+        world
+            .enqueue(DestructionCommand {
+                tick: world.tick_index(),
+                seq: 0,
+                entity_id: 0,
+                kind: CommandKind::Brush(brush),
+            })
+            .unwrap();
+    }
+
+    fn assert_same_tick_refusal(world: &mut DestructionWorld) {
+        let err = world
+            .apply_brush_now(shape_at(BrushShape::Sphere, [80, 0, 48], 1, [0, 0, 0]))
+            .unwrap_err();
+        assert_eq!(err, CommandError::NoChunkSlot);
+        assert_eq!(world.command_error(), Some(CommandError::NoChunkSlot));
+        assert_eq!(world.log_len(), 4);
+        assert!(world.terrain().surface_y(80, 16) < 0);
+        assert_eq!(world.terrain().surface_y(80, 48), 0);
+        assert!(!world.terrain().is_loaded((2, 1)));
+        for (x, z) in [(48, 16), (16, 48), (48, 48)] {
+            assert!(world.terrain().surface_y(x, z) < 0);
+        }
+    }
+
+    #[test]
+    fn pending_brush_cannot_steal_the_slot_from_apply_brush_now() {
+        let mut world = DestructionWorld::new(1, 0);
+        for origin in [[48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 1, [0, 0, 0]))
+                .unwrap();
+        }
+        enqueue_at(
+            &mut world,
+            shape_at(BrushShape::Sphere, [80, 0, 16], 1, [0, 0, 0]),
+        );
+        assert_same_tick_refusal(&mut world);
+
+        let mut saved_world = DestructionWorld::new(1, 0);
+        for origin in [[48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            saved_world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 1, [0, 0, 0]))
+                .unwrap();
+        }
+        enqueue_at(
+            &mut saved_world,
+            shape_at(BrushShape::Sphere, [80, 0, 16], 1, [0, 0, 0]),
+        );
+        let bytes = saved_world.persist_bytes();
+        let mut restored = DestructionWorld::restore(&bytes).unwrap();
+        assert_same_tick_refusal(&mut restored);
+
+        let mut woven = DestructionWorld::new(1, 0);
+        for origin in [[48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            woven
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 1, [0, 0, 0]))
+                .unwrap();
+        }
+        woven
+            .enqueue_weave(
+                woven.tick_index(),
+                0,
+                Weave {
+                    origin: [80, 0, 16],
+                    radius: 1,
+                    density_delta: -40,
+                    decay: Fixed64::from_int(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            woven
+                .apply_brush_now(shape_at(BrushShape::Sphere, [80, 0, 48], 1, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::NoChunkSlot
+        );
+        assert!(woven.terrain().is_loaded((2, 0)));
+        assert!(!woven.terrain().is_loaded((2, 1)));
+        assert_eq!(woven.terrain().surface_y(80, 48), 0);
+        for (x, z) in [(48, 16), (16, 48), (48, 48)] {
+            assert!(woven.terrain().surface_y(x, z) < 0);
+        }
+    }
+
+    #[test]
+    fn tick_refuses_a_brush_when_the_table_is_full() {
+        let mut world = DestructionWorld::new(1, 0);
+        for origin in [[16, 0, 16], [48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 2, [0, 0, 0]))
+                .unwrap();
+        }
+        let log_len = world.log_len();
+        let base = world.terrain().surface_y(80, 80);
+        let seeds = [(16i32, 16i32), (48, 16), (16, 48), (48, 48)];
+        let heights = seeds.map(|(x, z)| world.terrain().surface_y(x, z));
+        enqueue_at(
+            &mut world,
+            shape_at(BrushShape::Sphere, [80, 0, 80], 1, [0, 0, 0]),
+        );
+        let mut notices = [GeometryNotice {
+            tick: 0,
+            x0: 0,
+            y0: 0,
+            z0: 0,
+            x1: 0,
+            y1: 0,
+            z1: 0,
+            reason: 0,
+        }; 8];
+        world.drain_geometry_notices(&mut notices);
+        world.tick();
+        assert_eq!(world.command_error(), Some(CommandError::NoChunkSlot));
+        assert_eq!(world.log_len(), log_len);
+        assert_eq!(world.terrain().surface_y(80, 80), base);
+        assert_eq!(world.drain_geometry_notices(&mut notices), 0);
+        assert!(!world.terrain().is_loaded((2, 2)));
+        for ((x, z), height) in seeds.into_iter().zip(heights) {
+            assert!(height < 0);
+            assert_eq!(world.terrain().surface_y(x, z), height);
+        }
+    }
+
+    #[test]
+    fn weave_on_a_full_table_keeps_edited_columns() {
+        let mut world = DestructionWorld::new(1, 0);
+        for origin in [[16, 0, 16], [48, 0, 16], [16, 0, 48], [48, 0, 48]] {
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, origin, 2, [0, 0, 0]))
+                .unwrap();
+        }
+        let seeds = [(16i32, 16i32), (48, 16), (16, 48), (48, 48)];
+        let heights = seeds.map(|(x, z)| world.terrain().surface_y(x, z));
+        world
+            .enqueue_weave(
+                world.tick_index(),
+                0,
+                Weave {
+                    origin: [80, 0, 80],
+                    radius: 1,
+                    density_delta: -40,
+                    decay: Fixed64::from_int(1),
+                },
+            )
+            .unwrap();
+        world.tick();
+        assert!(!world.terrain().is_loaded((2, 2)));
+        for ((x, z), height) in seeds.into_iter().zip(heights) {
+            assert!(height < 0);
+            assert_eq!(world.terrain().surface_y(x, z), height);
+            assert!(world
+                .terrain()
+                .is_loaded((x.div_euclid(32), z.div_euclid(32))));
+        }
     }
 
     #[test]
