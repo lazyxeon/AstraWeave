@@ -3047,8 +3047,11 @@ mod tests {
     /// is tracked in #876. `pub` and `pub(crate)`
     /// count. A function in an impl, a trait, or an extern block counts.
     /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
-    /// compared with `unraw()`. Zero of either item fails, and so does a
-    /// second one. The attribute directly above the item is its last outer
+    /// compared with `unraw()`. Whitespace and comments between the keyword
+    /// and the name still count, including a newline, a line comment, a
+    /// nested block comment, U+0085, U+2028, and U+2029. Zero of either item
+    /// fails, and so does a second one. The attribute directly above the item
+    /// is its last outer
     /// attribute, and that attribute has to parse as `cfg(feature = "ollama")`
     /// with no extra tokens. The path is `cfg`, the key is `feature`, and the
     /// value is `ollama`. `cfg_attr` is not that attribute. A doc comment
@@ -3059,29 +3062,21 @@ mod tests {
     ///
     /// A `struct ReadWait` or `fn next_read_wait` written in a macro body or
     /// in a macro invocation's tokens counts as an ungated item, including an
-    /// optional `r#` before the name. A `macro_rules!` transcriber that puts a
-    /// `$` metavar in item-keyword position is an error. That position is the
-    /// start of a `{}` group, or the token after `;`, an attribute, `pub`,
-    /// `unsafe`, or `async`. `$kw $name` with the keyword passed as `:tt` is
-    /// that error. A `$` metavar in item-name position after `struct`, `fn`,
-    /// `enum`, `union`, `type`, `mod`, `const`, `static`, `trait`, `impl`,
-    /// `use`, or `macro_rules!` is an error. `struct $name`, `fn $name`, and
-    /// `mod $name` are that error, at any nesting depth. The metavar is not
-    /// bound, and an invocation is not required. A string, byte string, or C
-    /// string in those tokens does not. The same tokens inside
-    /// `#[cfg(test)] mod tests` are skipped with that module. A `#[cfg(test)]`
-    /// module with any other name is scanned.
+    /// optional `r#` before the name. Any `$` token in a `macro_rules!`
+    /// transcriber is an error. The transcriber may be delimited by `{}`,
+    /// `()`, or `[]`, and the `$` may be nested in a group, after `extern`
+    /// and an ABI string, or beside `!` or `=` (`include $b (...)`,
+    /// `#[path $eq ...]`). A `$` that appears only in the matcher is not that
+    /// error. A `$` inside a string, byte string, or C string is not a token.
+    /// The metavar is not bound, and an invocation is not required. The same
+    /// tokens inside `#[cfg(test)] mod tests` are skipped with that module.
+    /// A `#[cfg(test)]` module with any other name is scanned.
     ///
     /// `include!` and `r#include!` outside that test module are errors,
-    /// including when the macro is only tokens in a macro body. A `$` metavar
-    /// followed by `!` in a `macro_rules!` transcriber is the same error,
-    /// including when a `?`, `*`, or `+` sits between a repetition and the
-    /// `!`. The invocation may pass `include` or `r#include`. `#[path]`,
+    /// including when the macro is only tokens in a macro body. `#[path]`,
     /// `#[r#path]`, a `cfg_attr` whose tokens contain `path =`, and a `#[path]`
-    /// written in a macro body are errors. A `$` metavar followed by `=`
-    /// inside an attribute in a `macro_rules!` transcriber is the same error.
-    /// The invocation may pass `path` or `r#path`. The other file is not read.
-    /// A plain `mod name;` is not one of those errors. Its file is not opened.
+    /// written in a macro body are errors. The other file is not read. A
+    /// plain `mod name;` is not one of those errors. Its file is not opened.
     /// Items in that file are not scanned. That scan is tracked in #876.
     ///
     /// A `mod` is skipped only when its ident is `tests` and it carries outer
@@ -3102,12 +3097,11 @@ mod tests {
     /// definitions. The ollama attribute has to be the last outer attribute:
     /// one that follows it is not the gate, and a doc comment before it still
     /// is. A `mod tests` written in a string or a comment does not hide a
-    /// later struct. `mod r#tests` is scanned. A `macro_rules!` transcriber
-    /// that writes `struct $name`, `fn $name`, `mod $name`, or `$kw $name` is
-    /// an error. `include!`, `r#include!`, a `$` metavar followed by `!`,
-    /// `#[path]`, `#[r#path]`, a `$` metavar followed by `=` inside an
-    /// attribute, and a `cfg_attr` that contains `path =` are errors. A plain
-    /// `mod name;` is not. Items in that file are not scanned (#876).
+    /// later struct. `mod r#tests` is scanned. Whitespace or a comment between
+    /// the keyword and the name still counts. Any `$` in a `macro_rules!`
+    /// transcriber is an error. `include!`, `r#include!`, `#[path]`,
+    /// `#[r#path]`, and a `cfg_attr` that contains `path =` are errors. A
+    /// plain `mod name;` is not. Items in that file are not scanned (#876).
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3548,6 +3542,54 @@ mod tests {
         }
     }
 
+    /// Kills a matcher that keeps the name on the keyword's line. A newline,
+    /// including the end of a line comment, is a separator. `r#` still sits
+    /// immediately before the name.
+    #[test]
+    fn ollama_gate_counts_a_split_line() {
+        for tail in ["struct\nReadWait {}\n", "struct\nr#ReadWait {}\n"] {
+            assert_second_struct(&read_wait_fixture(tail));
+        }
+        for tail in [
+            "fn\nnext_read_wait() {}\n",
+            "fn\nr#next_read_wait() {}\n",
+            "fn // note\nnext_read_wait() {}\n",
+        ] {
+            assert_second_fn(&read_wait_fixture(tail));
+        }
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+2028 is
+    /// `char::is_whitespace` and stays on one line.
+    #[test]
+    fn ollama_gate_counts_a_line_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{2028}ReadWait {}\n"));
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+0085 is
+    /// `char::is_whitespace`.
+    #[test]
+    fn ollama_gate_counts_a_next_line_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{0085}ReadWait {}\n"));
+    }
+
+    /// Kills a matcher that accepts only ASCII whitespace. U+2029 is
+    /// `char::is_whitespace`.
+    #[test]
+    fn ollama_gate_counts_a_paragraph_separator() {
+        assert_second_struct(&read_wait_fixture("struct\u{2029}ReadWait {}\n"));
+    }
+
+    /// Kills a matcher that does not treat a block comment between the
+    /// keyword and the name as a separator. The comment is multi-line and
+    /// nested, so a same-line ASCII skip does not reach the name.
+    #[test]
+    fn ollama_gate_counts_a_block_comment_between_keyword_and_name() {
+        assert_second_struct(&read_wait_fixture(
+            "struct /* between\n/* nested */\n*/ ReadWait {}\n",
+        ));
+    }
+
     /// A `struct ReadWait` written in a `macro_rules!` body is an ungated item.
     #[test]
     fn ollama_gate_counts_a_struct_inside_macro_rules() {
@@ -3737,6 +3779,43 @@ mod tests {
             "macro_rules! aw_mod {\n($name:ident) => {\nmod $name;\n};\n}\naw_mod!(aw874_hidden);\n",
             "macro_rules! aw_def {\n($name:ident) => {\nmod $name;\n};\n}\nmacro_rules! aw_use {\n() => {\naw_def!(aw874_hidden);\n};\n}\n",
             "macro_rules! aw_outer {\n() => {\nmacro_rules! aw_inner {\n($name:ident) => {\nmod $name;\n};\n}\n};\n}\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
+    }
+
+    /// Any `$` in a `()`, `[]`, or pasted `()` transcriber is an error.
+    /// `$kw $name` in a brace body is a different test.
+    #[test]
+    fn ollama_gate_rejects_a_dollar_in_a_group_transcriber() {
+        for tail in [
+            "macro_rules! aw_kw {\n($kw:tt, $name:ident) => (\n$kw $name { pub y: u8 }\n);\n}\naw_kw!(struct, ReadWait);\n",
+            "macro_rules! aw_kw {\n($kw:tt, $name:ident) => [\n$kw $name { pub y: u8 }\n];\n}\naw_kw!(struct, ReadWait);\n",
+            "macro_rules! aw_paste {\n($($t:tt)*) => ( $($t)* );\n}\nmacro_rules! aw_kw {\n($kw:tt, $name:ident) => {\naw_paste!($kw $name { pub y: u8 })\n};\n}\naw_kw!(struct, ReadWait);\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
+    }
+
+    /// Any `$` after `extern` and an ABI string is an error.
+    #[test]
+    fn ollama_gate_rejects_a_dollar_after_extern() {
+        for tail in [
+            "macro_rules! aw_kw {\n($kw:tt, $name:ident) => {\nextern \"C\" $kw $name() {}\n};\n}\naw_kw!(fn, next_read_wait);\n",
+            "macro_rules! aw_kw {\n($kw:tt, $name:ident) => {\npub(crate) unsafe extern \"C\" $kw $name() {}\n};\n}\naw_kw!(fn, next_read_wait);\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
+    }
+
+    /// A `$` before `!` or `=` is an error. The invocation passes that token.
+    #[test]
+    fn ollama_gate_rejects_a_dollar_beside_a_passed_token() {
+        for tail in [
+            "macro_rules! aw_inc {\n($b:tt) => {\ninclude $b (\"aw874_read_wait.rs\");\n};\n}\naw_inc!(!);\n",
+            "macro_rules! aw_inc {\n($b:tt) => {\nr#include $b (\"aw874_read_wait.rs\");\n};\n}\naw_inc!(!);\n",
+            "macro_rules! aw_path {\n($eq:tt) => {\n#[path $eq \"aw874_read_wait.rs\"]\nmod aw874_hidden;\n};\n}\naw_path!(=);\n",
+            "macro_rules! aw_path {\n($eq:tt) => {\n#[cfg_attr(all(), path $eq \"aw874_read_wait.rs\")]\nmod aw874_hidden;\n};\n}\naw_path!(=);\n",
         ] {
             assert_metavar_rejected(&read_wait_fixture(tail));
         }
@@ -4257,6 +4336,11 @@ mod tests {
                     continue;
                 }
                 if input.peek(syn::Token![$]) {
+                    // Any `$` in a transcriber is unbound. The matcher is not
+                    // a transcriber, so `($name:ident)` before `=>` stays.
+                    if in_transcriber {
+                        self.item_metavar = true;
+                    }
                     self.consume_metavar(input, in_transcriber, in_attr)?;
                     let bang = input.peek(syn::Token![!]);
                     let eq = input.peek(syn::Token![=]);
@@ -4267,9 +4351,6 @@ mod tests {
                         self.fail_closed(
                             "#[path] module is not scanned; the gate cannot see that file",
                         );
-                    }
-                    if at_item && in_transcriber && !bang && !eq {
-                        self.item_metavar = true;
                     }
                     at_item = false;
                     continue;
