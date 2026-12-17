@@ -2908,7 +2908,7 @@ def assert_mutation_ai_scoring_uses_strict_eval(text: str) -> None:
 # ci.yml marketplace actions, resolved from the tag each moving ref points at.
 # checkout v7 -> v7.0.1, upload-artifact v7 -> v7.0.2, download-artifact v8 -> v8.0.2.
 _CI_ACTION_PINS: dict[str, tuple[str, str, int]] = {
-    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1", 12),
+    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1", 14),
     "actions/upload-artifact": ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2", 3),
     "actions/download-artifact": ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2", 3),
 }
@@ -3100,10 +3100,38 @@ def assert_ci_checkouts_drop_credentials(text: str) -> None:
             with_ = step.get("with") or {}
             if with_.get("persist-credentials") is not False:
                 raise AssertionError(f"{job_name} step {index} persists credentials")
-    if count != 12:
-        raise AssertionError(f"ci.yml checkouts: {count}, expected 12")
-    if text.count("persist-credentials: false") != 12:
-        raise AssertionError("persist-credentials: false count is not 12")
+    if count != 14:
+        raise AssertionError(f"ci.yml checkouts: {count}, expected 14")
+    if text.count("persist-credentials: false") != 14:
+        raise AssertionError("persist-credentials: false count is not 14")
+
+
+# A path token, not a suffix of a longer name (`myscripts/` does not match).
+_CI_REPO_SCRIPT = re.compile(r"(?:^|[^\w./-])(?:\./)?scripts/")
+
+
+def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
+    """A run that names scripts/ must follow actions/checkout in that job.
+
+    The credential count stays the same when a checkout step is only moved
+    below the script. GitHub still starts that step with an empty workspace.
+    """
+    doc = _ci_load(text)
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        saw_checkout = False
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses") or "")
+            if uses.startswith("actions/checkout@"):
+                saw_checkout = True
+            run = step.get("run")
+            if isinstance(run, str) and _CI_REPO_SCRIPT.search(run) and not saw_checkout:
+                raise AssertionError(
+                    f"{job_name} step {index} runs a repo script before checkout"
+                )
 
 
 def assert_ci_permissions(text: str) -> None:
@@ -4615,9 +4643,35 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_ci_yml_checkouts_drop_credentials(self) -> None:
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         assert_ci_checkouts_drop_credentials(text)
+        assert_ci_repo_scripts_follow_checkout(text)
         mutant = text.replace("          persist-credentials: false\n", "", 1)
         with self.assertRaises(AssertionError):
             assert_ci_checkouts_drop_credentials(mutant)
+        # Checkout still counts, and still drops credentials. It is after the
+        # script, so the workspace is empty when bash looks up the file.
+        checkout = (
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "\n"
+        )
+        head = (
+            checkout
+            + "      - name: Require the gate and every heavy job that had work to do\n"
+        )
+        tail = "      - name: Require the gate and every heavy job that had work to do\n"
+        self.assertEqual(text.count(head), 1)
+        moved = text.replace(head, tail, 1).replace(
+            "\n  test-full:\n",
+            "\n" + checkout + "  test-full:\n",
+            1,
+        )
+        self.assertNotEqual(moved, text)
+        assert_ci_checkouts_drop_credentials(moved)
+        assert_ci_action_pins(moved)
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(moved)
 
     def test_ci_yml_permissions_stay_contents_read(self) -> None:
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")

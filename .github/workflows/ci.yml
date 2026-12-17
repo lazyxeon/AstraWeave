@@ -510,6 +510,11 @@ jobs:
     if: always() && github.event_name == 'pull_request'
     timeout-minutes: 5
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Require the gate and every heavy job that had work to do
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
@@ -720,6 +725,11 @@ jobs:
       needs.gate.result == 'success'
     timeout-minutes: 5
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Require the archive build and every partition
         env:
           BUILD_RESULT: ${{ needs.test-full-windows-build.result }}
