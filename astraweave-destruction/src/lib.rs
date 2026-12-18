@@ -3132,7 +3132,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_rejects_duplicate_debris_and_a_max_counter() {
+    fn snapshot_rejects_duplicate_debris_and_occupied_max_id() {
         let bytes = DestructionWorld::new(1, 0).persist_bytes();
         let (_, node_at) = state_at(&bytes);
         let debris = node_at + 8;
