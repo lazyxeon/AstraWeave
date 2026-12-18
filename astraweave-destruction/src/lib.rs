@@ -92,6 +92,37 @@ pub struct DestructionWorld {
     dag_leaf: Box<[u8; 2048]>,
 }
 
+fn collect_due(
+    pending: &mut Vec<DestructionCommand>,
+    now: u64,
+) -> ([DestructionCommand; MAX_DUE], usize) {
+    let blank = DestructionCommand {
+        tick: 0,
+        seq: 0,
+        entity_id: 0,
+        kind: CommandKind::Anchor(Anchor {
+            node_id: 0,
+            anchored: false,
+        }),
+    };
+    let mut due = [blank; MAX_DUE];
+    let mut due_len = 0usize;
+    let mut index = 0usize;
+    while index < pending.len() {
+        if pending[index].tick == now {
+            if due_len < MAX_DUE {
+                due[due_len] = pending[index];
+                due_len += 1;
+            }
+            pending.swap_remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    due[..due_len].sort_by_key(command_ord);
+    (due, due_len)
+}
+
 impl DestructionWorld {
     pub fn new(seed: u64, ground_top: i32) -> Self {
         let mut terrain = Terrain::new(ground_top);
@@ -214,12 +245,12 @@ impl DestructionWorld {
         self.terrain.set_column_fns(fns);
     }
 
-    /// Apply this brush on this tick the same way as `enqueue` then `tick` when every brush for the tick has a slot.
+    /// Apply this brush on this tick the same way as `enqueue` then `tick` when every brush in the due list has a slot.
+    /// The due list is the same selection and order as `take_due`, including this brush and any command past the 16-command cap.
     /// `command_error` is cleared first, including when `validate` rejects the brush.
-    /// When this brush, or a brush already pending for this tick, has no slot, returns
-    /// [`CommandError::NoChunkSlot`] before any load, log entry, notice, or tick advance.
-    /// Pending commands stay pending.
-    /// A full log returns [`CommandError::LogFull`] the same way `enqueue` does: late join closes, the tick does not advance, and a command already due stays pending.
+    /// [`CommandError::NoChunkSlot`] returns before `tick` when a brush in that list has no slot.
+    /// That return, a `validate` error, and [`CommandError::LogFull`] do not advance the tick, and they leave the log, the terrain, and pending commands unchanged.
+    /// A due command that fails inside `tick` with another error, such as [`CommandError::BadSnapshot`] from a pending `SpawnBond` whose endpoints are missing, runs the same way as `enqueue` then `tick`: the tick advances, and this call returns that error.
     /// The call returns `Ok` only when [`Self::command_error`] is `None`.
     pub fn apply_brush_now(&mut self, brush: crate::command::Brush) -> Result<(), CommandError> {
         self.command_error = None;
@@ -231,7 +262,6 @@ impl DestructionWorld {
         };
         validate(&cmd)?;
         if self.log.len() + self.pending.len() >= MAX_LOG_COMMANDS {
-            self.late_join_closed = true;
             return Err(CommandError::LogFull);
         }
         if !self.brush_tick_fits(brush) {
@@ -246,39 +276,17 @@ impl DestructionWorld {
         }
     }
 
-    /// True when every brush `tick` would apply this turn, including `brush`, has a slot.
-    /// A weave claims the slots it can and does not fail the check.
+    /// True when every brush in this tick's due list, including `brush`, has a slot.
+    /// The list is the one `take_due` would apply after `enqueue`. A weave claims the slots it can and does not fail the check.
     fn brush_tick_fits(&self, brush: crate::command::Brush) -> bool {
-        let now = self.tick;
-        let blank = DestructionCommand {
-            tick: 0,
-            seq: 0,
-            entity_id: 0,
-            kind: CommandKind::Anchor(Anchor {
-                node_id: 0,
-                anchored: false,
-            }),
-        };
-        let mut due = [blank; MAX_DUE];
-        let mut due_len = 0usize;
-        for cmd in &self.pending {
-            if cmd.tick != now || due_len >= MAX_DUE {
-                continue;
-            }
-            due[due_len] = *cmd;
-            due_len += 1;
-        }
-        if due_len >= MAX_DUE {
-            return false;
-        }
-        due[due_len] = DestructionCommand {
-            tick: now,
+        let mut pending = self.pending.clone();
+        pending.push(DestructionCommand {
+            tick: self.tick,
             seq: self.next_seq,
             entity_id: 0,
             kind: CommandKind::Brush(brush),
-        };
-        due_len += 1;
-        due[..due_len].sort_by_key(command_ord);
+        });
+        let (due, due_len) = collect_due(&mut pending, self.tick);
         let mut marks = self.terrain.slot_marks();
         for cmd in due.iter().take(due_len) {
             match cmd.kind {
@@ -335,9 +343,10 @@ impl DestructionWorld {
     /// The first command error from the last `tick` or [`Self::apply_brush_now`].
     /// Both clear it at the start. `apply_brush_now` clears it before `validate`.
     /// `None` when `apply_brush_now` returns `Ok`, and when `validate` or a full log rejects that call.
-    /// `Some(NoChunkSlot)` when that call does not apply a brush because it has no slot.
-    /// `apply_brush_now` does not advance the tick when it returns an error.
-    /// `tick` still advances after it records `NoChunkSlot` for a brush that has no slot.
+    /// `Some(NoChunkSlot)` when a brush in the due list has no slot. That return is before `tick`, so the tick does not advance.
+    /// `validate` and `LogFull` also return before `tick` and leave `command_error` as `None`.
+    /// Another error from a due command, such as `BadSnapshot` from a pending `SpawnBond` whose endpoints are missing, is recorded during `tick`. That tick advances, and `apply_brush_now` returns the same error.
+    /// `tick` still advances after it records `NoChunkSlot` for a brush that was already pending.
     pub fn command_error(&self) -> Option<CommandError> {
         self.command_error
     }
@@ -540,23 +549,7 @@ impl DestructionWorld {
     }
 
     fn take_due(&mut self) -> ([DestructionCommand; MAX_DUE], usize) {
-        let now = self.tick;
-        let mut due = [self.applied[0]; MAX_DUE];
-        let mut due_len = 0;
-        let mut index = 0;
-        while index < self.pending.len() {
-            if self.pending[index].tick == now {
-                if due_len < MAX_DUE {
-                    due[due_len] = self.pending[index];
-                    due_len += 1;
-                }
-                self.pending.swap_remove(index);
-            } else {
-                index += 1;
-            }
-        }
-        due[..due_len].sort_by_key(command_ord);
-        (due, due_len)
+        collect_due(&mut self.pending, self.tick)
     }
 
     fn apply_listed(
@@ -2094,6 +2087,132 @@ mod tests {
         assert_eq!(world.log_len(), log_len);
         assert_eq!(world.persist_bytes(), saved);
         assert_eq!(world.terrain().surface_y(80, 16), 0);
+    }
+
+    fn push_due(world: &mut DestructionWorld, cmd: DestructionCommand) {
+        world.enqueue_preserving_seq(cmd).unwrap();
+    }
+
+    #[test]
+    fn tied_seq_refuses_before_the_tick_advances() {
+        let mut world = DestructionWorld::new(1, 0);
+        for chunk in [(2, 0), (3, 0), (4, 0)] {
+            world.terrain.load(chunk);
+        }
+        push_due(
+            &mut world,
+            DestructionCommand {
+                tick: 0,
+                seq: 1,
+                entity_id: 0,
+                kind: CommandKind::Anchor(Anchor {
+                    node_id: 0,
+                    anchored: false,
+                }),
+            },
+        );
+        push_due(
+            &mut world,
+            DestructionCommand {
+                tick: 0,
+                seq: 5,
+                entity_id: 0,
+                kind: CommandKind::Brush(shape_at(BrushShape::Sphere, [80, 0, 16], 1, [0, 0, 0])),
+            },
+        );
+        push_due(
+            &mut world,
+            DestructionCommand {
+                tick: 0,
+                seq: 5,
+                entity_id: 0,
+                kind: CommandKind::Weave(Weave {
+                    origin: [31, 0, 31],
+                    radius: 7,
+                    density_delta: -40,
+                    decay: Fixed64::from_int(1),
+                }),
+            },
+        );
+        world.next_seq = 6;
+        let saved = world.persist_bytes();
+        let loaded = [(0, 0), (2, 0), (3, 0), (4, 0)];
+        assert_eq!(
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, [80, 0, 16], 1, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::NoChunkSlot
+        );
+        assert_eq!(world.command_error(), Some(CommandError::NoChunkSlot));
+        assert_eq!(world.tick_index(), 0);
+        assert_eq!(world.log_len(), 0);
+        assert_eq!(world.persist_bytes(), saved);
+        for chunk in loaded {
+            assert!(world.terrain().is_loaded(chunk));
+        }
+    }
+
+    #[test]
+    fn sixteen_due_anchors_still_dig() {
+        for count in [16u32, 17, 20] {
+            let mut now = DestructionWorld::new(1, 0);
+            let mut queued = DestructionWorld::new(1, 0);
+            for seq in 1..=count {
+                let cmd = DestructionCommand {
+                    tick: 0,
+                    seq,
+                    entity_id: 0,
+                    kind: CommandKind::Anchor(Anchor {
+                        node_id: 0,
+                        anchored: false,
+                    }),
+                };
+                push_due(&mut now, cmd);
+                push_due(&mut queued, cmd);
+            }
+            let brush = shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]);
+            now.apply_brush_now(brush).unwrap();
+            enqueue_at(&mut queued, brush);
+            queued.tick();
+            assert_eq!(now.tick_index(), 1);
+            assert_eq!(now.terrain().surface_y(16, 16), -4);
+            assert_eq!(now.state_hash(), queued.state_hash());
+            assert_eq!(now.persist_bytes(), queued.persist_bytes());
+            assert_eq!(now.command_error(), None);
+        }
+    }
+
+    #[test]
+    fn pending_spawn_bond_error_matches_enqueue_then_tick() {
+        let mut now = DestructionWorld::new(1, 0);
+        let mut queued = DestructionWorld::new(1, 0);
+        let bond = DestructionCommand {
+            tick: 0,
+            seq: 1,
+            entity_id: 0,
+            kind: CommandKind::SpawnBond(SpawnBond {
+                a: 1,
+                b: 2,
+                strength: Fixed64::from_int(1),
+                area: Fixed64::from_int(1),
+            }),
+        };
+        push_due(&mut now, bond);
+        push_due(&mut queued, bond);
+        let brush = shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]);
+        assert_eq!(
+            now.apply_brush_now(brush).unwrap_err(),
+            CommandError::BadSnapshot
+        );
+        enqueue_at(&mut queued, brush);
+        queued.tick();
+        assert_eq!(now.command_error(), Some(CommandError::BadSnapshot));
+        assert_eq!(queued.command_error(), Some(CommandError::BadSnapshot));
+        assert_eq!(now.tick_index(), 1);
+        assert_eq!(now.log_len(), queued.log_len());
+        assert!(now.log_len() >= 1);
+        assert_eq!(now.terrain().surface_y(16, 16), -4);
+        assert_eq!(now.persist_bytes(), queued.persist_bytes());
     }
 
     #[test]
