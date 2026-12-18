@@ -177,7 +177,7 @@ impl DestructionWorld {
         world.reload_chunk_on_tick = Some(60);
         let half = [Fixed64::from_int(1); 3];
         let post = PieceFlags::ANCHOR.bits() | PieceFlags::CLIMBABLE.bits();
-        world.push_script(spawn_node(
+        world.script(spawn_node(
             0,
             1,
             Fixed64::from_int(20),
@@ -185,7 +185,7 @@ impl DestructionWorld {
             half,
             post,
         ));
-        world.push_script(spawn_node(
+        world.script(spawn_node(
             0,
             1,
             Fixed64::from_int(20),
@@ -193,7 +193,7 @@ impl DestructionWorld {
             half,
             post,
         ));
-        world.push_script(spawn_node(
+        world.script(spawn_node(
             0,
             1,
             Fixed64::from_int(80),
@@ -201,31 +201,40 @@ impl DestructionWorld {
             half,
             PieceFlags::ANTI_CLIMB.bits(),
         ));
-        world.push_script(spawn_bond(
+        world.script(spawn_bond(
             0,
             1,
             3,
             Fixed64::from_int(100),
             Fixed64::from_int(1),
         ));
-        world.push_script(spawn_bond(
+        world.script(spawn_bond(
             0,
             2,
             3,
             Fixed64::from_int(100),
             Fixed64::from_int(1),
         ));
-        world.push_script(impact(10, 1, Fixed64::from_int(-2), Fixed64::from_int(10)));
-        world.push_script(explosion(20, 1));
-        world.push_script(dig(40));
-        world.push_script(fill(50));
+        world.script(impact(10, 1, Fixed64::from_int(-2), Fixed64::from_int(10)));
+        world.script(explosion(20, 1));
+        world.script(dig(40));
+        world.script(fill(50));
         world
     }
 
-    fn push_script(&mut self, mut cmd: DestructionCommand) {
+    fn script(&mut self, cmd: DestructionCommand) {
+        self.push_script(cmd).expect("script seq fits");
+    }
+
+    fn push_script(&mut self, mut cmd: DestructionCommand) -> Result<(), CommandError> {
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(CommandError::CounterExhausted)?;
         cmd.seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq = next;
         self.pending.push(cmd);
+        Ok(())
     }
 
     pub fn tick_index(&self) -> u64 {
@@ -249,7 +258,7 @@ impl DestructionWorld {
     /// The due list is the same selection and order as `take_due`, which keeps at most 16 commands and counts this brush. A command past that cap is dropped in `swap_remove` visit order before sorting, the same way `take_due` drops it, so a dropped command is neither checked for `NoChunkSlot` nor applied.
     /// `command_error` is cleared first, including when `validate` rejects the brush.
     /// [`CommandError::NoChunkSlot`] returns before `tick` when a brush in that list has no slot.
-    /// That return, a `validate` error, and [`CommandError::LogFull`] do not advance the tick, and they leave the log, the terrain, and pending commands unchanged.
+    /// That return, a `validate` error, [`CommandError::LogFull`], and [`CommandError::CounterExhausted`] do not advance the tick, and they leave the log, the terrain, and pending commands unchanged.
     /// A due command that fails inside `tick` with another error, such as [`CommandError::BadSnapshot`] from a pending `SpawnBond` whose endpoints are missing, runs the same way as `enqueue` then `tick`: the tick advances, and this call returns that error.
     /// The call returns `Ok` only when [`Self::command_error`] is `None`.
     pub fn apply_brush_now(&mut self, brush: crate::command::Brush) -> Result<(), CommandError> {
@@ -261,6 +270,9 @@ impl DestructionWorld {
             kind: CommandKind::Brush(brush),
         };
         validate(&cmd)?;
+        if self.next_seq.checked_add(1).is_none() {
+            return Err(CommandError::CounterExhausted);
+        }
         if self.log.len() + self.pending.len() >= MAX_LOG_COMMANDS {
             return Err(CommandError::LogFull);
         }
@@ -363,12 +375,16 @@ impl DestructionWorld {
 
     pub fn enqueue(&mut self, mut cmd: DestructionCommand) -> Result<(), CommandError> {
         validate(&cmd)?;
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(CommandError::CounterExhausted)?;
         if self.log.len() + self.pending.len() >= MAX_LOG_COMMANDS {
             self.late_join_closed = true;
             return Err(CommandError::LogFull);
         }
         cmd.seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq = next;
         self.pending.push(cmd);
         Ok(())
     }
@@ -1038,8 +1054,9 @@ fn read_log(bytes: &[u8]) -> Result<(u64, i32, u64, Vec<DestructionCommand>, usi
 }
 
 /// A log with no state section replays at most [`MAX_REPLAY_TICKS`].
-/// `next_seq` is set strictly above the highest command `seq` in that log, and strictly below `u32::MAX`.
-/// A log whose highest `seq` is `u32::MAX - 1` or `u32::MAX` does not load.
+/// `next_seq` is one past the highest command `seq` when that sum fits in `u32`.
+/// A log whose highest `seq` is `u32::MAX` does not load.
+/// `u32::MAX` is the exhausted counter: it loads when it is strictly above every stored `seq`.
 fn replay_log(
     seed: u64,
     ground: i32,
@@ -1050,15 +1067,16 @@ fn replay_log(
         return Err(CommandError::TickTooLarge);
     }
     let max_seq = commands.iter().map(|cmd| cmd.seq).max();
-    if max_seq.is_some_and(|seq| seq >= u32::MAX - 1) {
-        return Err(CommandError::BadSnapshot);
-    }
+    let next_seq = match max_seq {
+        Some(max_seq) => Some(max_seq.checked_add(1).ok_or(CommandError::BadSnapshot)?),
+        None => None,
+    };
     let mut world = DestructionWorld::new(seed, ground);
     for cmd in commands {
         world.enqueue_preserving_seq(cmd)?;
     }
-    if let Some(max_seq) = max_seq {
-        world.next_seq = max_seq + 1;
+    if let Some(next_seq) = next_seq {
+        world.next_seq = next_seq;
     }
     for _ in 0..saved_tick {
         world.tick();
@@ -1067,9 +1085,10 @@ fn replay_log(
 }
 
 /// `DestructionWorld::new` starts `next_seq` at 1.
-/// A restored counter is at least 1, strictly below `u32::MAX`, and strictly above every command `seq`.
+/// A restored counter is at least 1 and strictly above every command `seq`.
+/// `u32::MAX` loads when that still holds. The next `enqueue` then returns [`CommandError::CounterExhausted`].
 fn next_seq_fits(next_seq: u32, seqs: impl Iterator<Item = u32>) -> bool {
-    if next_seq < 1 || next_seq == u32::MAX {
+    if next_seq < 1 {
         return false;
     }
     match seqs.max() {
@@ -1430,7 +1449,7 @@ mod tests {
         let mut world = DestructionWorld::new(9, 0);
         let post = [Fixed64::from_int(1); 3];
         let anchor = PieceFlags::ANCHOR.bits();
-        world.push_script(spawn_node(
+        world.script(spawn_node(
             0,
             1,
             Fixed64::from_int(20),
@@ -1438,7 +1457,7 @@ mod tests {
             post,
             anchor,
         ));
-        world.push_script(spawn_node(
+        world.script(spawn_node(
             0,
             1,
             Fixed64::from_int(20),
@@ -1446,7 +1465,7 @@ mod tests {
             post,
             anchor,
         ));
-        world.push_script(spawn_node(
+        world.script(spawn_node(
             0,
             1,
             Fixed64::from_int(80),
@@ -1458,14 +1477,14 @@ mod tests {
             ],
             PieceFlags::empty().bits(),
         ));
-        world.push_script(spawn_bond(
+        world.script(spawn_bond(
             0,
             1,
             3,
             Fixed64::from_int(1),
             Fixed64::from_int(1),
         ));
-        world.push_script(spawn_bond(
+        world.script(spawn_bond(
             0,
             2,
             3,
@@ -2697,27 +2716,147 @@ mod tests {
         bytes[..magic].to_vec()
     }
 
-    #[test]
-    fn next_seq_max_does_not_restore() {
-        let mut pending = DestructionWorld::new(1, 0);
-        pending.enqueue_preserving_seq(anchor_seq(1)).unwrap();
-        let pending_saved = pending.persist_bytes();
-        assert_eq!(
-            restore_err(&with_next_seq(&pending_saved, u32::MAX)),
-            CommandError::BadSnapshot
-        );
-        assert_eq!(pending.persist_bytes(), pending_saved);
+    fn anchor_entity(entity: u64) -> DestructionCommand {
+        DestructionCommand {
+            tick: 0,
+            seq: 0,
+            entity_id: entity,
+            kind: CommandKind::Anchor(Anchor {
+                node_id: 0,
+                anchored: false,
+            }),
+        }
+    }
 
-        for seq in [u32::MAX - 1, u32::MAX] {
+    fn assert_seq_round_trip(world: &DestructionWorld) {
+        let saved = world.persist_bytes();
+        let back = DestructionWorld::restore(&saved).unwrap();
+        assert_eq!(back.persist_bytes(), saved);
+        assert_eq!(back.next_seq, world.next_seq);
+    }
+
+    fn drive_until_seq_stops(world: &mut DestructionWorld, push: bool) {
+        let mut seen = Vec::new();
+        loop {
+            let saved = world.persist_bytes();
+            let result = if push {
+                world.push_script(anchor_entity(seen.len() as u64 + 1))
+            } else {
+                world.enqueue(anchor_entity(seen.len() as u64 + 1))
+            };
+            match result {
+                Ok(()) => {
+                    let seq = world.pending.last().unwrap().seq;
+                    assert!(!seen.contains(&seq));
+                    seen.push(seq);
+                    assert_seq_round_trip(world);
+                }
+                Err(CommandError::CounterExhausted) => {
+                    assert_eq!(world.persist_bytes(), saved);
+                    assert_eq!(world.next_seq, u32::MAX);
+                    break;
+                }
+                Err(err) => panic!("unexpected {err:?}"),
+            }
+        }
+        assert!(!seen.is_empty());
+        let saved = world.persist_bytes();
+        assert_eq!(
+            world.enqueue(anchor_entity(90)).unwrap_err(),
+            CommandError::CounterExhausted
+        );
+        assert_eq!(
+            world.push_script(anchor_entity(91)).unwrap_err(),
+            CommandError::CounterExhausted
+        );
+        assert_eq!(world.persist_bytes(), saved);
+    }
+
+    #[test]
+    fn next_seq_stops_before_a_repeated_seq_and_every_ok_restores() {
+        let mut base = DestructionWorld::new(1, 0);
+        base.enqueue_preserving_seq(anchor_seq(1)).unwrap();
+        let base_saved = base.persist_bytes();
+        for start in [u32::MAX - 2, u32::MAX - 1] {
+            for push in [false, true] {
+                let mut world =
+                    DestructionWorld::restore(&with_next_seq(&base_saved, start)).unwrap();
+                assert_eq!(world.next_seq, start);
+                assert_eq!(base.persist_bytes(), base_saved);
+                drive_until_seq_stops(&mut world, push);
+            }
+        }
+
+        let mut sentinel =
+            DestructionWorld::restore(&with_next_seq(&base_saved, u32::MAX)).unwrap();
+        assert_eq!(sentinel.next_seq, u32::MAX);
+        let saved = sentinel.persist_bytes();
+        assert_eq!(
+            sentinel.enqueue(anchor_entity(9)).unwrap_err(),
+            CommandError::CounterExhausted
+        );
+        assert_eq!(
+            sentinel.push_script(anchor_entity(8)).unwrap_err(),
+            CommandError::CounterExhausted
+        );
+        assert_eq!(sentinel.persist_bytes(), saved);
+        assert_seq_round_trip(&mut sentinel);
+        let before = sentinel.tick_index();
+        assert_eq!(
+            sentinel
+                .apply_brush_now(shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::CounterExhausted
+        );
+        assert_eq!(sentinel.tick_index(), before);
+        assert_eq!(sentinel.persist_bytes(), saved);
+
+        let mut dug = DestructionWorld::restore(&with_next_seq(&base_saved, u32::MAX - 1)).unwrap();
+        dug.apply_brush_now(shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]))
+            .unwrap();
+        assert_eq!(dug.next_seq, u32::MAX);
+        assert_eq!(dug.terrain().surface_y(16, 16), -4);
+        assert_seq_round_trip(&mut dug);
+        let dug_saved = dug.persist_bytes();
+        assert_eq!(
+            dug.apply_brush_now(shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::CounterExhausted
+        );
+        assert_eq!(dug.persist_bytes(), dug_saved);
+
+        for seq in [u32::MAX - 2, u32::MAX - 1] {
             let mut world = DestructionWorld::new(1, 0);
             world.enqueue_preserving_seq(anchor_seq(seq)).unwrap();
             let saved = world.persist_bytes();
-            assert_eq!(
-                restore_err(&without_state(&saved)),
-                CommandError::BadSnapshot
-            );
+            let mut restored = DestructionWorld::restore(&without_state(&saved)).unwrap();
+            assert_eq!(restored.next_seq, seq + 1);
             assert_eq!(world.persist_bytes(), saved);
+            assert_seq_round_trip(&mut restored);
+            if seq == u32::MAX - 1 {
+                let again = restored.persist_bytes();
+                assert_eq!(
+                    restored.enqueue(anchor_entity(9)).unwrap_err(),
+                    CommandError::CounterExhausted
+                );
+                assert_eq!(
+                    restored.push_script(anchor_entity(8)).unwrap_err(),
+                    CommandError::CounterExhausted
+                );
+                assert_eq!(restored.persist_bytes(), again);
+            } else {
+                drive_until_seq_stops(&mut restored, false);
+            }
         }
+
+        let mut top = DestructionWorld::new(1, 0);
+        top.enqueue_preserving_seq(anchor_seq(u32::MAX)).unwrap();
+        let saved = top.persist_bytes();
+        assert_eq!(
+            restore_err(&without_state(&saved)),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(top.persist_bytes(), saved);
     }
 
     fn state_at(bytes: &[u8]) -> (usize, usize) {

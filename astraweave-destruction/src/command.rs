@@ -112,7 +112,7 @@ pub enum CommandError {
     TickTooLarge,
     /// The saved state does not fit the world, or it does not match the header.
     BadSnapshot,
-    /// The next node or bond id does not fit in `u64`.
+    /// The next node, bond, or command seq does not fit.
     CounterExhausted,
     /// A chunk the brush writes has no slot.
     NoChunkSlot,
