@@ -3993,6 +3993,36 @@ class WorkflowPolicyTest(unittest.TestCase):
             f"\n    - uses: docker://ghcr.io/example/img@sha256:{digest.upper()} # v1.2.3\n",
             f"docker://ghcr.io/example/img@sha256:{digest.upper()}",
         )
+        long_digest = digest + "e"
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{long_digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha256:{long_digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha512:{digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha512:{digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@SHA256:{digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@SHA256:{digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://@sha256:{digest} # v1.2.3\n",
+            f"docker://@sha256:{digest}",
+        )
+        expect_fail(
+            f"\n    - uses: name@{sha} # v1.2.3\n",
+            f"name@{sha}",
+        )
+        expect_fail(
+            "\n    - uses: some/other-action # v1.2.3\n",
+            "some/other-action",
+        )
+        expect_fail(
+            "\n    - uses: .hidden/action@v1 # v1\n",
+            ".hidden/action@v1",
+        )
+        expect_clean("\n    - uses: ../.github/actions/local-helper\n")
         expect_fail(
             "\n    - ? uses\n      : some/other-action@v1\n",
             "some/other-action@v1",
