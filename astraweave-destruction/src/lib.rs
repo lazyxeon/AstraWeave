@@ -527,6 +527,15 @@ impl DestructionWorld {
         if !bytes.is_empty() {
             return Err(CommandError::BadSnapshot);
         }
+        if !next_seq_fits(
+            next_seq,
+            commands
+                .iter()
+                .chain(self.applied[..applied_len].iter())
+                .map(|cmd| cmd.seq),
+        ) {
+            return Err(CommandError::BadSnapshot);
+        }
         let log_len = log_len as usize;
         self.log = commands[..log_len].to_vec();
         self.pending = commands[log_len..].to_vec();
@@ -1029,6 +1038,7 @@ fn read_log(bytes: &[u8]) -> Result<(u64, i32, u64, Vec<DestructionCommand>, usi
 }
 
 /// A log with no state section replays at most [`MAX_REPLAY_TICKS`].
+/// `next_seq` is set strictly above the highest command `seq` in that log.
 fn replay_log(
     seed: u64,
     ground: i32,
@@ -1039,13 +1049,30 @@ fn replay_log(
         return Err(CommandError::TickTooLarge);
     }
     let mut world = DestructionWorld::new(seed, ground);
+    let mut max_seq = None;
     for cmd in commands {
+        max_seq = Some(max_seq.map_or(cmd.seq, |max: u32| max.max(cmd.seq)));
         world.enqueue_preserving_seq(cmd)?;
+    }
+    if let Some(max_seq) = max_seq {
+        world.next_seq = max_seq.checked_add(1).ok_or(CommandError::BadSnapshot)?;
     }
     for _ in 0..saved_tick {
         world.tick();
     }
     Ok(world)
+}
+
+/// `DestructionWorld::new` starts `next_seq` at 1.
+/// A restored counter stays at least that high, and strictly above every command `seq`.
+fn next_seq_fits(next_seq: u32, seqs: impl Iterator<Item = u32>) -> bool {
+    if next_seq < 1 {
+        return false;
+    }
+    match seqs.max() {
+        Some(max_seq) => next_seq > max_seq,
+        None => true,
+    }
 }
 
 /// Counts and the saved tick, checked before the world is built.
@@ -2560,6 +2587,103 @@ mod tests {
         let mut high_back = DestructionWorld::restore(&high.persist_bytes()).unwrap();
         assert_eq!(high_back.tick_index(), 0);
         assert_same_world(&mut high, &mut high_back);
+    }
+
+    fn anchor_seq(seq: u32) -> DestructionCommand {
+        DestructionCommand {
+            tick: 0,
+            seq,
+            entity_id: 0,
+            kind: CommandKind::Anchor(Anchor {
+                node_id: 0,
+                anchored: false,
+            }),
+        }
+    }
+
+    fn with_next_seq(bytes: &[u8], next_seq: u32) -> Vec<u8> {
+        let magic = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state section");
+        let mut out = bytes.to_vec();
+        out[magic + 19..magic + 23].copy_from_slice(&next_seq.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn next_seq_must_sit_above_every_command_seq() {
+        let mut pending = DestructionWorld::new(1, 0);
+        pending.enqueue_preserving_seq(anchor_seq(10)).unwrap();
+        let pending_saved = pending.persist_bytes();
+        assert_eq!(restore_err(&pending_saved), CommandError::BadSnapshot);
+        assert_eq!(
+            restore_err(&with_next_seq(&pending_saved, 10)),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(pending.persist_bytes(), pending_saved);
+        let above = DestructionWorld::restore(&with_next_seq(&pending_saved, 11)).unwrap();
+        assert_eq!(above.pending[0].seq, 10);
+        assert_eq!(above.next_seq, 11);
+
+        let mut logged = DestructionWorld::new(1, 0);
+        logged.enqueue_preserving_seq(anchor_seq(10)).unwrap();
+        logged.tick();
+        assert_eq!(logged.log_len(), 1);
+        assert!(logged.pending.is_empty());
+        let logged_saved = logged.persist_bytes();
+        assert_eq!(restore_err(&logged_saved), CommandError::BadSnapshot);
+        assert_eq!(logged.persist_bytes(), logged_saved);
+
+        let magic = logged_saved
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state section");
+        assert_eq!(
+            u32::from_le_bytes(logged_saved[magic + 83..magic + 87].try_into().unwrap()),
+            10
+        );
+        let mut applied = logged_saved.clone();
+        applied[magic + 83..magic + 87].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            restore_err(&with_next_seq(&applied, 11)),
+            CommandError::BadSnapshot
+        );
+        let applied_ok = DestructionWorld::restore(&with_next_seq(&applied, 21)).unwrap();
+        assert_eq!(applied_ok.applied[0].seq, 20);
+        assert_eq!(applied_ok.log[0].seq, 10);
+        assert_eq!(applied_ok.next_seq, 21);
+
+        let fresh = DestructionWorld::new(1, 0);
+        let fresh_saved = fresh.persist_bytes();
+        assert_eq!(
+            restore_err(&with_next_seq(&fresh_saved, 0)),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(fresh.persist_bytes(), fresh_saved);
+    }
+
+    #[test]
+    fn replay_log_advances_next_seq_above_the_replayed_commands() {
+        let mut world = DestructionWorld::new(1, 0);
+        world.enqueue_preserving_seq(anchor_seq(10)).unwrap();
+        let mut bytes = world.persist_bytes();
+        let magic = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state section");
+        bytes.truncate(magic);
+        let mut restored = DestructionWorld::restore(&bytes).unwrap();
+        assert_eq!(restored.pending.len(), 1);
+        assert_eq!(restored.pending[0].seq, 10);
+        assert_eq!(restored.next_seq, 11);
+        restored.enqueue(anchor_seq(0)).unwrap();
+        assert_eq!(restored.pending[1].seq, 11);
+        assert!(restored.pending[1].seq > restored.pending[0].seq);
+        restored.tick();
+        assert_eq!(restored.log.len(), 2);
+        assert_eq!(restored.log[0].seq, 10);
+        assert_eq!(restored.log[1].seq, 11);
     }
 
     fn state_at(bytes: &[u8]) -> (usize, usize) {
