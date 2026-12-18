@@ -246,7 +246,7 @@ impl DestructionWorld {
     }
 
     /// Apply this brush on this tick the same way as `enqueue` then `tick` when every brush in the due list has a slot.
-    /// The due list is the same selection and order as `take_due`, including this brush and any command past the 16-command cap.
+    /// The due list is the same selection and order as `take_due`, which keeps at most 16 commands and counts this brush. A command past that cap is dropped in `swap_remove` visit order before sorting, the same way `take_due` drops it, so a dropped command is neither checked for `NoChunkSlot` nor applied.
     /// `command_error` is cleared first, including when `validate` rejects the brush.
     /// [`CommandError::NoChunkSlot`] returns before `tick` when a brush in that list has no slot.
     /// That return, a `validate` error, and [`CommandError::LogFull`] do not advance the tick, and they leave the log, the terrain, and pending commands unchanged.
@@ -2175,11 +2175,44 @@ mod tests {
             enqueue_at(&mut queued, brush);
             queued.tick();
             assert_eq!(now.tick_index(), 1);
+            assert_eq!(now.log_len(), 16);
+            assert_eq!(queued.log_len(), 16);
             assert_eq!(now.terrain().surface_y(16, 16), -4);
             assert_eq!(now.state_hash(), queued.state_hash());
             assert_eq!(now.persist_bytes(), queued.persist_bytes());
             assert_eq!(now.command_error(), None);
         }
+    }
+
+    #[test]
+    fn full_log_leaves_late_join_closed() {
+        let mut world = DestructionWorld::new(1, 0);
+        let anchor = DestructionCommand {
+            tick: 1,
+            seq: 0,
+            entity_id: 0,
+            kind: CommandKind::Anchor(Anchor {
+                node_id: 0,
+                anchored: false,
+            }),
+        };
+        for seq in 0..crate::budget::MAX_LOG_COMMANDS {
+            let mut cmd = anchor;
+            cmd.seq = seq as u32;
+            world.pending.push(cmd);
+        }
+        let saved = world.persist_bytes();
+        assert_eq!(
+            world
+                .apply_brush_now(shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::LogFull
+        );
+        assert!(!world.late_join_closed());
+        assert_eq!(world.command_error(), None);
+        assert_eq!(world.tick_index(), 0);
+        assert_eq!(world.log_len(), 0);
+        assert_eq!(world.persist_bytes(), saved);
     }
 
     #[test]
