@@ -1038,7 +1038,8 @@ fn read_log(bytes: &[u8]) -> Result<(u64, i32, u64, Vec<DestructionCommand>, usi
 }
 
 /// A log with no state section replays at most [`MAX_REPLAY_TICKS`].
-/// `next_seq` is set strictly above the highest command `seq` in that log.
+/// `next_seq` is set strictly above the highest command `seq` in that log, and strictly below `u32::MAX`.
+/// A log whose highest `seq` is `u32::MAX - 1` or `u32::MAX` does not load.
 fn replay_log(
     seed: u64,
     ground: i32,
@@ -1048,14 +1049,16 @@ fn replay_log(
     if saved_tick > MAX_REPLAY_TICKS {
         return Err(CommandError::TickTooLarge);
     }
+    let max_seq = commands.iter().map(|cmd| cmd.seq).max();
+    if max_seq.is_some_and(|seq| seq >= u32::MAX - 1) {
+        return Err(CommandError::BadSnapshot);
+    }
     let mut world = DestructionWorld::new(seed, ground);
-    let mut max_seq = None;
     for cmd in commands {
-        max_seq = Some(max_seq.map_or(cmd.seq, |max: u32| max.max(cmd.seq)));
         world.enqueue_preserving_seq(cmd)?;
     }
     if let Some(max_seq) = max_seq {
-        world.next_seq = max_seq.checked_add(1).ok_or(CommandError::BadSnapshot)?;
+        world.next_seq = max_seq + 1;
     }
     for _ in 0..saved_tick {
         world.tick();
@@ -1064,9 +1067,9 @@ fn replay_log(
 }
 
 /// `DestructionWorld::new` starts `next_seq` at 1.
-/// A restored counter stays at least that high, and strictly above every command `seq`.
+/// A restored counter is at least 1, strictly below `u32::MAX`, and strictly above every command `seq`.
 fn next_seq_fits(next_seq: u32, seqs: impl Iterator<Item = u32>) -> bool {
-    if next_seq < 1 {
+    if next_seq < 1 || next_seq == u32::MAX {
         return false;
     }
     match seqs.max() {
@@ -2684,6 +2687,37 @@ mod tests {
         assert_eq!(restored.log.len(), 2);
         assert_eq!(restored.log[0].seq, 10);
         assert_eq!(restored.log[1].seq, 11);
+    }
+
+    fn without_state(bytes: &[u8]) -> Vec<u8> {
+        let magic = bytes
+            .windows(STATE_MAGIC.len())
+            .position(|window| window == STATE_MAGIC)
+            .expect("state section");
+        bytes[..magic].to_vec()
+    }
+
+    #[test]
+    fn next_seq_max_does_not_restore() {
+        let mut pending = DestructionWorld::new(1, 0);
+        pending.enqueue_preserving_seq(anchor_seq(1)).unwrap();
+        let pending_saved = pending.persist_bytes();
+        assert_eq!(
+            restore_err(&with_next_seq(&pending_saved, u32::MAX)),
+            CommandError::BadSnapshot
+        );
+        assert_eq!(pending.persist_bytes(), pending_saved);
+
+        for seq in [u32::MAX - 1, u32::MAX] {
+            let mut world = DestructionWorld::new(1, 0);
+            world.enqueue_preserving_seq(anchor_seq(seq)).unwrap();
+            let saved = world.persist_bytes();
+            assert_eq!(
+                restore_err(&without_state(&saved)),
+                CommandError::BadSnapshot
+            );
+            assert_eq!(world.persist_bytes(), saved);
+        }
     }
 
     fn state_at(bytes: &[u8]) -> (usize, usize) {
