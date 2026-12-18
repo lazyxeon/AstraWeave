@@ -3742,10 +3742,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         """Third-party `uses` values that are not a full pin.
 
         Walks composite `runs.steps`, workflow `jobs.*.steps`, and
-        job-level `jobs.*.uses`. A local `./` or `../` path is exempt.
-        `docker://` passes only as `docker://...@sha256:` plus 64 ASCII
-        lowercase hex digits. Any other third-party value passes only as
-        `action@` plus 40 ASCII lowercase hex digits. Immediately after
+        job-level `jobs.*.uses`. A local `./` or `../` path is exempt
+        only when it contains no `@`. `docker://` passes only as
+        `docker://...@sha256:` plus 64 ASCII lowercase hex digits. Any
+        other third-party value passes only with exactly one `@`, then
+        40 ASCII lowercase hex digits. The text before that `@` contains
+        `/`. Immediately after
         that value, and after its closing quote when the scalar is quoted,
         the line is one space, `#`, one space, then `v<int>`,
         `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`.
@@ -3775,16 +3777,16 @@ class WorkflowPolicyTest(unittest.TestCase):
                 )
                 continue
             value = node.value.strip()
-            if value.startswith(("./", "../")):
+            if value.startswith(("./", "../")) and "@" not in value:
                 continue
             if value.startswith("docker://"):
                 pinned = (
                     re.fullmatch(r"docker://\S+@sha256:[0-9a-f]{64}", value) is not None
                 )
-            elif "@" not in value:
+            elif value.count("@") != 1:
                 pinned = False
             else:
-                action, ref = value.rsplit("@", 1)
+                action, ref = value.split("@", 1)
                 pinned = (
                     "/" in action
                     and len(ref) == 40
@@ -4023,6 +4025,18 @@ class WorkflowPolicyTest(unittest.TestCase):
             ".hidden/action@v1",
         )
         expect_clean("\n    - uses: ../.github/actions/local-helper\n")
+        expect_fail(
+            "\n    - uses: ../owner/repo@v1 # v1\n",
+            "../owner/repo@v1",
+        )
+        expect_fail(
+            "\n    - uses: ./owner/repo@v1 # v1\n",
+            "./owner/repo@v1",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@v1@{sha} # v1.2.3\n",
+            f"example/action@v1@{sha}",
+        )
         expect_fail(
             "\n    - ? uses\n      : some/other-action@v1\n",
             "some/other-action@v1",
