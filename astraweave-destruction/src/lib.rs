@@ -259,6 +259,7 @@ impl DestructionWorld {
     /// `command_error` is cleared first, including when `validate` rejects the brush.
     /// [`CommandError::NoChunkSlot`] returns before `tick` when a brush in that list has no slot.
     /// That return, a `validate` error, [`CommandError::LogFull`], and [`CommandError::CounterExhausted`] do not advance the tick, and they leave the log, the terrain, and pending commands unchanged.
+    /// A full log is [`CommandError::LogFull`] before [`CommandError::CounterExhausted`]. That `LogFull` does not set `late_join_closed`. `enqueue` checks the log cap first and does set the flag.
     /// A due command that fails inside `tick` with another error, such as [`CommandError::BadSnapshot`] from a pending `SpawnBond` whose endpoints are missing, runs the same way as `enqueue` then `tick`: the tick advances, and this call returns that error.
     /// The call returns `Ok` only when [`Self::command_error`] is `None`.
     pub fn apply_brush_now(&mut self, brush: crate::command::Brush) -> Result<(), CommandError> {
@@ -270,11 +271,11 @@ impl DestructionWorld {
             kind: CommandKind::Brush(brush),
         };
         validate(&cmd)?;
-        if self.next_seq.checked_add(1).is_none() {
-            return Err(CommandError::CounterExhausted);
-        }
         if self.log.len() + self.pending.len() >= MAX_LOG_COMMANDS {
             return Err(CommandError::LogFull);
+        }
+        if self.next_seq.checked_add(1).is_none() {
+            return Err(CommandError::CounterExhausted);
         }
         if !self.brush_tick_fits(brush) {
             self.command_error = Some(CommandError::NoChunkSlot);
@@ -354,9 +355,9 @@ impl DestructionWorld {
 
     /// The first command error from the last `tick` or [`Self::apply_brush_now`].
     /// Both clear it at the start. `apply_brush_now` clears it before `validate`.
-    /// `None` when `apply_brush_now` returns `Ok`, and when `validate` or a full log rejects that call.
+    /// `None` when `apply_brush_now` returns `Ok`, and when `validate`, a full log, or `CounterExhausted` rejects that call.
     /// `Some(NoChunkSlot)` when a brush in the due list has no slot. That return is before `tick`, so the tick does not advance.
-    /// `validate` and `LogFull` also return before `tick` and leave `command_error` as `None`.
+    /// `validate`, `LogFull`, and `CounterExhausted` also return before `tick` and leave `command_error` as `None`.
     /// Another error from a due command, such as `BadSnapshot` from a pending `SpawnBond` whose endpoints are missing, is recorded during `tick`. That tick advances, and `apply_brush_now` returns the same error.
     /// `tick` still advances after it records `NoChunkSlot` for a brush that was already pending.
     pub fn command_error(&self) -> Option<CommandError> {
@@ -375,14 +376,14 @@ impl DestructionWorld {
 
     pub fn enqueue(&mut self, mut cmd: DestructionCommand) -> Result<(), CommandError> {
         validate(&cmd)?;
-        let next = self
-            .next_seq
-            .checked_add(1)
-            .ok_or(CommandError::CounterExhausted)?;
         if self.log.len() + self.pending.len() >= MAX_LOG_COMMANDS {
             self.late_join_closed = true;
             return Err(CommandError::LogFull);
         }
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(CommandError::CounterExhausted)?;
         cmd.seq = self.next_seq;
         self.next_seq = next;
         self.pending.push(cmd);
@@ -3144,9 +3145,121 @@ mod tests {
             duplicate[at + 1..at + 9].copy_from_slice(&4u64.to_le_bytes());
         }
         assert_eq!(restore_err(&duplicate), CommandError::BadSnapshot);
+        let mut tied = bytes.clone();
+        tied[debris..debris + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        tied[debris + 8] = 1;
+        tied[debris + 9..debris + 17].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(restore_err(&tied), CommandError::BadSnapshot);
         let mut maxed = bytes;
         maxed[debris..debris + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(restore_err(&maxed), CommandError::BadSnapshot);
+        let restored = DestructionWorld::restore(&maxed).unwrap();
+        assert_eq!(restored.persist_bytes(), maxed);
+    }
+
+    #[test]
+    fn exhausted_counters_round_trip_the_last_assignment() {
+        let bytes = DestructionWorld::new(1, 0).persist_bytes();
+        let (_, node_at) = state_at(&bytes);
+        let debris_at = node_at + 8;
+        let mut low = bytes.clone();
+        low[debris_at..debris_at + 8].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        let mut world = DestructionWorld::restore(&low).unwrap();
+        let node = SupportNode {
+            id: 7,
+            structure: 0,
+            mass: Fixed64::ZERO,
+            pos: [Fixed64::ZERO; 3],
+            half: [Fixed64::from_int(1); 3],
+            flags: PieceFlags::empty(),
+            island: 0,
+        };
+        world.debris.spawn(&node, 0);
+        assert_eq!(world.debris.occupied_count(), 1);
+        assert_eq!(world.debris.slots()[0].id, u64::MAX - 1);
+        let saved = world.persist_bytes();
+        assert_eq!(
+            u64::from_le_bytes(saved[debris_at..debris_at + 8].try_into().unwrap()),
+            u64::MAX
+        );
+        let mut back = DestructionWorld::restore(&saved).unwrap();
+        assert_eq!(back.persist_bytes(), saved);
+        let again = back.persist_bytes();
+        back.debris.spawn(&SupportNode { id: 8, ..node }, 1);
+        assert_eq!(back.debris.occupied_count(), 1);
+        assert_eq!(back.persist_bytes(), again);
+
+        let graph = with_graph(&bytes, u64::MAX - 1, u64::MAX - 1, &[1], &[]);
+        let mut world = DestructionWorld::restore(&graph).unwrap();
+        assert_eq!(
+            world.graph.add_node(
+                1,
+                Fixed64::ZERO,
+                [Fixed64::ZERO; 3],
+                [Fixed64::from_int(1); 3],
+                PieceFlags::empty(),
+            ),
+            Ok(u64::MAX - 1)
+        );
+        assert_eq!(
+            world
+                .graph
+                .add_bond(1, u64::MAX - 1, Fixed64::from_int(1), Fixed64::from_int(1),),
+            Ok(u64::MAX - 1)
+        );
+        let saved = world.persist_bytes();
+        let mut back = DestructionWorld::restore(&saved).unwrap();
+        assert_eq!(back.persist_bytes(), saved);
+        let again = back.persist_bytes();
+        assert_eq!(
+            back.graph.add_node(
+                1,
+                Fixed64::ZERO,
+                [Fixed64::ZERO; 3],
+                [Fixed64::from_int(1); 3],
+                PieceFlags::empty(),
+            ),
+            Err(CommandError::CounterExhausted)
+        );
+        assert_eq!(
+            back.graph
+                .add_bond(1, 1, Fixed64::from_int(1), Fixed64::from_int(1)),
+            Err(CommandError::CounterExhausted)
+        );
+        assert_eq!(back.persist_bytes(), again);
+    }
+
+    #[test]
+    fn full_log_closes_late_join_before_an_exhausted_seq() {
+        let mut queued = DestructionWorld::new(1, 0);
+        let mut brushed = DestructionWorld::new(1, 0);
+        for seq in 0..crate::budget::MAX_LOG_COMMANDS {
+            let cmd = anchor_seq(seq as u32);
+            queued.pending.push(DestructionCommand { tick: 1, ..cmd });
+            brushed.pending.push(DestructionCommand { tick: 1, ..cmd });
+        }
+        queued.next_seq = u32::MAX;
+        brushed.next_seq = u32::MAX;
+        let queued_saved = queued.persist_bytes();
+        let brushed_saved = brushed.persist_bytes();
+        assert_eq!(
+            queued.enqueue(anchor_seq(0)).unwrap_err(),
+            CommandError::LogFull
+        );
+        assert!(queued.late_join_closed());
+        assert_eq!(queued.next_seq, u32::MAX);
+        assert_eq!(queued.pending.len(), crate::budget::MAX_LOG_COMMANDS);
+        assert_eq!(
+            brushed
+                .apply_brush_now(shape_at(BrushShape::Sphere, [16, 0, 16], 1, [0, 0, 0]))
+                .unwrap_err(),
+            CommandError::LogFull
+        );
+        assert!(!brushed.late_join_closed());
+        assert_eq!(brushed.command_error(), None);
+        assert_eq!(brushed.tick_index(), 0);
+        assert_eq!(brushed.next_seq, u32::MAX);
+        assert_eq!(brushed.persist_bytes(), brushed_saved);
+        assert_ne!(queued.persist_bytes(), queued_saved);
     }
 
     #[test]

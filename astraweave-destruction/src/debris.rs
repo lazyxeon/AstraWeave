@@ -232,9 +232,6 @@ impl DebrisPool {
             };
             bytes = rest;
         }
-        if next_id == u64::MAX {
-            return Err(CommandError::BadSnapshot);
-        }
         let mut max_id = None;
         for (index, slot) in slots.iter().enumerate() {
             if !slot.occupied {
