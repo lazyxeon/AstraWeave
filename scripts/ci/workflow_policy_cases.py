@@ -3970,6 +3970,29 @@ class WorkflowPolicyTest(unittest.TestCase):
             f"\n    - uses: docker://ghcr.io/example/img@sha256:{digest}\n",
             f"docker://ghcr.io/example/img@sha256:{digest}",
         )
+        short_sha = sha[:-1]
+        long_sha = sha + "a"
+        expect_fail(
+            f"\n    - uses: example/action@{short_sha} # v1.2.3\n",
+            f"example/action@{short_sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{long_sha} # v1.2.3\n",
+            f"example/action@{long_sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha.upper()} # v1.2.3\n",
+            f"example/action@{sha.upper()}",
+        )
+        short_digest = digest[:-1]
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{short_digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha256:{short_digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{digest.upper()} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha256:{digest.upper()}",
+        )
         expect_fail(
             "\n    - ? uses\n      : some/other-action@v1\n",
             "some/other-action@v1",
@@ -4137,14 +4160,22 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa", workflow)
         self.assertNotIn("pull_request_target:", workflow)
         self.assertIn("pull_request:\n    paths:", workflow)
-        for path in (
-            ".github/workflows/toolchain-management.yml",
-            "scripts/ci/disable-microsoft-apt-source.sh",
-            ".github/actions/rust-ci-setup/**",
-            ".github/actions/rust-nightly/**",
-            ".github/rust-nightly-channel",
-        ):
-            self.assertIn(path, workflow)
+        loaded = yaml.safe_load(workflow)
+        self.assertIsInstance(loaded, dict)
+        trigger = loaded.get(True, loaded.get("on"))
+        self.assertIsInstance(trigger, dict)
+        pull_request = trigger.get("pull_request")
+        self.assertIsInstance(pull_request, dict)
+        self.assertEqual(
+            pull_request.get("paths"),
+            [
+                ".github/workflows/toolchain-management.yml",
+                "scripts/ci/disable-microsoft-apt-source.sh",
+                ".github/actions/rust-ci-setup/**",
+                ".github/actions/rust-nightly/**",
+                ".github/rust-nightly-channel",
+            ],
+        )
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertNotIn("secrets.", workflow)
         self.assertEqual(workflow.count("persist-credentials: false"), 4)
