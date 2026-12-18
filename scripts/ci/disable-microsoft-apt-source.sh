@@ -12,7 +12,9 @@
 # An uncommented line that also names an Ubuntu archive source is left in
 # place and this script exits 1. That signal is mirror+file:, archive.ubuntu.com,
 # security.ubuntu.com, ports.ubuntu.com (including security.ports.ubuntu.com),
-# or ubuntu-archive-keyring.
+# or ubuntu-archive-keyring. Host names are matched case-insensitively.
+# Only sources.list and sources.list.d/* are inspected. An external
+# mirror+file: list such as apt-mirrors.txt is out of scope and is not read.
 # This script does not run apt-get. Callers must not mask apt-get update.
 set -euo pipefail
 
@@ -41,8 +43,8 @@ for src in "$apt_root/sources.list" "$apt_root/sources.list.d/"*; do
     *.disabled) continue ;;
   esac
   body="$(active_lines "$src")"
-  if printf '%s\n' "$body" | grep -qF 'packages.microsoft.com'; then
-    if printf '%s\n' "$body" | grep -qE "$archive_re"; then
+  if printf '%s\n' "$body" | grep -qiF 'packages.microsoft.com'; then
+    if printf '%s\n' "$body" | grep -qiE "$archive_re"; then
       echo "::error::${src} mixes packages.microsoft.com with an Ubuntu archive source. Refusing to disable the whole file." >&2
       exit 1
     fi

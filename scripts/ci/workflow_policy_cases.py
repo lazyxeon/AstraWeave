@@ -3665,8 +3665,21 @@ class WorkflowPolicyTest(unittest.TestCase):
             is not None
         )
 
-    def _uses_value_is_alias(self, lines: list[str], key: yaml.ScalarNode) -> bool:
-        """The `uses` value token on this line is a YAML alias `*name`."""
+    def _uses_value_is_alias(
+        self, lines: list[str], key: yaml.ScalarNode, node: yaml.Node
+    ) -> bool:
+        """The `uses` value is a YAML alias `*name`.
+
+        PyYAML reuses the anchored node, so its start mark precedes this
+        key's end mark. That covers `*name` on the key's line, on a later
+        line, and after an explicit key. A value written after the key
+        starts at or after the key's end mark.
+        """
+        if (node.start_mark.line, node.start_mark.column) < (
+            key.end_mark.line,
+            key.end_mark.column,
+        ):
+            return True
         line_no = key.end_mark.line
         if line_no != key.start_mark.line or not (0 <= line_no < len(lines)):
             return False
@@ -3741,16 +3754,17 @@ class WorkflowPolicyTest(unittest.TestCase):
 
         A block scalar (`|` or `>`, including a chomping indicator or an
         indent digit) is a finding. Its comment is not read. A YAML alias
-        `*name` is a finding, including when that alias is visited once.
-        A job-level `uses` that fails these rules is a finding. A `uses`
-        string that appears only in a comment is not a `uses`.
+        `*name` is a finding, including one visit, a later line, a blank
+        line, an explicit key, or a job-level `uses`. A job-level `uses`
+        that fails these rules is a finding. A `uses` string that appears
+        only in a comment is not a `uses`.
         """
         lines = text.splitlines()
         findings: list[str] = []
         seen: set[int] = set()
         for key, node in self._all_uses_pairs(text):
             shown = node.value.strip() if isinstance(node, yaml.ScalarNode) else ""
-            if self._uses_value_is_alias(lines, key) or id(node) in seen:
+            if self._uses_value_is_alias(lines, key, node) or id(node) in seen:
                 findings.append(f"alias: {shown}")
                 seen.add(id(node))
                 continue
@@ -3936,6 +3950,13 @@ class WorkflowPolicyTest(unittest.TestCase):
             "      uses: *zzq\n",
             "alias:",
         )
+        alias_anchor = "\n    - name: &zzq example/action@" + sha + " # v1.2.3\n"
+        expect_fail(alias_anchor + "      uses:\n        *zzq\n", "alias:")
+        expect_fail(alias_anchor + "      uses:\n\n        *zzq\n", "alias:")
+        expect_fail(alias_anchor + "      uses: # c\n        *zzq\n", "alias:")
+        expect_fail(alias_anchor + "      ? uses\n      : *zzq\n", "alias:")
+        expect_fail(alias_anchor + '      "uses":\n        *zzq\n', "alias:")
+        expect_fail(alias_anchor + "      uses :\n        *zzq\n", "alias:")
         expect_fail(
             "\n    - uses: docker://ghcr.io/example/img:latest\n",
             "docker://ghcr.io/example/img:latest",
@@ -3974,6 +3995,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         expect_clean("\n    # - uses: some/other-action@v1\n")
         expect_clean("\n    - uses: ./.github/actions/rust-nightly\n")
+        expect_clean(f"\n    - uses:\n        example/action@{sha} # v1.2.3\n")
         sccache_pin = (
             "mozilla-actions/sccache-action@"
             "fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11"
@@ -3993,6 +4015,13 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertEqual(self._unpinned_third_party_uses(pinned_job), [])
         local_job = "jobs:\n  called:\n    uses: ./.github/workflows/called.yml\n"
         self.assertEqual(self._unpinned_third_party_uses(local_job), [])
+        job_alias = (
+            "jobs:\n  called:\n    name: &zzq example/org/.github/workflows/called.yml@"
+            f"{sha} # v1.2.3\n    uses:\n      *zzq\n"
+        )
+        self.assertTrue(
+            any("alias:" in item for item in self._unpinned_third_party_uses(job_alias))
+        )
         evil_job = "jobs:\n  evil:\n    uses: some/org/.github/workflows/evil.yml@main\n"
         self.assertTrue(
             any(
@@ -4049,6 +4078,9 @@ class WorkflowPolicyTest(unittest.TestCase):
             r"mirror\+file:|ports\.ubuntu\.com|archive\.ubuntu\.com|security\.ubuntu\.com|ubuntu-archive-keyring",
             script,
         )
+        self.assertIn("grep -qiF", script)
+        self.assertIn("grep -qiE", script)
+        self.assertIn("apt-mirrors.txt", script)
         self.assertIn("sudo mv", script)
         action = (
             ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml"
@@ -4109,6 +4141,8 @@ class WorkflowPolicyTest(unittest.TestCase):
             ".github/workflows/toolchain-management.yml",
             "scripts/ci/disable-microsoft-apt-source.sh",
             ".github/actions/rust-ci-setup/**",
+            ".github/actions/rust-nightly/**",
+            ".github/rust-nightly-channel",
         ):
             self.assertIn(path, workflow)
         self.assertIn("permissions:\n  contents: read", workflow)
@@ -4366,6 +4400,62 @@ class WorkflowPolicyTest(unittest.TestCase):
                 else:
                     self.assertEqual(src.read_text(encoding="utf-8"), text, name)
                     self.assertFalse(disabled.exists(), name)
+
+        mixed_case = (
+            "deb https://Packages.Microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        upper_host = (
+            "deb https://PACKAGES.MICROSOFT.COM/ubuntu/26.04/prod resolute main\n"
+        )
+        deb822_case = (
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.COM/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            listed = root / "apt" / "sources.list.d"
+            listed.mkdir(parents=True)
+            case_files = {
+                "mixed.list": mixed_case,
+                "upper.list": upper_host,
+                "microsoft-prod.sources": deb822_case,
+            }
+            for name, text in case_files.items():
+                (listed / name).write_text(text, encoding="utf-8")
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            for name, text in case_files.items():
+                src = listed / name
+                self.assertFalse(src.exists(), name)
+                self.assertEqual(
+                    (listed / f"{name}.disabled").read_text(encoding="utf-8"),
+                    text,
+                    name,
+                )
+
+        mirror_only = (
+            "Types: deb\n"
+            "URIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        mirror_list_text = "https://packages.microsoft.com/ubuntu/26.04/prod\n"
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apt = root / "apt"
+            listed = apt / "sources.list.d"
+            listed.mkdir(parents=True)
+            src = listed / "ubuntu.sources"
+            src.write_text(mirror_only, encoding="utf-8")
+            mirror_list = apt / "apt-mirrors.txt"
+            mirror_list.write_text(mirror_list_text, encoding="utf-8")
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(src.read_text(encoding="utf-8"), mirror_only)
+            self.assertFalse(Path(str(src) + ".disabled").exists())
+            self.assertEqual(mirror_list.read_text(encoding="utf-8"), mirror_list_text)
 
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

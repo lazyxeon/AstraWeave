@@ -8,6 +8,8 @@ on:
       - .github/workflows/toolchain-management.yml
       - scripts/ci/disable-microsoft-apt-source.sh
       - .github/actions/rust-ci-setup/**
+      - .github/actions/rust-nightly/**
+      - .github/rust-nightly-channel
   schedule:
     # Rows: stable, 1.89.0, beta, pinned-nightly. 1.88.0 is below MSRV 1.89.0.
     - cron: "40 5 * * *"
