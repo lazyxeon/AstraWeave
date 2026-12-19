@@ -4024,6 +4024,10 @@ class WorkflowPolicyTest(unittest.TestCase):
             "\n    - uses: .hidden/action@v1 # v1\n",
             ".hidden/action@v1",
         )
+        expect_fail(
+            "\n    - uses: .hidden/action # v1\n",
+            ".hidden/action",
+        )
         expect_clean("\n    - uses: ../.github/actions/local-helper\n")
         expect_fail(
             "\n    - uses: ../owner/repo@v1 # v1\n",
