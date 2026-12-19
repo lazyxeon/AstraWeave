@@ -94,8 +94,11 @@ const READ_CHUNK: usize = 1024;
 /// after it. It is not a client timeout.
 const MOCK_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// Gap between NDJSON chunks in `serve_slow_chunks`. The shutdown receiver is
-/// polled for this long; a queued shutdown returns immediately.
+/// Gap between NDJSON chunks in `serve_slow_chunks`.
+///
+/// Sixty of these outlast the 2s idle timeout and still finish inside the 8s
+/// kill only when each wait is 50 ms. [`gap_elapsed`] is that wait. A shutdown
+/// already queued on the receiver returns without waiting.
 const CHUNK_GAP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `wait_until_socket_peek` applies this to each `peek`.
@@ -878,10 +881,173 @@ fn joined_output(
     }
 }
 
+fn shutdown_is_set(shutdown: &std::sync::mpsc::Receiver<()>) -> bool {
+    match shutdown.try_recv() {
+        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+    }
+}
+
+/// Wait `wait`, then return true. A shutdown that is already queued, or a
+/// dropped sender, returns false without waiting.
+///
+/// macOS runners coalesce a condvar `recv_timeout`. A 50 ms gap then wakes
+/// about 80 ms late, and sixty of those gaps pass the 8s kill in
+/// `slow_chunks_longer_than_the_timeout_are_kept` (`complete still running
+/// after 8s`). The macOS wait is a one-shot `EVFILT_TIMER` with
+/// `NOTE_CRITICAL`, which the kernel does not coalesce. Other platforms keep
+/// `recv_timeout`: that wake is already on time, and it still returns as soon
+/// as shutdown is signaled.
 fn gap_elapsed(shutdown: &std::sync::mpsc::Receiver<()>, wait: std::time::Duration) -> bool {
-    match shutdown.recv_timeout(wait) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+    if shutdown_is_set(shutdown) {
+        return false;
+    }
+    if wait.is_zero() {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    #[cfg(target_os = "macos")]
+    {
+        if !wait_critical(deadline) {
+            return spin_until(shutdown, deadline);
+        }
+        return !shutdown_is_set(shutdown);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match shutdown.recv_timeout(left) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+        }
+    }
+}
+
+/// Burn the rest of `deadline` when the critical timer cannot be armed.
+/// Shutdown still wins.
+#[cfg(target_os = "macos")]
+fn spin_until(shutdown: &std::sync::mpsc::Receiver<()>, deadline: std::time::Instant) -> bool {
+    loop {
+        if shutdown_is_set(shutdown) {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// Darwin `struct kevent`. Field offsets match `libc`'s `#[repr(packed(4))]`
+/// definition; every field already sits on its natural alignment, so this is
+/// 32 bytes either way.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct DarwinKevent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<DarwinKevent>() == 32);
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct DarwinTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+/// Block until `deadline` on a critical kqueue timer.
+///
+/// `true` means the deadline has passed. `false` means the timer could not be
+/// armed; the caller spins the remainder instead of using a coalesced wait.
+/// The `kevent` timeout is twice the remaining gap. It is only a backstop so
+/// an event that never arms cannot block the thread. A healthy wait ends when
+/// the critical timer fires, which is earlier than that backstop.
+#[cfg(target_os = "macos")]
+fn wait_critical(deadline: std::time::Instant) -> bool {
+    use std::ffi::c_int;
+
+    const EVFILT_TIMER: i16 = -7;
+    const EV_ADD: u16 = 0x1;
+    const EV_ONESHOT: u16 = 0x10;
+    const NOTE_NSECONDS: u32 = 0x4;
+    const NOTE_CRITICAL: u32 = 0x20;
+
+    unsafe extern "C" {
+        fn kqueue() -> c_int;
+        fn kevent(
+            kq: c_int,
+            changelist: *const DarwinKevent,
+            nchanges: c_int,
+            eventlist: *mut DarwinKevent,
+            nevents: c_int,
+            timeout: *const DarwinTimespec,
+        ) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    struct OwnedKq(c_int);
+    impl Drop for OwnedKq {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the descriptor `kqueue` returned.
+            unsafe { close(self.0) };
+        }
+    }
+
+    // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
+    let raw = unsafe { kqueue() };
+    if raw < 0 {
+        return false;
+    }
+    let kq = OwnedKq(raw);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let Ok(nanos) = isize::try_from(left.as_nanos()) else {
+            return false;
+        };
+        let change = DarwinKevent {
+            ident: 1,
+            filter: EVFILT_TIMER,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: NOTE_NSECONDS | NOTE_CRITICAL,
+            data: nanos,
+            udata: std::ptr::null_mut(),
+        };
+        let mut ready = DarwinKevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let backup = left.saturating_add(left);
+        let timeout = DarwinTimespec {
+            tv_sec: i64::try_from(backup.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(backup.subsec_nanos()),
+        };
+        // SAFETY: `kq` is an open kqueue. `change`, `ready`, and `timeout`
+        // are local and outlive the call. An event that did not arm returns
+        // -1 and the caller spins the remainder.
+        let rc = unsafe { kevent(kq.0, &change, 1, &mut ready, 1, &timeout) };
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
     }
 }
 
@@ -1618,9 +1784,9 @@ fn write_chunk(sock: &mut std::net::TcpStream, data: &str) {
 /// writing and leaves the socket open so the client must idle out.
 ///
 /// `TCP_NODELAY` keeps macOS delayed ACK from holding a flushed chunk. The gap
-/// is the shutdown wait: the mock leaves the loop when the test drops it,
-/// instead of sleeping out a fixed hang. The client keeps chunks whose gaps
-/// stay inside the idle window.
+/// is [`gap_elapsed`]: the mock leaves the loop when the test drops it, instead
+/// of sleeping out a fixed hang. The client keeps chunks whose gaps stay inside
+/// the idle window.
 fn serve_slow_chunks(count: usize, hang_after: Option<usize>) -> MockServer {
     let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
     let mut server = start_server(move |listener, shutdown| {
@@ -3131,6 +3297,23 @@ fn gap_elapsed_follows_the_shutdown_channel() {
     assert!(!gap_elapsed(&rx, std::time::Duration::ZERO));
     drop(tx);
     assert!(!gap_elapsed(&rx, std::time::Duration::from_secs(30)));
+}
+
+#[test]
+fn chunk_gap_wakes_inside_the_kill_slack() {
+    // Sixty gaps and an 8s kill leave 5s. That is 83 ms of slack on each
+    // 50 ms gap. One gap that runs a full extra gap uses the slack up, which
+    // is what a coalesced condvar wake does, and the slow-chunk probe then
+    // dies at the kill.
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    assert!(gap_elapsed(&rx, CHUNK_GAP));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= CHUNK_GAP, "gap returned early ({elapsed:?})");
+    assert!(
+        elapsed < CHUNK_GAP + CHUNK_GAP,
+        "gap ran long ({elapsed:?})"
+    );
 }
 
 #[test]
