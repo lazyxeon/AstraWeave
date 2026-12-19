@@ -24,7 +24,7 @@ runs:
   using: composite
   steps:
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
       with:
         toolchain: ${{ inputs.toolchain }}
         components: ${{ inputs.components }}
@@ -103,6 +103,11 @@ runs:
             exit 1
           fi
         fi
+        # Drop packages.microsoft.com before apt-get update (#859). A missing
+        # source is a no-op. APT_ROOT and AW_DISABLE_MICROSOFT_APT_SCRIPT are
+        # test hooks. Do not mask apt-get update.
+        disable_script="${AW_DISABLE_MICROSOFT_APT_SCRIPT:-scripts/ci/disable-microsoft-apt-source.sh}"
+        bash "$disable_script"
         sudo apt-get update -q
         sudo apt-get install -y -q \
           build-essential pkg-config cmake ninja-build \
@@ -122,24 +127,29 @@ runs:
 
     # Pin binary: sccache-action installs latest when version is omitted.
     - name: Install sccache
-      uses: mozilla-actions/sccache-action@v0.0.11
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
         version: "v0.19.0"
 
     - name: Enable sccache
       shell: bash
+      env:
+        AW_GITHUB_REF: ${{ github.ref }}
+        AW_GITHUB_EVENT_NAME: ${{ github.event_name }}
       run: |
-        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-        echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
-        echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_GHA_ENABLED=true"
+          echo "CARGO_INCREMENTAL=0"
+          echo "SCCACHE_CACHE_SIZE=10G"
+          echo "SCCACHE_IDLE_TIMEOUT=0"
+        } >> "$GITHUB_ENV"
         # The pinned 0.19 client writes through the Actions cache. A pull request that
         # also writes hits the service rate limit (cache write errors) and
         # evicts the shared cache. Main pushes and schedules populate it.
         # CARGO_INCREMENTAL=0 is already required; the wrapper still refuses bins,
         # cdylibs, and proc-macros.
-        if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+        if [ "$AW_GITHUB_REF" = "refs/heads/main" ] && [ "$AW_GITHUB_EVENT_NAME" != "pull_request" ]; then
           echo "SCCACHE_GHA_RW_MODE=READ_WRITE" >> "$GITHUB_ENV"
         else
           echo "SCCACHE_GHA_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
@@ -149,7 +159,7 @@ runs:
         # CPU pin lives in that file next to the Windows stack flags.
 
     - name: Cache cargo registry (one key per OS, save on main only)
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: "."
         shared-key: ${{ runner.os }}-astraweave
@@ -159,4 +169,6 @@ runs:
 
     - name: Install cargo-nextest
       if: inputs.install-nextest == 'true'
-      uses: taiki-e/install-action@nextest
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      with:
+        tool: nextest
