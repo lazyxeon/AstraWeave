@@ -4,7 +4,8 @@ use astraweave_core::{mix_sim_seed, SIM_SYSTEM_DESTRUCTION};
 use astraweave_math::Fixed64;
 use bitflags::bitflags;
 
-use crate::budget::{MAX_NODES_PER_TICK, STRESS_ITERS};
+use crate::budget::{MAX_NODES_PER_TICK, MAX_SNAPSHOT_BONDS, MAX_SNAPSHOT_NODES, STRESS_ITERS};
+use crate::command::{take_i64, take_u32, take_u64, take_u8, CommandError};
 
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,9 +109,12 @@ impl Graph {
         pos: [Fixed64; 3],
         half: [Fixed64; 3],
         flags: PieceFlags,
-    ) -> u64 {
+    ) -> Result<u64, CommandError> {
         let id = self.next_node;
-        self.next_node += 1;
+        self.next_node = self
+            .next_node
+            .checked_add(1)
+            .ok_or(CommandError::CounterExhausted)?;
         self.nodes.push(SupportNode {
             id,
             structure,
@@ -122,12 +126,21 @@ impl Graph {
         });
         self.nodes.sort_by_key(|node| node.id);
         self.dirty = true;
-        id
+        Ok(id)
     }
 
-    pub fn add_bond(&mut self, a: u64, b: u64, strength: Fixed64, area: Fixed64) -> u64 {
+    pub fn add_bond(
+        &mut self,
+        a: u64,
+        b: u64,
+        strength: Fixed64,
+        area: Fixed64,
+    ) -> Result<u64, CommandError> {
         let id = self.next_bond;
-        self.next_bond += 1;
+        self.next_bond = self
+            .next_bond
+            .checked_add(1)
+            .ok_or(CommandError::CounterExhausted)?;
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         self.bonds.push(Bond {
             id,
@@ -140,7 +153,7 @@ impl Graph {
         });
         self.bonds.sort_by_key(|bond| bond.id);
         self.dirty = true;
-        id
+        Ok(id)
     }
 
     pub fn node(&self, id: u64) -> Option<&SupportNode> {
@@ -391,6 +404,146 @@ impl Graph {
         ids.sort_unstable();
         ids
     }
+
+    pub(crate) fn write_saved(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.next_node.to_le_bytes());
+        out.extend_from_slice(&self.next_bond.to_le_bytes());
+        out.push(u8::from(self.dirty));
+        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for node in &self.nodes {
+            out.extend_from_slice(&node.id.to_le_bytes());
+            out.extend_from_slice(&node.structure.to_le_bytes());
+            out.extend_from_slice(&node.mass.raw().to_le_bytes());
+            for axis in node.pos {
+                out.extend_from_slice(&axis.raw().to_le_bytes());
+            }
+            for axis in node.half {
+                out.extend_from_slice(&axis.raw().to_le_bytes());
+            }
+            out.extend_from_slice(&node.flags.bits().to_le_bytes());
+            out.extend_from_slice(&node.island.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.bonds.len() as u32).to_le_bytes());
+        for bond in &self.bonds {
+            out.extend_from_slice(&bond.id.to_le_bytes());
+            out.extend_from_slice(&bond.a.to_le_bytes());
+            out.extend_from_slice(&bond.b.to_le_bytes());
+            out.extend_from_slice(&bond.strength.raw().to_le_bytes());
+            out.extend_from_slice(&bond.area.raw().to_le_bytes());
+            out.extend_from_slice(&bond.damage.raw().to_le_bytes());
+            out.push(u8::from(bond.intact));
+        }
+    }
+
+    pub(crate) fn read_saved<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], CommandError> {
+        let (next_node, bytes) = take_u64(bytes)?;
+        let (next_bond, bytes) = take_u64(bytes)?;
+        let (dirty, bytes) = take_u8(bytes)?;
+        let (node_count, bytes) = take_u32(bytes)?;
+        if node_count as usize > MAX_SNAPSHOT_NODES {
+            return Err(CommandError::BadSnapshot);
+        }
+        let mut nodes = Vec::with_capacity(node_count as usize);
+        let mut bytes = bytes;
+        for _ in 0..node_count {
+            let (id, rest) = take_u64(bytes)?;
+            let (structure, rest) = take_u64(rest)?;
+            let (mass, rest) = take_i64(rest)?;
+            let (px, rest) = take_i64(rest)?;
+            let (py, rest) = take_i64(rest)?;
+            let (pz, rest) = take_i64(rest)?;
+            let (hx, rest) = take_i64(rest)?;
+            let (hy, rest) = take_i64(rest)?;
+            let (hz, rest) = take_i64(rest)?;
+            let (flags, rest) = take_u32(rest)?;
+            let (island, rest) = take_u64(rest)?;
+            nodes.push(SupportNode {
+                id,
+                structure,
+                mass: Fixed64::from_raw(mass),
+                pos: [
+                    Fixed64::from_raw(px),
+                    Fixed64::from_raw(py),
+                    Fixed64::from_raw(pz),
+                ],
+                half: [
+                    Fixed64::from_raw(hx),
+                    Fixed64::from_raw(hy),
+                    Fixed64::from_raw(hz),
+                ],
+                flags: PieceFlags::from_bits_truncate(flags),
+                island,
+            });
+            bytes = rest;
+        }
+        let (bond_count, bytes) = take_u32(bytes)?;
+        if bond_count as usize > MAX_SNAPSHOT_BONDS {
+            return Err(CommandError::BadSnapshot);
+        }
+        let mut bonds = Vec::with_capacity(bond_count as usize);
+        let mut bytes = bytes;
+        for _ in 0..bond_count {
+            let (id, rest) = take_u64(bytes)?;
+            let (a, rest) = take_u64(rest)?;
+            let (b, rest) = take_u64(rest)?;
+            let (strength, rest) = take_i64(rest)?;
+            let (area, rest) = take_i64(rest)?;
+            let (damage, rest) = take_i64(rest)?;
+            let (intact, rest) = take_u8(rest)?;
+            bonds.push(Bond {
+                id,
+                a,
+                b,
+                strength: Fixed64::from_raw(strength),
+                area: Fixed64::from_raw(area),
+                damage: Fixed64::from_raw(damage),
+                intact: intact != 0,
+            });
+            bytes = rest;
+        }
+        if !strictly_increasing(nodes.iter().map(|node| node.id)) {
+            return Err(CommandError::BadSnapshot);
+        }
+        if !strictly_increasing(bonds.iter().map(|bond| bond.id)) {
+            return Err(CommandError::BadSnapshot);
+        }
+        for bond in &bonds {
+            if nodes.binary_search_by_key(&bond.a, |node| node.id).is_err()
+                || nodes.binary_search_by_key(&bond.b, |node| node.id).is_err()
+            {
+                return Err(CommandError::BadSnapshot);
+            }
+        }
+        if let Some(max_id) = nodes.last().map(|node| node.id) {
+            if next_node <= max_id {
+                return Err(CommandError::BadSnapshot);
+            }
+        }
+        if let Some(max_id) = bonds.last().map(|bond| bond.id) {
+            if next_bond <= max_id {
+                return Err(CommandError::BadSnapshot);
+            }
+        }
+        self.nodes = nodes;
+        self.bonds = bonds;
+        self.next_node = next_node;
+        self.next_bond = next_bond;
+        self.dirty = dirty != 0;
+        Ok(bytes)
+    }
+}
+
+fn strictly_increasing(ids: impl Iterator<Item = u64>) -> bool {
+    let mut prev = None;
+    for id in ids {
+        if let Some(prev) = prev {
+            if id <= prev {
+                return false;
+            }
+        }
+        prev = Some(id);
+    }
+    true
 }
 
 pub fn mul_div(value: Fixed64, numer: Fixed64, denom: Fixed64) -> Fixed64 {
@@ -425,29 +578,29 @@ mod tests {
         let mut graph = Graph::new();
         let mass = Fixed64::from_int(20);
         let half = [Fixed64::from_int(1); 3];
-        graph.add_node(
+        let _ = graph.add_node(
             1,
             mass,
             [Fixed64::from_int(-2), Fixed64::from_int(1), Fixed64::ZERO],
             half,
             PieceFlags::ANCHOR | PieceFlags::CLIMBABLE,
         );
-        graph.add_node(
+        let _ = graph.add_node(
             1,
             mass,
             [Fixed64::from_int(2), Fixed64::from_int(1), Fixed64::ZERO],
             half,
             PieceFlags::ANCHOR | PieceFlags::CLIMBABLE,
         );
-        graph.add_node(
+        let _ = graph.add_node(
             1,
             Fixed64::from_int(80),
             [Fixed64::ZERO, Fixed64::from_int(3), Fixed64::ZERO],
             half,
             PieceFlags::ANTI_CLIMB,
         );
-        graph.add_bond(1, 3, Fixed64::from_int(100), Fixed64::from_int(1));
-        graph.add_bond(2, 3, Fixed64::from_int(100), Fixed64::from_int(1));
+        let _ = graph.add_bond(1, 3, Fixed64::from_int(100), Fixed64::from_int(1));
+        let _ = graph.add_bond(2, 3, Fixed64::from_int(100), Fixed64::from_int(1));
         graph
     }
 
@@ -521,7 +674,7 @@ mod tests {
     fn chain_deeper_than_eight_is_only_partly_pushed() {
         let mut graph = Graph::new();
         let half = [Fixed64::from_int(1); 3];
-        graph.add_node(
+        let _ = graph.add_node(
             7,
             Fixed64::from_int(1),
             [Fixed64::ZERO; 3],
@@ -529,14 +682,14 @@ mod tests {
             PieceFlags::ANCHOR,
         );
         for index in 1..16 {
-            graph.add_node(
+            let _ = graph.add_node(
                 7,
                 Fixed64::from_int(50),
                 [Fixed64::from_int(index), Fixed64::ZERO, Fixed64::ZERO],
                 half,
                 PieceFlags::empty(),
             );
-            graph.add_bond(
+            let _ = graph.add_bond(
                 index as u64,
                 index as u64 + 1,
                 Fixed64::from_int(1),
@@ -547,5 +700,28 @@ mod tests {
         let short = graph.broken_ids().len();
         graph.overloaded_bonds(64, MAX_NODES_PER_TICK);
         assert!(short < graph.broken_ids().len());
+    }
+
+    #[test]
+    fn add_node_and_add_bond_stop_when_the_counter_is_max() {
+        let mut graph = Graph::new();
+        graph.next_node = u64::MAX;
+        assert_eq!(
+            graph.add_node(
+                1,
+                Fixed64::ZERO,
+                [Fixed64::ZERO; 3],
+                [Fixed64::ZERO; 3],
+                PieceFlags::empty(),
+            ),
+            Err(CommandError::CounterExhausted)
+        );
+        assert!(graph.nodes.is_empty());
+        graph.next_bond = u64::MAX;
+        assert_eq!(
+            graph.add_bond(1, 1, Fixed64::ZERO, Fixed64::ZERO),
+            Err(CommandError::CounterExhausted)
+        );
+        assert!(graph.bonds.is_empty());
     }
 }

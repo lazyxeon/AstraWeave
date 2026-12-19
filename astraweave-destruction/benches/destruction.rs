@@ -13,7 +13,7 @@ use std::hint::black_box;
 fn chain(nodes: u64) -> Graph {
     let mut graph = Graph::new();
     let half = [Fixed64::from_int(1); 3];
-    graph.add_node(
+    let _ = graph.add_node(
         1,
         Fixed64::from_int(1),
         [Fixed64::ZERO; 3],
@@ -21,7 +21,7 @@ fn chain(nodes: u64) -> Graph {
         PieceFlags::ANCHOR,
     );
     for index in 1..nodes {
-        graph.add_node(
+        let _ = graph.add_node(
             1,
             Fixed64::from_int(5),
             [
@@ -32,7 +32,7 @@ fn chain(nodes: u64) -> Graph {
             half,
             PieceFlags::empty(),
         );
-        graph.add_bond(index, index + 1, Fixed64::from_int(4), Fixed64::from_int(1));
+        let _ = graph.add_bond(index, index + 1, Fixed64::from_int(4), Fixed64::from_int(1));
     }
     graph
 }

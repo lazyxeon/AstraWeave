@@ -35,6 +35,9 @@ pub const AGGRO_RANGE: f32 = 18.0;
 pub const MELEE_RANGE: f32 = 2.05;
 pub const ATTACK_WINDUP: f32 = 0.32;
 pub const ATTACK_COOLDOWN: f32 = 0.75;
+/// Fight size simulated in one tick. The window spawns three foes.
+/// The per-tick scratch list is this long and does not allocate.
+pub const MAX_ENEMIES: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Attack {
@@ -237,9 +240,8 @@ impl Combat {
         let blocking = self.blocking;
         let player_body = player.body;
         let hp_before = self.player_hp;
-        // Stack list so a settled tick does not allocate. The greybox keeps
-        // three foes; sixteen covers a small fight without a heap buffer.
-        let mut spots = [(0_u64, Vec3::ZERO); 16];
+        // Stack list so a settled tick does not allocate.
+        let mut spots = [(0_u64, Vec3::ZERO); MAX_ENEMIES];
         let mut spot_count = 0;
         for enemy in &self.enemies {
             if spot_count == spots.len() {
