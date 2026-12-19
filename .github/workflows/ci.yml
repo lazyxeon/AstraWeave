@@ -19,8 +19,10 @@ name: Comprehensive CI Pipeline
 #
 # Main, schedule, and workflow_dispatch: the same gate against the full
 # workspace, then the 3-OS test matrix and a release build. Sanitizers,
-# coverage, CodeQL, the 6-toolchain matrix, and benchmarks live in their own
-# workflows and do not run on pull requests.
+# coverage, CodeQL, and benchmarks live in their own workflows and do not
+# run on pull requests. toolchain-management.yml runs on push to main,
+# schedule 05:40 UTC, and workflow_dispatch. It is not a required check.
+# Its rows are stable, 1.89.0, 1.88.0, beta, and pinned-nightly.
 
 on:
   push:
@@ -73,8 +75,9 @@ jobs:
       reason: ${{ steps.detect.outputs.reason }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Depth 2 is the merge commit and both parents. Depth 1 cannot
           # see the base parent. Depth 0 makes actions/checkout fetch every
           # branch and every tag; run 40747800523 was cancelled at 10 minutes
@@ -84,9 +87,11 @@ jobs:
 
       - name: Classify the diff
         id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             {
               echo "docs_only=false"
               echo "full=true"
@@ -119,7 +124,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Player-facing name check
         run: bash scripts/ci/player_facing_names.sh
@@ -136,7 +143,6 @@ jobs:
           AW_CI_DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
         run: bash scripts/ci/run-gate.sh
 
       - name: sccache stats
@@ -163,8 +169,9 @@ jobs:
       (needs.changes.outputs.full == 'true' || needs.changes.outputs.packages != '')
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Greybox tests open KayKit glTF buffers. An LFS pointer is ~130 bytes
           # and the importer rejects it.
           lfs: true
@@ -178,7 +185,6 @@ jobs:
         env:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
           AW_CI_ARCHIVE_OUT: target/nextest-archive.tar.zst
           # Debuginfo is link time and artifact size. Test behavior does not
           # change: debug assertions stay on.
@@ -199,7 +205,7 @@ jobs:
           cp target/debug/aw_audio_probe "$stage/aw_audio_probe"
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive-linux
           path: |
@@ -220,11 +226,16 @@ jobs:
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
           set -euo pipefail
-          pkgs=",${AW_CI_PACKAGES},"
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",aw-net-client,"* ]]; then
+          # 0 selected, 1 not selected. Any other status fails the step.
+          net=0
+          bash scripts/ci/crate_is_selected.sh aw-net-client || net=$?
+          if [ "$net" -eq 0 ]; then
             cargo nextest run --locked --profile ci-pr -p aw-net-client --test family1_client_binary --test family3_client_binary_wrong_key
-          else
+          elif [ "$net" -eq 1 ]; then
             echo "aw-net-client is not in the affected set; skipping the client binaries"
+          else
+            echo "crate_is_selected.sh failed: $net" >&2
+            exit "$net"
           fi
 
       - name: Model HTTP tests
@@ -236,17 +247,34 @@ jobs:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          pkgs=",${AW_CI_PACKAGES},"
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-llm,"* ]]; then
+          ran=false
+          # 0 selected, 1 not selected. Any other status fails the step.
+          llm=0
+          bash scripts/ci/crate_is_selected.sh astraweave-llm || llm=$?
+          if [ "$llm" -eq 0 ]; then
             cargo nextest run --locked --profile ci-pr -p astraweave-llm --features ollama --test loopback_http_proxy --test ollama_chat_probe
             cargo nextest run --locked --profile ci-pr -p astraweave-llm --features ollama --lib ollama_assembled
             cargo nextest run --locked --profile ci-pr -p astraweave-llm --features ollama --lib a_saturated_limit_is_refused stops_before_the_rest_of_the_body ndjson_scan_
+            ran=true
+          elif [ "$llm" -eq 1 ]; then
+            :
+          else
+            echo "crate_is_selected.sh failed: $llm" >&2
+            exit "$llm"
           fi
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-embeddings,"* ]]; then
+          emb=0
+          bash scripts/ci/crate_is_selected.sh astraweave-embeddings || emb=$?
+          if [ "$emb" -eq 0 ]; then
             cargo nextest run --locked --profile ci-pr -p astraweave-embeddings --features http --test declared_body_timeout
             cargo nextest run --locked --profile ci-pr -p astraweave-embeddings --features http --lib embedding_cap_fits_a_normal_batch embedding_rows_follow_their_index
+            ran=true
+          elif [ "$emb" -eq 1 ]; then
+            :
+          else
+            echo "crate_is_selected.sh failed: $emb" >&2
+            exit "$emb"
           fi
-          if [ "$AW_CI_FULL" != "true" ] && [[ "$pkgs" != *",astraweave-llm,"* ]] && [[ "$pkgs" != *",astraweave-embeddings,"* ]]; then
+          if [ "$ran" = false ]; then
             echo "Model crates are not in the affected set; skipping the ollama feature tests"
           fi
 
@@ -289,8 +317,9 @@ jobs:
         partition: [1, 2, 3]
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # The archived tests load KayKit files from this checkout.
           lfs: true
 
@@ -300,7 +329,7 @@ jobs:
           install-nextest: "true"
 
       - name: Download the archive
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive-linux
           path: target
@@ -333,7 +362,9 @@ jobs:
       (needs.changes.outputs.full == 'true' || needs.changes.outputs.packages != '')
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Rust CI setup
         uses: ./.github/actions/rust-ci-setup
@@ -344,7 +375,6 @@ jobs:
         env:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
           AW_CI_ARCHIVE_OUT: target/nextest-archive.tar.zst
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: bash scripts/ci/run-tests.sh
@@ -358,7 +388,7 @@ jobs:
         run: cargo nextest run --locked --profile ci -p aw-net-client --test family1_client_binary --test family3_client_binary_wrong_key
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive-windows
           path: target/nextest-archive.tar.zst
@@ -378,17 +408,34 @@ jobs:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          pkgs=",${AW_CI_PACKAGES},"
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-llm,"* ]]; then
+          ran=false
+          # 0 selected, 1 not selected. Any other status fails the step.
+          llm=0
+          bash scripts/ci/crate_is_selected.sh astraweave-llm || llm=$?
+          if [ "$llm" -eq 0 ]; then
             cargo nextest run --locked --profile ci -p astraweave-llm --features ollama --test loopback_http_proxy --test ollama_chat_probe
             cargo nextest run --locked --profile ci -p astraweave-llm --features ollama --lib ollama_assembled
             cargo nextest run --locked --profile ci -p astraweave-llm --features ollama --lib a_saturated_limit_is_refused stops_before_the_rest_of_the_body ndjson_scan_
+            ran=true
+          elif [ "$llm" -eq 1 ]; then
+            :
+          else
+            echo "crate_is_selected.sh failed: $llm" >&2
+            exit "$llm"
           fi
-          if [ "$AW_CI_FULL" = "true" ] || [[ "$pkgs" == *",astraweave-embeddings,"* ]]; then
+          emb=0
+          bash scripts/ci/crate_is_selected.sh astraweave-embeddings || emb=$?
+          if [ "$emb" -eq 0 ]; then
             cargo nextest run --locked --profile ci -p astraweave-embeddings --features http --test declared_body_timeout
             cargo nextest run --locked --profile ci -p astraweave-embeddings --features http --lib embedding_cap_fits_a_normal_batch embedding_rows_follow_their_index
+            ran=true
+          elif [ "$emb" -eq 1 ]; then
+            :
+          else
+            echo "crate_is_selected.sh failed: $emb" >&2
+            exit "$emb"
           fi
-          if [ "$AW_CI_FULL" != "true" ] && [[ "$pkgs" != *",astraweave-llm,"* ]] && [[ "$pkgs" != *",astraweave-embeddings,"* ]]; then
+          if [ "$ran" = false ]; then
             echo "Model crates are not in the affected set; skipping the model HTTP probes"
           fi
 
@@ -418,8 +465,9 @@ jobs:
         partition: [1, 2, 3]
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # The archived tests load KayKit files from this checkout.
           lfs: true
 
@@ -429,7 +477,7 @@ jobs:
           install-nextest: "true"
 
       - name: Download the archive
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive-windows
           path: target
@@ -454,7 +502,9 @@ jobs:
       (needs.changes.outputs.full == 'true' || needs.changes.outputs.packages != '')
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read rust-version
         id: msrv
@@ -478,21 +528,15 @@ jobs:
         env:
           AW_CI_FULL: ${{ needs.changes.outputs.full }}
           AW_CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
         run: |
           set -euo pipefail
           if [ "$AW_CI_FULL" = "true" ]; then
+            # EXCLUDED_PACKAGES is the workflow-level literal. It is not an
+            # expression, so the unquoted split is the exclude-flag list.
             # shellcheck disable=SC2086
-            cargo check --locked --workspace ${AW_CI_EXCLUDES}
+            cargo check --locked --workspace ${EXCLUDED_PACKAGES}
           else
-            IFS=',' read -ra pkgs <<< "$AW_CI_PACKAGES"
-            args=(cargo check --locked)
-            for pkg in "${pkgs[@]}"; do
-              if [ -n "$pkg" ]; then
-                args+=(-p "$pkg")
-              fi
-            done
-            "${args[@]}"
+            bash scripts/ci/msrv-check-packages.sh
           fi
 
   pr-rust-checks:
@@ -502,26 +546,41 @@ jobs:
     if: always() && github.event_name == 'pull_request'
     timeout-minutes: 5
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Require the gate and every heavy job that had work to do
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          LINUX_BUILD_RESULT: ${{ needs.test-linux-build.result }}
+          LINUX_RESULT: ${{ needs.test-linux.result }}
+          WINDOWS_RESULT: ${{ needs.test-windows.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          AW_FULL: ${{ needs.changes.outputs.full }}
+          AW_PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
           set -euo pipefail
-          changes="${{ needs.changes.result }}"
-          gate="${{ needs.gate.result }}"
-          linux_build="${{ needs.test-linux-build.result }}"
-          linux="${{ needs.test-linux.result }}"
-          windows="${{ needs.test-windows.result }}"
-          msrv="${{ needs.msrv.result }}"
-          docs="${{ needs.changes.outputs.docs_only }}"
-          full="${{ needs.changes.outputs.full }}"
-          packages="${{ needs.changes.outputs.packages }}"
-          echo "changes=$changes gate=$gate linux_build=$linux_build linux=$linux windows=$windows msrv=$msrv docs_only=$docs full=$full"
+          bash scripts/ci/log-check-inputs.sh pr-rust
+          changes="$CHANGES_RESULT"
+          gate_ok="$GATE_RESULT"
+          linux_build="$LINUX_BUILD_RESULT"
+          linux="$LINUX_RESULT"
+          windows="$WINDOWS_RESULT"
+          msrv="$MSRV_RESULT"
+          docs="$DOCS_ONLY"
+          full="$AW_FULL"
+          packages="$AW_PACKAGES"
           [ "$changes" = "success" ]
-          [ "$gate" = "success" ]
+          [ "$gate_ok" = "success" ]
           if [ "$docs" = "true" ]; then
             echo "Docs-only pull request; compile jobs were not required"
             exit 0
           fi
-          if [ "$full" != "true" ] && [ -z "$packages" ]; then
+          if [ "$full" != "true" ] && [ "$packages" = "" ]; then
             echo "No crates changed; fmt gate is sufficient"
             exit 0
           fi
@@ -545,8 +604,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           lfs: true
 
       - name: Rust CI setup
@@ -567,7 +627,6 @@ jobs:
         id: workspace-nextest
         env:
           AW_CI_FULL: "true"
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
         run: bash scripts/ci/run-tests.sh
 
       - name: Feature-gated tests
@@ -596,8 +655,9 @@ jobs:
     if: github.event_name != 'pull_request' && needs.gate.result == 'success'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           lfs: true
 
       - name: Rust CI setup
@@ -608,7 +668,6 @@ jobs:
       - name: Archive tests once
         env:
           AW_CI_FULL: "true"
-          AW_CI_EXCLUDES: ${{ env.EXCLUDED_PACKAGES }}
           AW_CI_ARCHIVE_OUT: target/nextest-archive.tar.zst
           # Debuginfo is most of the Windows link time and the artifact size.
           # Test behavior does not change.
@@ -624,7 +683,7 @@ jobs:
         run: cargo nextest run --locked --profile ci -p aw-net-client --test family1_client_binary --test family3_client_binary_wrong_key
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive-windows-full
           path: target/nextest-archive.tar.zst
@@ -662,8 +721,9 @@ jobs:
         partition: [1, 2, 3]
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           lfs: true
 
       - name: Rust CI setup
@@ -675,7 +735,7 @@ jobs:
         run: cargo build --locked -p astraweave-audio --bin aw_audio_probe
 
       - name: Download the archive
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive-windows-full
           path: target
@@ -701,12 +761,20 @@ jobs:
       needs.gate.result == 'success'
     timeout-minutes: 5
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Require the archive build and every partition
+        env:
+          BUILD_RESULT: ${{ needs.test-full-windows-build.result }}
+          PARTS_RESULT: ${{ needs.test-full-windows-part.result }}
         run: |
           set -euo pipefail
-          build="${{ needs.test-full-windows-build.result }}"
-          parts="${{ needs.test-full-windows-part.result }}"
-          echo "build=$build parts=$parts"
+          bash scripts/ci/log-check-inputs.sh windows-full
+          build="$BUILD_RESULT"
+          parts="$PARTS_RESULT"
           [ "$build" = "success" ]
           [ "$parts" = "success" ]
 
@@ -722,7 +790,9 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Rust CI setup
         uses: ./.github/actions/rust-ci-setup
@@ -745,7 +815,9 @@ jobs:
     if: github.event_name != 'pull_request' && needs.gate.result == 'success'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Rust CI setup
         uses: ./.github/actions/rust-ci-setup
