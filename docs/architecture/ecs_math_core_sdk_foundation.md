@@ -587,7 +587,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Version | Date | Change |
 |---|---|---|
-| 1.19 | 2026-12-20 | BlobVec archetype construction binds sealed `ComponentMeta` to `TypeId` and requires a strictly sorted unique signature; raw typed inserts are `unsafe`, require the live signature to equal the constructed columns, and reject an entity already in `entity_index` or `entities` and packed tables that no longer match blob column lengths; `remove_entity` keeps BlobVec columns aligned with surviving SparseSet rows (invariant 20). |
+| 1.19 | 2026-12-20 | BlobVec archetype construction binds sealed `ComponentMeta` to `TypeId` and requires a strictly sorted unique signature; raw typed inserts are `unsafe`, require the live signature to equal the constructed columns, and reject an entity already in `entity_index` or `entities` and packed tables that no longer match blob column lengths; `remove_entity` and `remove_entity_components` keep BlobVec columns aligned with surviving SparseSet rows (invariant 20). |
 | 1.18 | 2026-11-04 | Re-entry is defined only for outer `clear_raw` through a raw pointer; re-entry through `swap_remove_raw`, `clear`, `Drop`, `drop_last`, or `swap_remove_raw_to` is undefined behavior. Panic guard restores the not-yet-dropped tail only on the outer path (invariant 19). Stamp names `634017802`. |
 | 1.17 | 2026-10-29 | `drop_fn` must not re-enter this `BlobVec`. `drop_last` returns when `len` is already 0 (invariant 19). |
 | 1.16 | 2026-10-29 | `default_tool_registry` names `MoveTo`, `Throw`, `CoverFire`, and `Revive`. `BlobVec` commits `len` before `drop_fn` and drops each element once, including when a destructor panics (invariant 19). |
