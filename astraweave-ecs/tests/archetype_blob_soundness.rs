@@ -350,6 +350,76 @@ fn public_remove_entity_keeps_survivor_blob_get_aligned() {
 }
 
 #[test]
+fn public_remove_entity_components_keeps_survivor_blob_get_aligned() {
+    let mut world = World::new();
+    let first = world.spawn();
+    let second = world.spawn();
+    let third = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    let health_first = Health(5);
+    let health_second = Health(6);
+    unsafe {
+        archetype
+            .add_entity_typed_raw(
+                first,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health_first as *const Health as *const u8,
+                )],
+            )
+            .expect("first insert");
+        archetype
+            .add_entity_typed_raw(
+                second,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health_second as *const Health as *const u8,
+                )],
+            )
+            .expect("second insert");
+    }
+
+    let removed = archetype.remove_entity_components(first);
+    assert!(removed.is_empty());
+    assert_eq!(archetype.len(), 1);
+    assert_eq!(archetype.get::<Health>(first), None);
+    assert_eq!(archetype.get::<Health>(second), Some(&Health(6)));
+    let (entities, healths) = archetype
+        .iter_components_blob::<Health>()
+        .expect("Health column");
+    assert_eq!(entities, &[second]);
+    assert_eq!(healths, &[Health(6)]);
+
+    let health_third = Health(7);
+    unsafe {
+        archetype
+            .add_entity_typed_raw(
+                third,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health_third as *const Health as *const u8,
+                )],
+            )
+            .expect("insert after lockstep component remove");
+    }
+    assert_eq!(archetype.get::<Health>(second), Some(&Health(6)));
+    assert_eq!(archetype.get::<Health>(third), Some(&Health(7)));
+}
+
+#[test]
 fn public_raw_insert_rejects_push_component_desync() {
     let mut world = World::new();
     let entity = world.spawn();

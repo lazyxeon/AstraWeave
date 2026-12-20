@@ -2081,6 +2081,62 @@ mod tests {
     }
 
     #[test]
+    fn remove_entity_components_keeps_blob_get_aligned_with_survivor() {
+        let mut archetype = health_blob_archetype();
+        let first = unsafe { Entity::from_raw(1) };
+        let second = unsafe { Entity::from_raw(2) };
+        let third = unsafe { Entity::from_raw(3) };
+        let health_first = Health(5);
+        let health_second = Health(6);
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    first,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health_first as *const Health as *const u8,
+                    )],
+                )
+                .expect("first insert");
+            archetype
+                .add_entity_typed_raw(
+                    second,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health_second as *const Health as *const u8,
+                    )],
+                )
+                .expect("second insert");
+        }
+
+        let removed = archetype.remove_entity_components(first);
+        assert!(removed.is_empty());
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.get::<Health>(first), None);
+        assert_eq!(archetype.get::<Health>(second), Some(&Health(6)));
+        assert_eq!(archetype.entities_vec(), &[second]);
+        let (_, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("Health column");
+        assert_eq!(healths, &[Health(6)]);
+
+        let health_third = Health(7);
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    third,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health_third as *const Health as *const u8,
+                    )],
+                )
+                .expect("insert after a lockstep component remove must succeed");
+        }
+        assert_eq!(archetype.get::<Health>(second), Some(&Health(6)));
+        assert_eq!(archetype.get::<Health>(third), Some(&Health(7)));
+    }
+
+    #[test]
     fn add_entity_typed_raw_rejects_insert_after_push_component_desync() {
         let mut archetype = health_blob_archetype();
         let entity = unsafe { Entity::from_raw(1) };
