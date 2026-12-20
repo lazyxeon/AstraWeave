@@ -752,12 +752,10 @@ mod tests {
             assert_eq!(items.len(), 6, "collect must yield every matching entity");
 
             let yielded: Vec<Entity> = items.iter().map(|(entity, _, _)| *entity).collect();
-            for entity in &expected {
-                assert!(
-                    yielded.contains(entity),
-                    "collected query must include {entity:?}"
-                );
-            }
+            assert_eq!(
+                yielded, expected,
+                "Query2Mut must yield matching entities in spawn / packed-archetype order"
+            );
 
             // References yielded by earlier `next()` calls must remain valid
             // after the iterator is fully consumed.

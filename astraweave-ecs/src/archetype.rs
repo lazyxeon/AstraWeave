@@ -1361,4 +1361,45 @@ mod tests {
         }
         assert_eq!(archetype.get::<Health>(entity).unwrap().0, 99);
     }
+
+    #[test]
+    fn test_query2_mut_chunk_blob_columns_index_every_row() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        metas.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
+
+        let sig = ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]);
+        let mut archetype = Archetype::new_with_blob(ArchetypeId(0), sig, metas);
+
+        let mut entities = Vec::new();
+        for i in 1..=4 {
+            let entity = unsafe { Entity::from_raw(i) };
+            archetype.entity_index.insert(entity);
+            archetype.entities.push(entity);
+            archetype.push_component_typed(Health(i as i32 * 10));
+            archetype.push_component_typed(Position(i as f32, (i * 2) as f32));
+            entities.push(entity);
+        }
+
+        let chunk = archetype.query2_mut_chunk::<Health, Position>();
+        assert_eq!(chunk.len(), 4);
+        for (row, entity) in entities.iter().enumerate() {
+            let (got_entity, health_ptr, pos_ptr) = unsafe { chunk.get_unchecked(row) };
+            assert_eq!(got_entity, *entity);
+            unsafe {
+                assert_eq!((*health_ptr).0, (row as i32 + 1) * 10);
+                assert_eq!((*pos_ptr).0, (row + 1) as f32);
+                assert_eq!((*pos_ptr).1, ((row + 1) * 2) as f32);
+                (*health_ptr).0 += 1;
+            }
+        }
+        for (row, entity) in entities.iter().enumerate() {
+            assert_eq!(
+                archetype.get::<Health>(*entity).unwrap().0,
+                (row as i32 + 1) * 10 + 1
+            );
+        }
+    }
 }
