@@ -6,7 +6,7 @@ name: Comprehensive CI Pipeline
 # pull request, with no path filter, so the macOS chunk-gap timer is built
 # and tested. It is one macOS job. The free-plan cap is 5 concurrent macOS
 # jobs. This job is not added to the required-status list.
-# Docs-only pulls skip the compile steps. The cross-OS replay hash check is
+# Docs-only pulls skip the main Rust compile and test jobs. Ollama chat probe (macos-latest) still runs on every pull request, including docs-only. The cross-OS replay hash check is
 # Determinism Replay, which is a separate workflow with no path filter.
 # Heavy optional workflows (PBR, editor, AW Editor tests) are not on
 # pull_request, so they do not occupy runners ahead of this workflow.
