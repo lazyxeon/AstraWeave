@@ -87,7 +87,7 @@ When the same tests also run under nextest (an affected crate on a pull request,
 | `.github/workflows/**`, `.github/actions/**`, or `.github/scripts/**` | `full=true`. A workflow, composite action, or CI script edit runs the full set. |
 | Files under one or more crates | Those crates plus workspace reverse dependencies. |
 | A file that is not docs, not under `.github/`, and not inside a crate | `full=true` (a wrong narrow selection is worse than a full run). |
-| Other `.github/**` only (for example `CODEOWNERS`) | fmt gate only. No crate tests. |
+| Other `.github/**` only (for example `CODEOWNERS`) | fmt gate only. Affected-crate test jobs do not start. `Ollama chat probe (macos-latest)` still builds and runs. |
 | Push, schedule, or `workflow_dispatch` | `full=true` without consulting the diff. |
 | Pull request whose checkout has no first parent | `full=true`, `reason=missing-merge-parent`. |
 
