@@ -36,6 +36,8 @@ pub enum ArchetypeBlobError {
     MisalignedComponentPointer { type_id: TypeId },
     /// The signature is not a strictly sorted unique `TypeId` list.
     InvalidSignature,
+    /// The live signature no longer matches the BlobVec columns created at construction.
+    SignatureColumnMismatch,
 }
 
 impl std::fmt::Display for ArchetypeBlobError {
@@ -79,6 +81,12 @@ impl std::fmt::Display for ArchetypeBlobError {
                 write!(
                     f,
                     "blob archetype signature must be a strictly sorted unique TypeId list"
+                )
+            }
+            Self::SignatureColumnMismatch => {
+                write!(
+                    f,
+                    "live archetype signature does not match the BlobVec columns created at construction"
                 )
             }
         }
@@ -389,9 +397,11 @@ impl Archetype {
     /// - that value must stay valid and not be mutated for the duration of
     ///   this call
     ///
-    /// Structural problems (non-blob storage, incomplete or duplicate
-    /// `TypeId`s, null or misaligned pointers) are rejected with
-    /// [`ArchetypeBlobError`] before `entities` or `entity_index` change.
+    /// Structural problems (non-blob storage, a non-canonical signature, a
+    /// live signature that no longer matches the constructed columns,
+    /// incomplete or duplicate `TypeId`s, null or misaligned pointers) are
+    /// rejected with [`ArchetypeBlobError`] before `entities` or
+    /// `entity_index` change.
     ///
     /// ```compile_fail,E0133
     /// use astraweave_ecs::archetype::{ArchetypeSignature, ArchetypeStorage};
@@ -417,8 +427,9 @@ impl Archetype {
     ///
     /// # Errors
     /// Returns [`ArchetypeBlobError`] without mutating entity tables when the
-    /// archetype is not in BlobVec mode or `components` is not a 1:1 cover of
-    /// the signature.
+    /// archetype is not in BlobVec mode, the live signature is not a strictly
+    /// sorted unique list equal to the columns created at construction, or
+    /// `components` is not a 1:1 cover of those columns.
     pub unsafe fn add_entity_typed_raw(
         &mut self,
         entity: Entity,
@@ -445,8 +456,17 @@ impl Archetype {
         self.entity_index.insert(entity);
         self.entities.push(entity);
 
-        for index in 0..self.signature.components.len() {
-            let ty = self.signature.components[index];
+        // Walk the columns created at construction, not the live public
+        // signature. A later rewrite of `signature.components` must not skip a
+        // column or clone one pointer twice.
+        let mut column_types: Vec<TypeId> = self
+            .blob_components
+            .as_ref()
+            .map(|blobs| blobs.keys().copied().collect())
+            .unwrap_or_default();
+        column_types.sort_unstable();
+
+        for ty in column_types {
             let src_ptr = components
                 .iter()
                 .find(|(type_id, _)| *type_id == ty)
@@ -461,9 +481,10 @@ impl Archetype {
             {
                 if let Some(blob) = blob_components.get_mut(&ty) {
                     // SAFETY: `validate_raw_insert` rejected null/misaligned
-                    // pointers and required a 1:1 signature cover. The caller
-                    // guarantees `src_ptr` points to a live value of the type
-                    // identified by `ty`. Construction bound `clone_fn` to that type.
+                    // pointers and required a 1:1 cover of the constructed
+                    // columns. The caller guarantees `src_ptr` points to a live
+                    // value of the type identified by `ty`. Construction bound
+                    // `clone_fn` to that type.
                     unsafe {
                         blob.push_raw(src_ptr, clone_fn);
                     }
@@ -493,11 +514,18 @@ impl Archetype {
         };
         // Re-check because `signature` is public and can be rewritten after
         // construction. A duplicate entry would otherwise clone one pointer twice.
+        // A canonical subset or empty rewrite would otherwise skip columns.
         validate_canonical_signature(&self.signature)?;
-        for ty in &self.signature.components {
-            if !blobs.contains_key(ty) {
-                return Err(ArchetypeBlobError::NotBlobStorage);
-            }
+        if blobs.len() != self.signature.components.len()
+            || self
+                .signature
+                .components
+                .iter()
+                .any(|ty| !blobs.contains_key(ty))
+        {
+            return Err(ArchetypeBlobError::SignatureColumnMismatch);
+        }
+        for ty in blobs.keys() {
             match metas.get(ty) {
                 Some(meta) if meta.type_id() == *ty => {}
                 Some(meta) => {
@@ -513,7 +541,7 @@ impl Archetype {
         }
 
         for (index, (type_id, src_ptr)) in components.iter().enumerate() {
-            if !self.signature.contains(*type_id) {
+            if !blobs.contains_key(type_id) {
                 return Err(ArchetypeBlobError::UnknownComponent { type_id: *type_id });
             }
             if components[..index].iter().any(|(seen, _)| seen == type_id) {
@@ -534,7 +562,7 @@ impl Archetype {
             }
         }
 
-        for ty in &self.signature.components {
+        for ty in blobs.keys() {
             if !components.iter().any(|(type_id, _)| type_id == ty) {
                 return Err(ArchetypeBlobError::IncompleteComponents);
             }
@@ -1811,5 +1839,61 @@ mod tests {
             .expect("blob column");
         assert_eq!(entities.len(), 2);
         assert_eq!(healths, &[Health(10), Health(20)]);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_empty_signature_rewrite_without_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        archetype.signature.components.clear();
+
+        let err = unsafe { archetype.add_entity_typed_raw(entity, &[]) }
+            .expect_err("an emptied live signature must not insert");
+        assert_eq!(err, ArchetypeBlobError::SignatureColumnMismatch);
+        assert_archetype_empty(&archetype);
+        let (entities, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("constructed Health column remains");
+        assert_eq!(entities.len(), 0);
+        assert_eq!(healths.len(), 0);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_subset_signature_rewrite_without_desync() {
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        metas.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
+        let mut archetype = Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+        let entity = unsafe { Entity::from_raw(1) };
+        archetype
+            .signature
+            .components
+            .retain(|ty| *ty == TypeId::of::<Health>());
+        let health = Health(9);
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
+            )
+        }
+        .expect_err("a subset live signature must not insert");
+        assert_eq!(err, ArchetypeBlobError::SignatureColumnMismatch);
+        assert_eq!(archetype.len(), 0);
+        assert!(archetype.get::<Health>(entity).is_none());
+        assert!(archetype.get::<Position>(entity).is_none());
+        let (entities, positions) = archetype
+            .iter_components_blob::<Position>()
+            .expect("constructed Position column remains");
+        assert_eq!(entities.len(), 0);
+        assert_eq!(positions.len(), 0);
     }
 }

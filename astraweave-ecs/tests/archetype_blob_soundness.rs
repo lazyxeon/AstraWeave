@@ -172,3 +172,67 @@ fn public_raw_insert_rejects_misaligned_pointer_without_desync() {
     assert_eq!(archetype.len(), 0);
     assert!(archetype.entities_vec().is_empty());
 }
+
+#[test]
+fn public_raw_insert_rejects_signature_rewrite_without_desync() {
+    let mut world = World::new();
+    let entity = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+    archetype.signature.components.clear();
+
+    let err =
+        unsafe { archetype.add_entity_typed_raw(entity, &[]) }.expect_err("emptied live signature");
+    assert_eq!(err, ArchetypeBlobError::SignatureColumnMismatch);
+    assert_eq!(archetype.len(), 0);
+    let (entities, healths) = archetype
+        .iter_components_blob::<Health>()
+        .expect("Health column");
+    assert_eq!(entities.len(), 0);
+    assert_eq!(healths.len(), 0);
+
+    let entity = world.spawn();
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    metas.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+    archetype
+        .signature
+        .components
+        .retain(|ty| *ty == TypeId::of::<Health>());
+    let health = Health(9);
+    let err = unsafe {
+        archetype.add_entity_typed_raw(
+            entity,
+            &[(
+                TypeId::of::<Health>(),
+                &health as *const Health as *const u8,
+            )],
+        )
+    }
+    .expect_err("subset live signature");
+    assert_eq!(err, ArchetypeBlobError::SignatureColumnMismatch);
+    assert_eq!(archetype.len(), 0);
+    assert!(archetype.get::<Health>(entity).is_none());
+    assert!(archetype.get::<Position>(entity).is_none());
+}
