@@ -3040,6 +3040,41 @@ fn collect_queued_panics_when_the_peer_resets() {
     });
 }
 
+/// Wait until `want` is in `sock`'s receive buffer. `peek` does not consume
+/// the bytes, so [`queued_bytes`] still has to drain them.
+///
+/// `write_all` returns when the local stack accepts the bytes. On macOS the
+/// peer can still read an empty nonblocking queue. The wait is bounded at 2s.
+fn wait_until_queued(sock: &std::net::TcpStream, want: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut buf = vec![0u8; want.len()];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "peer bytes {want:?} were not queued within 2s"
+        );
+        sock.set_read_timeout(Some(left.min(PEEK_WAIT)))
+            .expect("peek timeout");
+        match sock.peek(&mut buf) {
+            Ok(n) if n >= want.len() => {
+                assert_eq!(&buf[..want.len()], want, "queued prefix");
+                return;
+            }
+            Ok(0) => panic!("peer closed before {want:?} was queued"),
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => panic!("peek failed: {err}"),
+        }
+    }
+}
+
 #[test]
 fn queued_bytes_returns_bytes_the_peer_already_wrote() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -3049,6 +3084,7 @@ fn queued_bytes_returns_bytes_the_peer_already_wrote() {
     use std::io::Write;
     client.write_all(b"hello").expect("write");
     client.flush().expect("flush");
+    wait_until_queued(&server, b"hello");
     assert_eq!(queued_bytes(&mut server), b"hello");
     drop(client);
 }
