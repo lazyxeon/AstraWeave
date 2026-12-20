@@ -2,7 +2,10 @@ name: Comprehensive CI Pipeline
 
 # PR tier (required): detect, gate (fmt + one clippy + check), one Linux
 # archive build plus 3 partition runs, one Windows archive build plus 3
-# partition runs, MSRV.
+# partition runs, MSRV. The macOS ollama_chat_probe job also runs on every
+# pull request, with no path filter, so the macOS chunk-gap timer is built
+# and tested. It is one macOS job. The free-plan cap is 5 concurrent macOS
+# jobs. This job is not added to the required-status list.
 # Docs-only pulls skip the compile steps. The cross-OS replay hash check is
 # Determinism Replay, which is a separate workflow with no path filter.
 # Heavy optional workflows (PBR, editor, AW Editor tests) are not on
@@ -494,6 +497,32 @@ jobs:
             done
             "${args[@]}"
           fi
+
+  # Every pull request, including docs-only. No path filter: Test full
+  # (macos-latest) is skipped on pull_request, and the Linux and Windows
+  # Model HTTP steps never compile the macOS kqueue timer.
+  ollama-chat-probe-macos:
+    name: Ollama chat probe (macos-latest)
+    runs-on: macos-latest
+    needs: [changes, gate]
+    timeout-minutes: 45
+    if: github.event_name == 'pull_request' && needs.gate.result == 'success'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust CI setup
+        uses: ./.github/actions/rust-ci-setup
+
+      - name: Check astraweave-llm tests
+        run: cargo check --locked -p astraweave-llm --features ollama --tests
+
+      - name: Run ollama_chat_probe
+        run: cargo test --locked -p astraweave-llm --features ollama --test ollama_chat_probe -- --test-threads=1
 
   pr-rust-checks:
     name: PR Rust checks

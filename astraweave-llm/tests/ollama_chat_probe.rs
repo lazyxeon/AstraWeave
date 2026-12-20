@@ -938,30 +938,6 @@ fn spin_until(shutdown: &std::sync::mpsc::Receiver<()>, deadline: std::time::Ins
     }
 }
 
-/// Darwin `struct kevent`. Field offsets match `libc`'s `#[repr(packed(4))]`
-/// definition; every field already sits on its natural alignment, so this is
-/// 32 bytes either way.
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct DarwinKevent {
-    ident: usize,
-    filter: i16,
-    flags: u16,
-    fflags: u32,
-    data: isize,
-    udata: *mut std::ffi::c_void,
-}
-
-#[cfg(target_os = "macos")]
-const _: () = assert!(std::mem::size_of::<DarwinKevent>() == 32);
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct DarwinTimespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-
 /// Block until `deadline` on a critical kqueue timer.
 ///
 /// `true` means the deadline has passed. `false` means the timer could not be
@@ -969,39 +945,26 @@ struct DarwinTimespec {
 /// The `kevent` timeout is twice the remaining gap. It is only a backstop so
 /// an event that never arms cannot block the thread. A healthy wait ends when
 /// the critical timer fires, which is earlier than that backstop.
+///
+/// `nevents` is 1, so a rejected changelist entry is copied into `ready` with
+/// `EV_ERROR` set and `kevent` returns 1. That is not a completed wait.
+/// `EINTR` leaves `kevent` with `-1` and is retried. Any other failure returns
+/// `false`.
 #[cfg(target_os = "macos")]
 fn wait_critical(deadline: std::time::Instant) -> bool {
-    use std::ffi::c_int;
-
-    const EVFILT_TIMER: i16 = -7;
-    const EV_ADD: u16 = 0x1;
-    const EV_ONESHOT: u16 = 0x10;
-    const NOTE_NSECONDS: u32 = 0x4;
-    const NOTE_CRITICAL: u32 = 0x20;
-
-    unsafe extern "C" {
-        fn kqueue() -> c_int;
-        fn kevent(
-            kq: c_int,
-            changelist: *const DarwinKevent,
-            nchanges: c_int,
-            eventlist: *mut DarwinKevent,
-            nevents: c_int,
-            timeout: *const DarwinTimespec,
-        ) -> c_int;
-        fn close(fd: c_int) -> c_int;
-    }
-
-    struct OwnedKq(c_int);
+    struct OwnedKq(libc::c_int);
     impl Drop for OwnedKq {
         fn drop(&mut self) {
-            // SAFETY: this guard owns the descriptor `kqueue` returned.
-            unsafe { close(self.0) };
+            // SAFETY: this guard owns the descriptor `kqueue` returned, and
+            // `close` is the matching release for that descriptor.
+            unsafe {
+                libc::close(self.0);
+            }
         }
     }
 
     // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
-    let raw = unsafe { kqueue() };
+    let raw = unsafe { libc::kqueue() };
     if raw < 0 {
         return false;
     }
@@ -1011,18 +974,18 @@ fn wait_critical(deadline: std::time::Instant) -> bool {
         if left.is_zero() {
             return true;
         }
-        let Ok(nanos) = isize::try_from(left.as_nanos()) else {
+        let Ok(nanos) = libc::intptr_t::try_from(left.as_nanos()) else {
             return false;
         };
-        let change = DarwinKevent {
+        let change = libc::kevent {
             ident: 1,
-            filter: EVFILT_TIMER,
-            flags: EV_ADD | EV_ONESHOT,
-            fflags: NOTE_NSECONDS | NOTE_CRITICAL,
+            filter: libc::EVFILT_TIMER,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
             data: nanos,
             udata: std::ptr::null_mut(),
         };
-        let mut ready = DarwinKevent {
+        let mut ready = libc::kevent {
             ident: 0,
             filter: 0,
             flags: 0,
@@ -1031,22 +994,27 @@ fn wait_critical(deadline: std::time::Instant) -> bool {
             udata: std::ptr::null_mut(),
         };
         let backup = left.saturating_add(left);
-        let timeout = DarwinTimespec {
-            tv_sec: i64::try_from(backup.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: i64::from(backup.subsec_nanos()),
+        let timeout = libc::timespec {
+            tv_sec: libc::time_t::try_from(backup.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(backup.subsec_nanos()),
         };
-        // SAFETY: `kq` is an open kqueue. `change`, `ready`, and `timeout`
-        // are local and outlive the call. An event that did not arm returns
-        // -1 and the caller spins the remainder.
-        let rc = unsafe { kevent(kq.0, &change, 1, &mut ready, 1, &timeout) };
-        if std::time::Instant::now() >= deadline {
-            return true;
-        }
+        // SAFETY: `kq` is an open kqueue owned by this function. `change`,
+        // `ready`, and `timeout` are locals that outlive the call. `nchanges`
+        // and `nevents` are 1, matching those single-element buffers. A
+        // changelist error is reported in `ready` with `EV_ERROR`, not as -1.
+        let rc = unsafe { libc::kevent(kq.0, &change, 1, &mut ready, 1, &timeout) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return false;
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
             }
+            return false;
+        }
+        if rc > 0 && (ready.flags & libc::EV_ERROR) != 0 {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return true;
         }
     }
 }
@@ -3301,10 +3269,11 @@ fn gap_elapsed_follows_the_shutdown_channel() {
 
 #[test]
 fn chunk_gap_wakes_inside_the_kill_slack() {
-    // Sixty gaps and an 8s kill leave 5s. That is 83 ms of slack on each
-    // 50 ms gap. One gap that runs a full extra gap uses the slack up, which
-    // is what a coalesced condvar wake does, and the slow-chunk probe then
-    // dies at the kill.
+    // CHUNK_GAP is 50 ms. The lower bound is that gap. The upper bound is
+    // CHUNK_GAP + CHUNK_GAP, just under 100 ms. A coalesced macOS condvar
+    // wake of about 130 ms fails this upper bound. Sixty gaps are not part
+    // of this assertion. The 8s kill stays on
+    // `slow_chunks_longer_than_the_timeout_are_kept`.
     let (_tx, rx) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     assert!(gap_elapsed(&rx, CHUNK_GAP));
