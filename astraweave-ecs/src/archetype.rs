@@ -466,9 +466,8 @@ impl Archetype {
         tick: u32,
     ) -> Result<(), ArchetypeBlobError> {
         self.validate_raw_insert(components)?;
-        // `remove_entity` drops only the index entry. A later insert must not
-        // reuse row 0 while `entities` and the blob columns still hold the
-        // leftover row.
+        // `push_component_typed` and `add_entity` can leave packed tables and
+        // blob columns at different lengths. Reject that state before insert.
         if self.entity_index.len() != self.entities.len()
             || self
                 .blob_components

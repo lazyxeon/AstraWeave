@@ -368,6 +368,11 @@ fn public_raw_insert_rejects_push_component_desync() {
         .expect("created archetype must exist");
 
     archetype.push_component_typed(Health(77));
+    let (entities, healths) = archetype
+        .iter_components_blob::<Health>()
+        .expect("Health column");
+    assert!(entities.is_empty());
+    assert_eq!(healths, &[Health(77)]);
     let health = Health(9);
     let err = unsafe {
         archetype.add_entity_typed_raw(
