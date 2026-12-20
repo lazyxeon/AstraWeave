@@ -236,3 +236,51 @@ fn public_raw_insert_rejects_signature_rewrite_without_desync() {
     assert!(archetype.get::<Health>(entity).is_none());
     assert!(archetype.get::<Position>(entity).is_none());
 }
+
+#[test]
+fn public_raw_insert_rejects_duplicate_entity_without_desync() {
+    let mut world = World::new();
+    let entity = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    let first = Health(1);
+    let second = Health(2);
+    unsafe {
+        archetype
+            .add_entity_typed_raw(
+                entity,
+                &[(TypeId::of::<Health>(), &first as *const Health as *const u8)],
+            )
+            .expect("first insert");
+    }
+    let err = unsafe {
+        archetype.add_entity_typed_raw(
+            entity,
+            &[(
+                TypeId::of::<Health>(),
+                &second as *const Health as *const u8,
+            )],
+        )
+    }
+    .expect_err("duplicate entity");
+    assert_eq!(err, ArchetypeBlobError::DuplicateEntity);
+    assert_eq!(archetype.len(), 1);
+    assert_eq!(archetype.get::<Health>(entity), Some(&Health(1)));
+    let (entities, healths) = archetype
+        .iter_components_blob::<Health>()
+        .expect("Health column");
+    assert_eq!(entities, &[entity]);
+    assert_eq!(healths, &[Health(1)]);
+}

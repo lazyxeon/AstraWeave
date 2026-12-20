@@ -38,6 +38,8 @@ pub enum ArchetypeBlobError {
     InvalidSignature,
     /// The live signature no longer matches the BlobVec columns created at construction.
     SignatureColumnMismatch,
+    /// The entity is already present in this archetype.
+    DuplicateEntity,
 }
 
 impl std::fmt::Display for ArchetypeBlobError {
@@ -88,6 +90,9 @@ impl std::fmt::Display for ArchetypeBlobError {
                     f,
                     "live archetype signature does not match the BlobVec columns created at construction"
                 )
+            }
+            Self::DuplicateEntity => {
+                write!(f, "entity is already present in this archetype")
             }
         }
     }
@@ -428,8 +433,9 @@ impl Archetype {
     /// # Errors
     /// Returns [`ArchetypeBlobError`] without mutating entity tables when the
     /// archetype is not in BlobVec mode, the live signature is not a strictly
-    /// sorted unique list equal to the columns created at construction, or
-    /// `components` is not a 1:1 cover of those columns.
+    /// sorted unique list equal to the columns created at construction,
+    /// `components` is not a 1:1 cover of those columns, or the entity is
+    /// already present.
     pub unsafe fn add_entity_typed_raw(
         &mut self,
         entity: Entity,
@@ -450,6 +456,11 @@ impl Archetype {
         tick: u32,
     ) -> Result<(), ArchetypeBlobError> {
         self.validate_raw_insert(components)?;
+        // SparseSet::insert keeps the first row. A second insert of the same
+        // entity would otherwise append another `entities` slot and column row.
+        if self.entity_index.get(entity).is_some() {
+            return Err(ArchetypeBlobError::DuplicateEntity);
+        }
 
         // Mutate entity tables only after validation so a rejected insert cannot
         // leave `entities` and the component columns out of sync.
@@ -1895,5 +1906,55 @@ mod tests {
             .expect("constructed Position column remains");
         assert_eq!(entities.len(), 0);
         assert_eq!(positions.len(), 0);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_duplicate_entity_without_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        let first = Health(1);
+        let second = Health(2);
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    entity,
+                    &[(TypeId::of::<Health>(), &first as *const Health as *const u8)],
+                )
+                .expect("first insert");
+        }
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &second as *const Health as *const u8,
+                )],
+            )
+        }
+        .expect_err("duplicate entity must be rejected");
+        assert_eq!(err, ArchetypeBlobError::DuplicateEntity);
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.get::<Health>(entity), Some(&Health(1)));
+        let (entities, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("Health column");
+        assert_eq!(entities.len(), 1);
+        assert_eq!(healths, &[Health(1)]);
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw_with_tick(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &second as *const Health as *const u8,
+                )],
+                4,
+            )
+        }
+        .expect_err("with_tick must reject a duplicate entity");
+        assert_eq!(err, ArchetypeBlobError::DuplicateEntity);
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.get::<Health>(entity), Some(&Health(1)));
     }
 }
