@@ -97,3 +97,78 @@ fn public_raw_insert_rejects_invalid_slices_without_desync() {
     }
     assert_eq!(archetype.get::<Health>(entity), Some(&Health(42)));
 }
+
+#[test]
+fn public_constructors_reject_duplicate_and_unsorted_signatures() {
+    let mut storage = ArchetypeStorage::new();
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let duplicate = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature {
+                components: vec![TypeId::of::<Health>(), TypeId::of::<Health>()],
+            },
+            metas,
+        )
+        .expect_err("duplicate signature TypeIds must fail");
+    assert_eq!(duplicate, ArchetypeBlobError::InvalidSignature);
+    assert_eq!(storage.iter().count(), 0);
+
+    let mut ordered = vec![TypeId::of::<Health>(), TypeId::of::<Position>()];
+    ordered.sort_unstable();
+    ordered.reverse();
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    metas.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
+    let unsorted = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature {
+                components: ordered,
+            },
+            metas,
+        )
+        .expect_err("unsorted signature TypeIds must fail");
+    assert_eq!(unsorted, ArchetypeBlobError::InvalidSignature);
+    assert_eq!(storage.iter().count(), 0);
+}
+
+#[test]
+fn public_raw_insert_rejects_misaligned_pointer_without_desync() {
+    let mut world = World::new();
+    let entity = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    let mut bytes = [0u8; 16];
+    let align = std::mem::align_of::<Health>();
+    assert!(align > 1, "Health must need alignment for this probe");
+    // `[u8; 16]` has alignment 1, so the base address is not guaranteed to
+    // make `base + 1` misaligned. One of the first `align` offsets is.
+    let misaligned = (0..align)
+        .map(|offset| unsafe { bytes.as_mut_ptr().add(offset) })
+        .find(|ptr| !ptr.addr().is_multiple_of(align))
+        .expect("a byte buffer has a misaligned Health address");
+
+    let err =
+        unsafe { archetype.add_entity_typed_raw(entity, &[(TypeId::of::<Health>(), misaligned)]) }
+            .expect_err("misaligned pointer");
+    assert_eq!(
+        err,
+        ArchetypeBlobError::MisalignedComponentPointer {
+            type_id: TypeId::of::<Health>(),
+        }
+    );
+    assert_eq!(archetype.len(), 0);
+    assert!(archetype.entities_vec().is_empty());
+}

@@ -34,6 +34,8 @@ pub enum ArchetypeBlobError {
     NullComponentPointer { type_id: TypeId },
     /// A raw component pointer was not aligned for its `ComponentMeta` layout.
     MisalignedComponentPointer { type_id: TypeId },
+    /// The signature is not a strictly sorted unique `TypeId` list.
+    InvalidSignature,
 }
 
 impl std::fmt::Display for ArchetypeBlobError {
@@ -73,16 +75,38 @@ impl std::fmt::Display for ArchetypeBlobError {
                     "raw component pointer for {type_id:?} is misaligned for its layout"
                 )
             }
+            Self::InvalidSignature => {
+                write!(
+                    f,
+                    "blob archetype signature must be a strictly sorted unique TypeId list"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for ArchetypeBlobError {}
 
+fn validate_canonical_signature(signature: &ArchetypeSignature) -> Result<(), ArchetypeBlobError> {
+    // `ArchetypeSignature.components` is public, so a caller can skip
+    // `ArchetypeSignature::new` and supply duplicates or an unsorted list.
+    // `contains` uses `binary_search`, and blob columns are keyed by `TypeId`,
+    // so construction and raw insertion require the canonical shape.
+    if signature
+        .components
+        .windows(2)
+        .any(|pair| pair[0] >= pair[1])
+    {
+        return Err(ArchetypeBlobError::InvalidSignature);
+    }
+    Ok(())
+}
+
 fn validate_blob_metas(
     signature: &ArchetypeSignature,
     metas: &HashMap<TypeId, ComponentMeta>,
 ) -> Result<(), ArchetypeBlobError> {
+    validate_canonical_signature(signature)?;
     for (key, meta) in metas {
         if meta.type_id() != *key {
             return Err(ArchetypeBlobError::MismatchedComponentMeta {
@@ -230,11 +254,12 @@ impl Archetype {
     ///
     /// # Errors
     /// Returns [`ArchetypeBlobError::MissingComponentMeta`] when a signature
-    /// type has no metadata, or [`ArchetypeBlobError::MismatchedComponentMeta`]
-    /// when a map entry's `ComponentMeta::type_id` does not equal its key.
-    /// Columns are created only after those checks succeed, so later typed
-    /// access (`push_component_typed`, `get`, `iter_components_blob`, …) can
-    /// treat `TypeId` lookup as a type match.
+    /// type has no metadata, [`ArchetypeBlobError::MismatchedComponentMeta`]
+    /// when a map entry's `ComponentMeta::type_id` does not equal its key, or
+    /// [`ArchetypeBlobError::InvalidSignature`] when `signature.components` is
+    /// not strictly sorted and unique. Columns are created only after those
+    /// checks succeed, so later typed access (`push_component_typed`, `get`,
+    /// `iter_components_blob`, …) can treat `TypeId` lookup as a type match.
     pub fn new_with_blob(
         id: ArchetypeId,
         signature: ArchetypeSignature,
@@ -368,8 +393,8 @@ impl Archetype {
     /// `TypeId`s, null or misaligned pointers) are rejected with
     /// [`ArchetypeBlobError`] before `entities` or `entity_index` change.
     ///
-    /// ```compile_fail
-    /// use astraweave_ecs::archetype::{Archetype, ArchetypeId, ArchetypeSignature};
+    /// ```compile_fail,E0133
+    /// use astraweave_ecs::archetype::{ArchetypeSignature, ArchetypeStorage};
     /// use astraweave_ecs::component_meta::ComponentMeta;
     /// use astraweave_ecs::World;
     /// use std::any::TypeId;
@@ -379,8 +404,14 @@ impl Archetype {
     /// let entity = world.spawn();
     /// let mut metas = HashMap::new();
     /// metas.insert(TypeId::of::<u64>(), ComponentMeta::of::<u64>());
-    /// let sig = ArchetypeSignature::new(vec![TypeId::of::<u64>()]);
-    /// let mut arch = Archetype::new_with_blob(ArchetypeId(0), sig, metas).unwrap();
+    /// let mut storage = ArchetypeStorage::new();
+    /// let id = storage
+    ///     .get_or_create_archetype_with_blob(
+    ///         ArchetypeSignature::new(vec![TypeId::of::<u64>()]),
+    ///         metas,
+    ///     )
+    ///     .unwrap();
+    /// let arch = storage.get_archetype_mut(id).unwrap();
     /// arch.add_entity_typed_raw(entity, &[(TypeId::of::<u64>(), std::ptr::null())]);
     /// ```
     ///
@@ -456,8 +487,29 @@ impl Archetype {
             Some(metas) => metas,
             None => return Err(ArchetypeBlobError::NotBlobStorage),
         };
-        if self.blob_components.is_none() {
-            return Err(ArchetypeBlobError::NotBlobStorage);
+        let blobs = match &self.blob_components {
+            Some(blobs) => blobs,
+            None => return Err(ArchetypeBlobError::NotBlobStorage),
+        };
+        // Re-check because `signature` is public and can be rewritten after
+        // construction. A duplicate entry would otherwise clone one pointer twice.
+        validate_canonical_signature(&self.signature)?;
+        for ty in &self.signature.components {
+            if !blobs.contains_key(ty) {
+                return Err(ArchetypeBlobError::NotBlobStorage);
+            }
+            match metas.get(ty) {
+                Some(meta) if meta.type_id() == *ty => {}
+                Some(meta) => {
+                    return Err(ArchetypeBlobError::MismatchedComponentMeta {
+                        key: *ty,
+                        meta_type_id: meta.type_id(),
+                    });
+                }
+                None => {
+                    return Err(ArchetypeBlobError::MissingComponentMeta { type_id: *ty });
+                }
+            }
         }
 
         for (index, (type_id, src_ptr)) in components.iter().enumerate() {
@@ -1611,5 +1663,153 @@ mod tests {
             }
         );
         assert_archetype_empty(&archetype);
+    }
+
+    #[test]
+    fn new_with_blob_rejects_duplicate_and_unsorted_signatures() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        match Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature {
+                components: vec![TypeId::of::<Health>(), TypeId::of::<Health>()],
+            },
+            metas,
+        ) {
+            Err(err) => assert_eq!(err, ArchetypeBlobError::InvalidSignature),
+            Ok(_) => panic!("duplicate signature TypeIds must be rejected"),
+        }
+
+        let mut ordered = vec![TypeId::of::<Health>(), TypeId::of::<Position>()];
+        ordered.sort_unstable();
+        ordered.reverse();
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        metas.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
+        match Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature {
+                components: ordered,
+            },
+            metas,
+        ) {
+            Err(err) => assert_eq!(err, ArchetypeBlobError::InvalidSignature),
+            Ok(_) => panic!("unsorted signature TypeIds must be rejected"),
+        }
+    }
+
+    #[test]
+    fn get_or_create_archetype_with_blob_rejects_duplicate_signature() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut storage = ArchetypeStorage::new();
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        let err = storage
+            .get_or_create_archetype_with_blob(
+                ArchetypeSignature {
+                    components: vec![TypeId::of::<Health>(), TypeId::of::<Health>()],
+                },
+                metas,
+            )
+            .expect_err("storage must reject a duplicate signature");
+        assert_eq!(err, ArchetypeBlobError::InvalidSignature);
+        assert_eq!(storage.iter().count(), 0);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_misaligned_pointer_without_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        let mut bytes = [0u8; 16];
+        let align = std::mem::align_of::<Health>();
+        assert!(align > 1, "Health must need alignment for this probe");
+        // `[u8; 16]` has alignment 1, so the base address is not guaranteed to
+        // make `base + 1` misaligned. One of the first `align` offsets is.
+        let misaligned = (0..align)
+            .map(|offset| unsafe { bytes.as_mut_ptr().add(offset) })
+            .find(|ptr| !ptr.addr().is_multiple_of(align))
+            .expect("a byte buffer has a misaligned Health address");
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw(entity, &[(TypeId::of::<Health>(), misaligned)])
+        }
+        .expect_err("misaligned component pointers must be rejected");
+        assert_eq!(
+            err,
+            ArchetypeBlobError::MisalignedComponentPointer {
+                type_id: TypeId::of::<Health>(),
+            }
+        );
+        assert_archetype_empty(&archetype);
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw_with_tick(
+                entity,
+                &[(TypeId::of::<Health>(), misaligned)],
+                3,
+            )
+        }
+        .expect_err("with_tick must reject misaligned pointers");
+        assert_eq!(
+            err,
+            ArchetypeBlobError::MisalignedComponentPointer {
+                type_id: TypeId::of::<Health>(),
+            }
+        );
+        assert_archetype_empty(&archetype);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_signature_mutated_to_duplicates() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        let health = Health(4);
+        archetype.signature.components.push(TypeId::of::<Health>());
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
+            )
+        }
+        .expect_err("a signature rewritten to duplicates must be rejected");
+        assert_eq!(err, ArchetypeBlobError::InvalidSignature);
+        assert_archetype_empty(&archetype);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_clones_each_signature_type_once() {
+        let mut archetype = health_blob_archetype();
+        let first = unsafe { Entity::from_raw(1) };
+        let second = unsafe { Entity::from_raw(2) };
+        let a = Health(10);
+        let b = Health(20);
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    first,
+                    &[(TypeId::of::<Health>(), &a as *const Health as *const u8)],
+                )
+                .expect("first insert");
+            archetype
+                .add_entity_typed_raw(
+                    second,
+                    &[(TypeId::of::<Health>(), &b as *const Health as *const u8)],
+                )
+                .expect("second insert");
+        }
+        assert_eq!(archetype.get::<Health>(first), Some(&Health(10)));
+        assert_eq!(archetype.get::<Health>(second), Some(&Health(20)));
+        let (entities, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("blob column");
+        assert_eq!(entities.len(), 2);
+        assert_eq!(healths, &[Health(10), Health(20)]);
     }
 }
