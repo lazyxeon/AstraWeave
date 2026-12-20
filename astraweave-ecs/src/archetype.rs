@@ -1335,6 +1335,23 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "Query2Mut requires distinct component types A and B")]
+    fn test_query2_mut_chunk_rejects_same_component_type() {
+        let sig = ArchetypeSignature::new(vec![TypeId::of::<Health>()]);
+        let mut archetype = Archetype::new(ArchetypeId(0), sig);
+
+        let entity = unsafe { Entity::from_raw(1) };
+        let mut components = HashMap::new();
+        components.insert(
+            TypeId::of::<Health>(),
+            Box::new(Health(10)) as Box<dyn std::any::Any + Send + Sync>,
+        );
+        archetype.add_entity(entity, components);
+
+        let _chunk = archetype.query2_mut_chunk::<Health, Health>();
+    }
+
+    #[test]
     fn test_query2_mut_chunk_blob_columns_are_disjoint_and_mutable() {
         use crate::component_meta::ComponentMeta;
 
