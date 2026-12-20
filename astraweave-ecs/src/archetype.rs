@@ -329,6 +329,82 @@ impl Archetype {
         boxed.downcast_mut::<T>()
     }
 
+    /// Capture disjoint raw pointers for `Query2Mut`: entity list, mutable `A`
+    /// column, and shared `B` column.
+    ///
+    /// Pointers stay valid while this archetype is not structurally mutated.
+    /// `A` and `B` must be distinct types so the two columns do not alias.
+    #[allow(clippy::expect_used)] // INVARIANT: signature components always have matching columns
+    pub(crate) fn query2_mut_chunk<A: Component, B: Component>(&mut self) -> Query2MutChunk<A, B> {
+        debug_assert_ne!(
+            TypeId::of::<A>(),
+            TypeId::of::<B>(),
+            "Query2Mut requires distinct component types A and B"
+        );
+
+        let entities = self.entities.as_ptr();
+        let len = self.entities.len();
+        let type_a = TypeId::of::<A>();
+        let type_b = TypeId::of::<B>();
+
+        if self.uses_blob {
+            let blobs = self
+                .blob_components
+                .as_mut()
+                .expect("BUG: blob archetype missing blob_components");
+            let blobs_ptr = blobs as *mut HashMap<TypeId, BlobVec>;
+            // SAFETY: `A != B`, so `type_a` and `type_b` name distinct HashMap
+            // entries. Each lookup is converted to a raw pointer before the next
+            // lookup so the two column borrows never overlap as references.
+            let (ptr_a, ptr_b) = unsafe {
+                let blob_a = (*blobs_ptr)
+                    .get_mut(&type_a)
+                    .expect("BUG: archetype signature contains A");
+                let ptr_a = blob_a.as_slice_mut::<A>().as_mut_ptr();
+                let blob_b = (*blobs_ptr)
+                    .get(&type_b)
+                    .expect("BUG: archetype signature contains B");
+                let ptr_b = blob_b.as_slice::<B>().as_ptr();
+                (ptr_a, ptr_b)
+            };
+            return Query2MutChunk {
+                entities,
+                len,
+                a: Query2MutMutColumn::Blob(ptr_a),
+                b: Query2MutRefColumn::Blob(ptr_b),
+            };
+        }
+
+        let columns_ptr =
+            &mut self.components as *mut HashMap<TypeId, Vec<Box<dyn std::any::Any + Send + Sync>>>;
+        // SAFETY: `A != B`, so the two TypeId keys name distinct Box columns.
+        // Raw pointers are taken before the second lookup for the same reason
+        // as the BlobVec path.
+        let (boxes_a, boxes_b) = unsafe {
+            let column_a = (*columns_ptr)
+                .get_mut(&type_a)
+                .expect("BUG: archetype signature contains A");
+            let boxes_a = column_a.as_mut_ptr();
+            let column_b = (*columns_ptr)
+                .get(&type_b)
+                .expect("BUG: archetype signature contains B");
+            let boxes_b = column_b.as_ptr();
+            (boxes_a, boxes_b)
+        };
+        Query2MutChunk {
+            entities,
+            len,
+            a: Query2MutMutColumn::Boxed {
+                boxes: boxes_a,
+                _marker: std::marker::PhantomData,
+            },
+            b: Query2MutRefColumn::Boxed {
+                boxes: boxes_b,
+                _marker: std::marker::PhantomData,
+            },
+        }
+    }
+
     /// Stamp the change tick for a specific component column at the entity's row.
     ///
     /// Called by `World::get_mut` and `World::each_mut` to record mutations.
@@ -514,6 +590,93 @@ impl Archetype {
         // prevents aliasing. Slice is valid for the lifetime of &mut self.
         let components = unsafe { blob.as_slice_mut::<T>() };
         Some((&self.entities, components))
+    }
+}
+
+/// Mutable column captured for `Query2Mut`.
+#[derive(Clone, Copy)]
+pub(crate) enum Query2MutMutColumn<A> {
+    Blob(*mut A),
+    Boxed {
+        boxes: *mut Box<dyn std::any::Any + Send + Sync>,
+        _marker: std::marker::PhantomData<fn() -> A>,
+    },
+}
+
+/// Shared column captured for `Query2Mut`.
+#[derive(Clone, Copy)]
+pub(crate) enum Query2MutRefColumn<B> {
+    Blob(*const B),
+    Boxed {
+        boxes: *const Box<dyn std::any::Any + Send + Sync>,
+        _marker: std::marker::PhantomData<fn() -> B>,
+    },
+}
+
+/// Disjoint raw view of one matching archetype for `Query2Mut`.
+///
+/// The pointers are valid for the `'w` borrow of `World` held by the query,
+/// provided the world is not structurally mutated during iteration.
+#[derive(Clone, Copy)]
+pub(crate) struct Query2MutChunk<A, B> {
+    entities: *const Entity,
+    len: usize,
+    a: Query2MutMutColumn<A>,
+    b: Query2MutRefColumn<B>,
+}
+
+impl<A: Component, B: Component> Query2MutChunk<A, B> {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return the entity and component pointers at `row`.
+    ///
+    /// # Safety
+    /// - `row` must be `< self.len()`
+    /// - The pointers captured by [`Archetype::query2_mut_chunk`] must still be
+    ///   valid (world not structurally mutated)
+    /// - `A` and `B` must match the columns captured for this chunk
+    #[allow(clippy::expect_used)] // INVARIANT: matching archetypes store A and B for every row
+    pub(crate) unsafe fn get_unchecked(&self, row: usize) -> (Entity, *mut A, *const B) {
+        debug_assert!(row < self.len);
+        // SAFETY: caller guarantees `row < len`. `entities` was captured from
+        // this archetype's packed entity list.
+        let entity = unsafe { *self.entities.add(row) };
+
+        let ptr_a = match self.a {
+            Query2MutMutColumn::Blob(ptr) => {
+                // SAFETY: Blob columns are packed in entity-list order.
+                unsafe { ptr.add(row) }
+            }
+            Query2MutMutColumn::Boxed { boxes, .. } => {
+                // SAFETY: `row` is in bounds. The temporary `&mut Box` ends
+                // before this function returns the raw `*mut A`.
+                let boxed = unsafe { &mut *boxes.add(row) };
+                boxed
+                    .downcast_mut::<A>()
+                    .expect("BUG: entity should have component A in archetype")
+                    as *mut A
+            }
+        };
+
+        let ptr_b = match self.b {
+            Query2MutRefColumn::Blob(ptr) => {
+                // SAFETY: Blob columns are packed in entity-list order.
+                unsafe { ptr.add(row) }
+            }
+            Query2MutRefColumn::Boxed { boxes, .. } => {
+                // SAFETY: `row` is in bounds. The temporary `&Box` ends before
+                // this function returns the raw `*const B`.
+                let boxed = unsafe { &*boxes.add(row) };
+                boxed
+                    .downcast_ref::<B>()
+                    .expect("BUG: entity should have component B in archetype")
+                    as *const B
+            }
+        };
+
+        (entity, ptr_a, ptr_b)
     }
 }
 
@@ -1139,5 +1302,63 @@ mod tests {
         assert_eq!(storage.get_entity_archetype(e0), Some(arch_id));
         // Verify e1 is gone
         assert_eq!(storage.get_entity_archetype(e1), None);
+    }
+
+    #[test]
+    fn test_query2_mut_chunk_box_columns_are_disjoint_and_mutable() {
+        let sig = ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]);
+        let mut archetype = Archetype::new(ArchetypeId(0), sig);
+
+        let entity = unsafe { Entity::from_raw(1) };
+        let mut components = HashMap::new();
+        components.insert(
+            TypeId::of::<Health>(),
+            Box::new(Health(10)) as Box<dyn std::any::Any + Send + Sync>,
+        );
+        components.insert(
+            TypeId::of::<Position>(),
+            Box::new(Position(1.0, 2.0)) as Box<dyn std::any::Any + Send + Sync>,
+        );
+        archetype.add_entity(entity, components);
+
+        let chunk = archetype.query2_mut_chunk::<Health, Position>();
+        assert_eq!(chunk.len(), 1);
+        let (got_entity, health_ptr, pos_ptr) = unsafe { chunk.get_unchecked(0) };
+        assert_eq!(got_entity, entity);
+        unsafe {
+            (*health_ptr).0 = 42;
+            assert_eq!((*pos_ptr).0, 1.0);
+            assert_eq!((*pos_ptr).1, 2.0);
+        }
+        assert_eq!(archetype.get::<Health>(entity).unwrap().0, 42);
+    }
+
+    #[test]
+    fn test_query2_mut_chunk_blob_columns_are_disjoint_and_mutable() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        metas.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
+
+        let sig = ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]);
+        let mut archetype = Archetype::new_with_blob(ArchetypeId(0), sig, metas);
+
+        let entity = unsafe { Entity::from_raw(1) };
+        archetype.entity_index.insert(entity);
+        archetype.entities.push(entity);
+        archetype.push_component_typed(Health(7));
+        archetype.push_component_typed(Position(3.0, 4.0));
+
+        let chunk = archetype.query2_mut_chunk::<Health, Position>();
+        assert_eq!(chunk.len(), 1);
+        let (got_entity, health_ptr, pos_ptr) = unsafe { chunk.get_unchecked(0) };
+        assert_eq!(got_entity, entity);
+        unsafe {
+            (*health_ptr).0 = 99;
+            assert_eq!((*pos_ptr).0, 3.0);
+            assert_eq!((*pos_ptr).1, 4.0);
+        }
+        assert_eq!(archetype.get::<Health>(entity).unwrap().0, 99);
     }
 }

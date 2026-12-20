@@ -82,7 +82,10 @@
 //! - This will enable ideal batch iteration (no Box overhead, no downcast)
 //! - Expected: Additional 5-10× component access speedup
 
-use crate::{archetype::ArchetypeId, Component, Entity, World};
+use crate::{
+    archetype::{ArchetypeId, Query2MutChunk},
+    Component, Entity, World,
+};
 
 /// Trait for types that can be system parameters
 pub trait SystemParam: Sized {
@@ -228,80 +231,82 @@ impl<'w, A: Component, B: Component> Iterator for Query2<'w, A, B> {
 
 // Mutable two-component query (for Action 32 writeback optimization)
 pub struct Query2Mut<'w, A: Component, B: Component> {
-    world: *mut World,
-    archetype_ids: Vec<ArchetypeId>,
-    arch_idx: usize,
+    chunks: Vec<Query2MutChunk<A, B>>,
+    chunk_idx: usize,
     entity_idx: usize,
     _m: std::marker::PhantomData<(&'w mut A, &'w B)>,
 }
 
 impl<'w, A: Component, B: Component> Query2Mut<'w, A, B> {
+    /// Create a mutable two-component query.
+    ///
+    /// # Panics
+    /// Panics if `A` and `B` are the same type. Simultaneous `(&mut T, &T)`
+    /// aliases of one component column are undefined behavior.
+    #[allow(clippy::expect_used)] // INVARIANT: archetype_ids sourced from World
+    #[allow(clippy::panic)] // Documented API contract: A and B must be distinct types
     pub fn new(world: &'w mut World) -> Self {
-        let archetype_ids = world
+        assert_ne!(
+            std::any::TypeId::of::<A>(),
+            std::any::TypeId::of::<B>(),
+            "Query2Mut requires distinct component types A and B"
+        );
+
+        let archetype_ids: Vec<ArchetypeId> = world
             .archetypes
             .archetypes_with_component(std::any::TypeId::of::<A>())
             .filter(|arch| arch.signature.contains(std::any::TypeId::of::<B>()))
             .map(|arch| arch.id)
             .collect();
 
+        // Capture disjoint column pointers once, while `world` is still uniquely
+        // borrowed and before any item is yielded. Iteration then never
+        // reconstructs `&mut World` or `&mut Archetype`.
+        let mut chunks = Vec::with_capacity(archetype_ids.len());
+        for archetype_id in archetype_ids {
+            let archetype = world
+                .archetypes
+                .get_archetype_mut(archetype_id)
+                .expect("BUG: archetype should exist from archetype_ids");
+            if archetype.is_empty() {
+                continue;
+            }
+            chunks.push(archetype.query2_mut_chunk::<A, B>());
+        }
+
         Self {
-            world,
-            archetype_ids,
-            arch_idx: 0,
+            chunks,
+            chunk_idx: 0,
             entity_idx: 0,
             _m: Default::default(),
         }
     }
 }
 
-#[allow(clippy::expect_used)] // INVARIANT: archetype_ids sourced from World; entities guaranteed to have queried components
 impl<'w, A: Component, B: Component> Iterator for Query2Mut<'w, A, B> {
     type Item = (Entity, &'w mut A, &'w B);
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if self.arch_idx >= self.archetype_ids.len() {
+            if self.chunk_idx >= self.chunks.len() {
                 return None;
             }
-            let archetype_id = self.archetype_ids[self.arch_idx];
 
-            // SAFETY: We hold *mut World for 'w lifetime. We reconstruct a single mutable
-            // reference per iteration step. This is safe because:
-            // 1. The world pointer is valid for 'w (borrowed in Query2Mut::new)
-            // 2. We only access one entity at a time (sequential iteration)
-            // 3. A and B are different types (separate columns, no aliasing)
-            // 4. We take raw pointers to the components BEFORE releasing the borrow,
-            //    and the returned references are valid for 'w since the World lives that long.
-            let world_ref = unsafe { &mut *self.world };
-
-            let archetype = world_ref
-                .archetypes
-                .get_archetype_mut(archetype_id)
-                .expect("BUG: archetype should exist from archetype_ids");
-
-            if self.entity_idx >= archetype.len() {
-                self.arch_idx += 1;
+            let chunk_len = self.chunks[self.chunk_idx].len();
+            if self.entity_idx >= chunk_len {
+                self.chunk_idx += 1;
                 self.entity_idx = 0;
                 continue;
             }
 
-            let entity = archetype.entities_vec()[self.entity_idx];
+            let row = self.entity_idx;
             self.entity_idx += 1;
 
-            // Get both components from the same archetype reference.
-            // A and B are different types so their columns are disjoint memory.
-            let component_a = archetype
-                .get_mut::<A>(entity)
-                .expect("BUG: entity should have component A in archetype");
-            let ptr_a = component_a as *mut A;
-
-            let component_b = archetype
-                .get::<B>(entity)
-                .expect("BUG: entity should have component B in archetype");
-            let ptr_b = component_b as *const B;
-
-            // SAFETY: ptr_a and ptr_b point to different component columns (A != B),
-            // and the underlying storage lives for 'w. Sequential iteration ensures
-            // we never hand out overlapping references to the same entity.
+            // SAFETY: `row` is in bounds for this chunk. Column pointers were
+            // captured in `Query2Mut::new` from the `'w` world borrow, `A != B`
+            // so the columns are disjoint, and `next` never reconstructs
+            // `&mut World` or `&mut Archetype`. Each row is yielded once, so
+            // the returned `&mut A` references do not overlap.
+            let (entity, ptr_a, ptr_b) = unsafe { self.chunks[self.chunk_idx].get_unchecked(row) };
             return Some((entity, unsafe { &mut *ptr_a }, unsafe { &*ptr_b }));
         }
     }
@@ -691,6 +696,88 @@ mod tests {
         // Velocity unchanged (immutable)
         let vel = world.get::<Velocity>(entity).unwrap();
         assert_eq!(vel.x, 0.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "Query2Mut requires distinct component types A and B")]
+    fn test_query2mut_rejects_same_component_type() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(entity, Position { x: 1.0, y: 2.0 });
+        let _query = Query2Mut::<Position, Position>::new(&mut world);
+    }
+
+    #[test]
+    fn test_query2mut_collect_then_access_across_archetypes() {
+        let mut world = World::new();
+        let mut expected = Vec::new();
+
+        // Matching archetype 1: Position + Velocity
+        for i in 0..3 {
+            let entity = world.spawn();
+            world.insert(
+                entity,
+                Position {
+                    x: i as f32,
+                    y: 0.0,
+                },
+            );
+            world.insert(entity, Velocity { x: 1.0, y: 2.0 });
+            expected.push(entity);
+        }
+
+        // Matching archetype 2: Position + Velocity + Health
+        for i in 0..3 {
+            let entity = world.spawn();
+            world.insert(
+                entity,
+                Position {
+                    x: 10.0 + i as f32,
+                    y: 1.0,
+                },
+            );
+            world.insert(entity, Velocity { x: 3.0, y: 4.0 });
+            world.insert(
+                entity,
+                Health {
+                    current: 100,
+                    max: 100,
+                },
+            );
+            expected.push(entity);
+        }
+
+        {
+            let mut items: Vec<_> = Query2Mut::<Position, Velocity>::new(&mut world).collect();
+            assert_eq!(items.len(), 6, "collect must yield every matching entity");
+
+            let yielded: Vec<Entity> = items.iter().map(|(entity, _, _)| *entity).collect();
+            for entity in &expected {
+                assert!(
+                    yielded.contains(entity),
+                    "collected query must include {entity:?}"
+                );
+            }
+
+            // References yielded by earlier `next()` calls must remain valid
+            // after the iterator is fully consumed.
+            for (_entity, pos, vel) in items.iter_mut() {
+                pos.x += vel.x;
+                pos.y += vel.y;
+            }
+        }
+
+        for (i, entity) in expected.iter().enumerate() {
+            let pos = world.get::<Position>(*entity).unwrap();
+            if i < 3 {
+                assert_eq!(pos.x, i as f32 + 1.0);
+                assert_eq!(pos.y, 2.0);
+            } else {
+                let j = (i - 3) as f32;
+                assert_eq!(pos.x, 10.0 + j + 3.0);
+                assert_eq!(pos.y, 5.0);
+            }
+        }
     }
 
     // ====================

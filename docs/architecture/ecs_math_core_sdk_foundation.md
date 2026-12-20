@@ -8,8 +8,8 @@ domain: core
 lifecycle_status: active
 integration_status: wired
 owns: [astraweave-alloc, astraweave-core, astraweave-ecs, astraweave-math, astraweave-sdk]
-doc_version: "1.18"
-last_verified_commit: 6340178025fd66bfd51f583802af60f6e8a3e0c1
+doc_version: "1.19"
+last_verified_commit: 8464bd9feeaf68ffed850091c0bea7b0eeaec074
 ---
 
 # Architecture Trace: ECS Substrate + Math / Core / SDK Primitives
@@ -26,6 +26,8 @@ last_verified_commit: 6340178025fd66bfd51f583802af60f6e8a3e0c1
 | **Status** | Active foundation. `astraweave-ecs` and `astraweave-math` are canonical; `astraweave-core` contains a canonical schema **plus** a transitional legacy `World` that bridges to ECS; `astraweave-sdk` is a stable C ABI surface with a single in-tree consumer (`examples/sdk_c_harness`) and an otherwise out-of-tree audience. |
 | **Owner notes** | This trace covers four related-but-distinct foundation crates as one document, per Andrew's request. Note: the doc is a foundation **layer**, not a single tightly-coupled system. Per-crate roles are kept distinct throughout. Deep investigation pass 2026-05-10 resolved the `lib_new.rs` status, corrected the SDK-consumer claim (one in-tree example exists), added the loom-tests + `simd`-feature-no-op findings, and refined Invariant 8 against the actual JSON-serializer code paths.<br><br>**R-series M1 trace-honesty (2026-06-30) — per-crate verified verdicts (the group `active/wired` front-matter syncs to the primary crate `astraweave-core` only):** `astraweave-core`, `astraweave-ecs`, `astraweave-sdk` are **VERIFIED-PRODUCTION** (`sdk` via the R3 island-by-design FFI boundary carve-out). **`astraweave-math` is individually COMPILES-BUT-ORPHANED** — off the v1.0 critical path; its only workspace consumer is `examples/profiling_demo` (the "canonical" framing above is aspirational for `math`). `astraweave-alloc` is **WIRED-BUT-UNTESTED** (0 tests). |
 
+> **Revision notice — 2026-12-20 (v1.19).** `Query2Mut::new` panics unless `A` and `B` are distinct types. Matching archetypes capture disjoint column pointers once; `Iterator::next` never reconstructs `&mut World` or `&mut Archetype`. Archetype and entity order stay the inverted-index / packed-entity order. Checked at `8464bd9f`.
+>
 > **Revision notice — 2026-11-04 (v1.18).** Re-entry is defined only for an outer `clear_raw` reached through a raw pointer, with no `&mut BlobVec` live up the stack. On that path the outer call publishes `len == 0` before `drop_fn`, a nested `clear_raw` does not drop again, and on unwind the panic guard restores `len` to the not-yet-dropped tail so those slots are not freed twice. Re-entry through `swap_remove_raw` (`&mut self`) is undefined behavior, as is re-entry during `clear`, `Drop`, `drop_last`, or `swap_remove_raw_to`, each of which keeps a `&mut BlobVec` live across `drop_fn`. `drop_detached_tail` is not `#[inline(never)]`. `clear_raw_reenter_panic_restores_undropped_tail` (`astraweave-ecs/src/blob_vec.rs:1532`) is that outer path; deleting the restore at `blob_vec.rs:573` leaves `len == 0`. Checked at `634017802`.
 >
 > **Revision notice — 2026-10-29 (v1.17).** `drop_fn` must not re-enter this `BlobVec`. `drop_last` returns when `len` is already 0, before the next decrement. A destructor that reaches the same column needs a second pointer aliasing the live `&mut self`, which is undefined behavior. Checked at `3c65ca7f`.
@@ -172,7 +174,7 @@ There are several distinct flows through this layer. The first is the canonical 
 **File:** `astraweave-ecs/src/system_param.rs`
 **Role:** Read-only and mutable iteration over entities matching a component signature.
 **Types exported:** `Query<T>`, `Query2<T1,T2>`, `Query2Mut<T1,T2>`, `SystemParam` (marker).
-**Notes:** Each query call does `archetype.get::<T>(entity)` per entity (O(1) sparse-set + O(1) hashmap + O(1) Vec index + O(1) downcast). Module header documents the Week 10 SparseSet integration that brought entity lookup from O(log n) to O(1), with 9.4× speedup on the movement system (`astraweave-ecs/src/system_param.rs:1-83`).
+**Notes:** `Query` and `Query2` do `archetype.get::<T>(entity)` per entity (O(1) sparse-set + O(1) hashmap + O(1) Vec index + O(1) downcast). `Query2Mut::new` requires distinct component types `A` and `B` and captures disjoint column pointers for every matching archetype once; `next` yields `(&mut A, &B)` from those pointers and never reconstructs `&mut World`. Matching-archetype order follows `archetypes_with_component` (inverted-index insertion order); entity order follows each archetype's packed entity list. Module header documents the Week 10 SparseSet integration that brought entity lookup from O(log n) to O(1), with 9.4× speedup on the movement system (`astraweave-ecs/src/system_param.rs:1-83`).
 
 #### Stage 4: Resources (singletons)
 **File:** `astraweave-ecs/src/lib.rs:450-488`
@@ -510,7 +512,8 @@ There are several distinct flows through this layer. The first is the canonical 
 
 ### Hot paths
 - **`World::get` / `World::get_mut` / `World::each_mut`**: O(1) per call after the SparseSet integration (Week 10). Module header at `astraweave-ecs/src/system_param.rs:1-83` documents the journey from O(log n) BTreeMap to O(1) SparseSet, with 12-57× lookup speedup, frame time from 2.70 ms → 1.144 ms, and movement system from 1,000 µs → 106 µs.
-- **`Query`/`Query2`/`Query2Mut`**: Per-entity overhead is ~4 O(1) operations. The `system_param.rs:36-83` discussion documents why true batch iteration (`&mut T` over a whole archetype column) is blocked by the borrow checker.
+- **`Query`/`Query2`**: Per-entity overhead is ~4 O(1) operations. The `system_param.rs:36-83` discussion documents why true batch iteration (`&mut T` over a whole archetype column) is blocked by the borrow checker.
+- **`Query2Mut`**: Column pointers are captured once per matching archetype. Per-entity `next` indexes those columns and does not re-borrow `World`.
 - **SIMD math primitives**: Per `astraweave-math/src/lib.rs:47-58`, typical speedups vs scalar `glam` are 1.75-2.5× (Vec3 dot 2.1×, Vec3 cross 2.3×, Vec3 normalize 2.4×, Mat4 multiply 2.5×, Quat slerp 1.75×).
 - **`update_positions_simd`**: Batched `p += v*dt` at ~100-200 ns per 1,000 entities (2-4× over scalar) per `astraweave-math/src/simd_movement.rs:10-13`.
 
