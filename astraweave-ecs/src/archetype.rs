@@ -679,8 +679,44 @@ impl Archetype {
     }
 
     pub fn remove_entity(&mut self, entity: Entity) -> Option<usize> {
-        // NEW: O(1) removal with SparseSet (4-7× faster than BTreeMap)
-        self.entity_index.remove(entity)
+        // SparseSet::remove swap-updates the surviving entity onto `row`.
+        // Packed `entities`, Box columns, BlobVec columns, and change ticks
+        // must move with that row or `get` reads another entity's component.
+        let row = self.entity_index.remove(entity)?;
+        self.swap_remove_packed_row(row);
+        Some(row)
+    }
+
+    /// Swap-remove packed row `row` from entity, component, and tick tables.
+    fn swap_remove_packed_row(&mut self, row: usize) {
+        let entities_len = self.entities.len();
+        if row >= entities_len {
+            return;
+        }
+        if row < entities_len - 1 {
+            self.entities.swap(row, entities_len - 1);
+        }
+        self.entities.pop();
+
+        for column in self.components.values_mut() {
+            if row < column.len() {
+                column.swap_remove(row);
+            }
+        }
+
+        if let Some(blobs) = self.blob_components.as_mut() {
+            for blob in blobs.values_mut() {
+                if row < blob.len() {
+                    blob.swap_remove_raw(row);
+                }
+            }
+        }
+
+        for ticks in self.change_ticks.values_mut() {
+            if row < ticks.len() {
+                ticks.swap_remove(row);
+            }
+        }
     }
 
     /// Remove entity from archetype and return its components
@@ -708,6 +744,17 @@ impl Archetype {
         for (ty, column) in self.components.iter_mut() {
             let component = column.swap_remove(row);
             components.insert(*ty, component);
+        }
+
+        // Blob columns are not stored as `Box<dyn Any>`. Drop the removed row
+        // and swap the surviving last row into place so `get` stays aligned
+        // with the SparseSet row.
+        if let Some(blobs) = self.blob_components.as_mut() {
+            for blob in blobs.values_mut() {
+                if row < blob.len() {
+                    blob.swap_remove_raw(row);
+                }
+            }
         }
 
         // Keep change_ticks parallel: swap_remove from each tick column
@@ -1980,49 +2027,83 @@ mod tests {
     }
 
     #[test]
-    fn add_entity_typed_raw_rejects_insert_after_remove_entity_desync() {
+    fn remove_entity_keeps_blob_get_aligned_with_survivor() {
         let mut archetype = health_blob_archetype();
         let first = unsafe { Entity::from_raw(1) };
         let second = unsafe { Entity::from_raw(2) };
-        let health = Health(8);
+        let third = unsafe { Entity::from_raw(3) };
+        let health_first = Health(1);
+        let health_second = Health(2);
         unsafe {
             archetype
                 .add_entity_typed_raw(
                     first,
                     &[(
                         TypeId::of::<Health>(),
-                        &health as *const Health as *const u8,
+                        &health_first as *const Health as *const u8,
                     )],
                 )
                 .expect("first insert");
+            archetype
+                .add_entity_typed_raw(
+                    second,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health_second as *const Health as *const u8,
+                    )],
+                )
+                .expect("second insert");
         }
+
         assert_eq!(archetype.remove_entity(first), Some(0));
         assert_eq!(archetype.len(), 1);
-
-        let next = Health(9);
-        let err = unsafe {
-            archetype.add_entity_typed_raw(
-                second,
-                &[(TypeId::of::<Health>(), &next as *const Health as *const u8)],
-            )
-        }
-        .expect_err("insert after remove_entity must not reuse the leftover row");
-        assert_eq!(err, ArchetypeBlobError::TableDesync);
-        assert_eq!(archetype.len(), 1);
-        assert_eq!(archetype.entities_vec(), &[first]);
+        assert_eq!(archetype.get::<Health>(first), None);
+        assert_eq!(archetype.get::<Health>(second), Some(&Health(2)));
+        assert_eq!(archetype.entities_vec(), &[second]);
         let (_, healths) = archetype
             .iter_components_blob::<Health>()
             .expect("Health column");
-        assert_eq!(healths, &[Health(8)]);
+        assert_eq!(healths, &[Health(2)]);
 
+        let health_third = Health(3);
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    third,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health_third as *const Health as *const u8,
+                    )],
+                )
+                .expect("insert after a lockstep remove must succeed");
+        }
+        assert_eq!(archetype.get::<Health>(second), Some(&Health(2)));
+        assert_eq!(archetype.get::<Health>(third), Some(&Health(3)));
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_insert_after_push_component_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        archetype.push_component_typed(Health(77));
+        assert_eq!(archetype.len(), 0);
+
+        let health = Health(9);
         let err = unsafe {
             archetype.add_entity_typed_raw(
-                first,
-                &[(TypeId::of::<Health>(), &next as *const Health as *const u8)],
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
             )
         }
-        .expect_err("reinsert after remove_entity must not append a duplicate row");
+        .expect_err("raw insert must reject a blob column that is already longer than entities");
         assert_eq!(err, ArchetypeBlobError::TableDesync);
-        assert_eq!(archetype.entities_vec(), &[first]);
+        assert_eq!(archetype.len(), 0);
+        let (_, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("Health column");
+        assert_eq!(healths, &[Health(77)]);
     }
 }
