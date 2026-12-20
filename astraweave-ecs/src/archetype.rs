@@ -40,6 +40,8 @@ pub enum ArchetypeBlobError {
     SignatureColumnMismatch,
     /// The entity is already present in this archetype.
     DuplicateEntity,
+    /// Packed entity tables and BlobVec columns are not the same length.
+    TableDesync,
 }
 
 impl std::fmt::Display for ArchetypeBlobError {
@@ -93,6 +95,12 @@ impl std::fmt::Display for ArchetypeBlobError {
             }
             Self::DuplicateEntity => {
                 write!(f, "entity is already present in this archetype")
+            }
+            Self::TableDesync => {
+                write!(
+                    f,
+                    "packed entity tables and BlobVec columns are not the same length"
+                )
             }
         }
     }
@@ -404,9 +412,10 @@ impl Archetype {
     ///
     /// Structural problems (non-blob storage, a non-canonical signature, a
     /// live signature that no longer matches the constructed columns,
-    /// incomplete or duplicate `TypeId`s, null or misaligned pointers) are
-    /// rejected with [`ArchetypeBlobError`] before `entities` or
-    /// `entity_index` change.
+    /// incomplete or duplicate `TypeId`s, null or misaligned pointers, an
+    /// entity already in `entity_index` or `entities`, or packed tables that
+    /// are already out of lockstep) are rejected with [`ArchetypeBlobError`]
+    /// before `entities` or `entity_index` change.
     ///
     /// ```compile_fail,E0133
     /// use astraweave_ecs::archetype::{ArchetypeSignature, ArchetypeStorage};
@@ -434,8 +443,9 @@ impl Archetype {
     /// Returns [`ArchetypeBlobError`] without mutating entity tables when the
     /// archetype is not in BlobVec mode, the live signature is not a strictly
     /// sorted unique list equal to the columns created at construction,
-    /// `components` is not a 1:1 cover of those columns, or the entity is
-    /// already present.
+    /// `components` is not a 1:1 cover of those columns, the entity is already
+    /// present in `entity_index` or `entities`, or the packed tables and blob
+    /// columns are already out of lockstep.
     pub unsafe fn add_entity_typed_raw(
         &mut self,
         entity: Entity,
@@ -456,9 +466,20 @@ impl Archetype {
         tick: u32,
     ) -> Result<(), ArchetypeBlobError> {
         self.validate_raw_insert(components)?;
+        // `remove_entity` drops only the index entry. A later insert must not
+        // reuse row 0 while `entities` and the blob columns still hold the
+        // leftover row.
+        if self.entity_index.len() != self.entities.len()
+            || self
+                .blob_components
+                .as_ref()
+                .is_some_and(|blobs| blobs.values().any(|blob| blob.len() != self.entities.len()))
+        {
+            return Err(ArchetypeBlobError::TableDesync);
+        }
         // SparseSet::insert keeps the first row. A second insert of the same
         // entity would otherwise append another `entities` slot and column row.
-        if self.entity_index.get(entity).is_some() {
+        if self.entity_index.get(entity).is_some() || self.entities.contains(&entity) {
             return Err(ArchetypeBlobError::DuplicateEntity);
         }
 
@@ -1956,5 +1977,52 @@ mod tests {
         assert_eq!(err, ArchetypeBlobError::DuplicateEntity);
         assert_eq!(archetype.len(), 1);
         assert_eq!(archetype.get::<Health>(entity), Some(&Health(1)));
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_insert_after_remove_entity_desync() {
+        let mut archetype = health_blob_archetype();
+        let first = unsafe { Entity::from_raw(1) };
+        let second = unsafe { Entity::from_raw(2) };
+        let health = Health(8);
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    first,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    )],
+                )
+                .expect("first insert");
+        }
+        assert_eq!(archetype.remove_entity(first), Some(0));
+        assert_eq!(archetype.len(), 1);
+
+        let next = Health(9);
+        let err = unsafe {
+            archetype.add_entity_typed_raw(
+                second,
+                &[(TypeId::of::<Health>(), &next as *const Health as *const u8)],
+            )
+        }
+        .expect_err("insert after remove_entity must not reuse the leftover row");
+        assert_eq!(err, ArchetypeBlobError::TableDesync);
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.entities_vec(), &[first]);
+        let (_, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("Health column");
+        assert_eq!(healths, &[Health(8)]);
+
+        let err = unsafe {
+            archetype.add_entity_typed_raw(
+                first,
+                &[(TypeId::of::<Health>(), &next as *const Health as *const u8)],
+            )
+        }
+        .expect_err("reinsert after remove_entity must not append a duplicate row");
+        assert_eq!(err, ArchetypeBlobError::TableDesync);
+        assert_eq!(archetype.entities_vec(), &[first]);
     }
 }

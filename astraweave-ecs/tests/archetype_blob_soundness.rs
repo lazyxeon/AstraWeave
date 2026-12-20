@@ -284,3 +284,53 @@ fn public_raw_insert_rejects_duplicate_entity_without_desync() {
     assert_eq!(entities, &[entity]);
     assert_eq!(healths, &[Health(1)]);
 }
+
+#[test]
+fn public_raw_insert_rejects_leftover_row_after_remove_entity() {
+    let mut world = World::new();
+    let first = world.spawn();
+    let second = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    let health = Health(8);
+    unsafe {
+        archetype
+            .add_entity_typed_raw(
+                first,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
+            )
+            .expect("first insert");
+    }
+    assert_eq!(archetype.remove_entity(first), Some(0));
+
+    let next = Health(9);
+    let err = unsafe {
+        archetype.add_entity_typed_raw(
+            second,
+            &[(TypeId::of::<Health>(), &next as *const Health as *const u8)],
+        )
+    }
+    .expect_err("leftover row");
+    assert_eq!(err, ArchetypeBlobError::TableDesync);
+    assert_eq!(archetype.len(), 1);
+    assert_eq!(archetype.get::<Health>(second), None);
+    let (_, healths) = archetype
+        .iter_components_blob::<Health>()
+        .expect("Health column");
+    assert_eq!(healths, &[Health(8)]);
+}
