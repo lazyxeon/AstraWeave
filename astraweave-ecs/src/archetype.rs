@@ -335,8 +335,9 @@ impl Archetype {
     /// Pointers stay valid while this archetype is not structurally mutated.
     /// `A` and `B` must be distinct types so the two columns do not alias.
     #[allow(clippy::expect_used)] // INVARIANT: signature components always have matching columns
+    #[allow(clippy::panic)] // API contract: A and B must be distinct types in every profile
     pub(crate) fn query2_mut_chunk<A: Component, B: Component>(&mut self) -> Query2MutChunk<A, B> {
-        debug_assert_ne!(
+        assert_ne!(
             TypeId::of::<A>(),
             TypeId::of::<B>(),
             "Query2Mut requires distinct component types A and B"
