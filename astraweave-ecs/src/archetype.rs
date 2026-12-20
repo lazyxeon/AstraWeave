@@ -15,6 +15,99 @@ use crate::{Component, Entity};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArchetypeId(u64);
 
+/// Rejection reasons for BlobVec archetype construction and raw insertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchetypeBlobError {
+    /// A signature `TypeId` has no matching `ComponentMeta`.
+    MissingComponentMeta { type_id: TypeId },
+    /// A `ComponentMeta` was stored under a `TypeId` it was not created for.
+    MismatchedComponentMeta { key: TypeId, meta_type_id: TypeId },
+    /// The archetype is using Box storage, not BlobVec storage.
+    NotBlobStorage,
+    /// The raw component slice does not cover the archetype signature.
+    IncompleteComponents,
+    /// The raw component slice repeats a `TypeId`.
+    DuplicateTypeId { type_id: TypeId },
+    /// The raw component slice names a `TypeId` that is not in the signature.
+    UnknownComponent { type_id: TypeId },
+    /// A raw component pointer was null.
+    NullComponentPointer { type_id: TypeId },
+    /// A raw component pointer was not aligned for its `ComponentMeta` layout.
+    MisalignedComponentPointer { type_id: TypeId },
+}
+
+impl std::fmt::Display for ArchetypeBlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingComponentMeta { type_id } => {
+                write!(f, "missing ComponentMeta for signature type {type_id:?}")
+            }
+            Self::MismatchedComponentMeta { key, meta_type_id } => write!(
+                f,
+                "ComponentMeta type {meta_type_id:?} does not match map key {key:?}"
+            ),
+            Self::NotBlobStorage => {
+                write!(f, "operation requires a BlobVec archetype")
+            }
+            Self::IncompleteComponents => {
+                write!(
+                    f,
+                    "raw component slice does not cover every signature TypeId"
+                )
+            }
+            Self::DuplicateTypeId { type_id } => {
+                write!(f, "raw component slice repeats TypeId {type_id:?}")
+            }
+            Self::UnknownComponent { type_id } => {
+                write!(
+                    f,
+                    "raw component slice contains TypeId {type_id:?} that is not in the signature"
+                )
+            }
+            Self::NullComponentPointer { type_id } => {
+                write!(f, "raw component pointer for {type_id:?} is null")
+            }
+            Self::MisalignedComponentPointer { type_id } => {
+                write!(
+                    f,
+                    "raw component pointer for {type_id:?} is misaligned for its layout"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArchetypeBlobError {}
+
+fn validate_blob_metas(
+    signature: &ArchetypeSignature,
+    metas: &HashMap<TypeId, ComponentMeta>,
+) -> Result<(), ArchetypeBlobError> {
+    for (key, meta) in metas {
+        if meta.type_id() != *key {
+            return Err(ArchetypeBlobError::MismatchedComponentMeta {
+                key: *key,
+                meta_type_id: meta.type_id(),
+            });
+        }
+    }
+    for ty in &signature.components {
+        match metas.get(ty) {
+            Some(meta) if meta.type_id() == *ty => {}
+            Some(meta) => {
+                return Err(ArchetypeBlobError::MismatchedComponentMeta {
+                    key: *ty,
+                    meta_type_id: meta.type_id(),
+                });
+            }
+            None => {
+                return Err(ArchetypeBlobError::MissingComponentMeta { type_id: *ty });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Describes the component layout of an archetype
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArchetypeSignature {
@@ -134,21 +227,32 @@ impl Archetype {
     /// * `id` - Unique archetype identifier
     /// * `signature` - Component type signature
     /// * `metas` - HashMap of TypeId -> ComponentMeta for each component
+    ///
+    /// # Errors
+    /// Returns [`ArchetypeBlobError::MissingComponentMeta`] when a signature
+    /// type has no metadata, or [`ArchetypeBlobError::MismatchedComponentMeta`]
+    /// when a map entry's `ComponentMeta::type_id` does not equal its key.
+    /// Columns are created only after those checks succeed, so later typed
+    /// access (`push_component_typed`, `get`, `iter_components_blob`, …) can
+    /// treat `TypeId` lookup as a type match.
     pub fn new_with_blob(
         id: ArchetypeId,
         signature: ArchetypeSignature,
         metas: HashMap<TypeId, ComponentMeta>,
-    ) -> Self {
+    ) -> Result<Self, ArchetypeBlobError> {
+        validate_blob_metas(&signature, &metas)?;
+
         let mut blob_components = HashMap::new();
         let mut change_ticks = HashMap::new();
         for ty in &signature.components {
+            // INVARIANT: validate_blob_metas guarantees a matching meta for every signature type.
             if let Some(meta) = metas.get(ty) {
                 blob_components.insert(*ty, meta.create_blob_vec());
             }
             change_ticks.insert(*ty, Vec::new());
         }
 
-        Self {
+        Ok(Self {
             id,
             signature,
             entities: Vec::new(),
@@ -158,7 +262,7 @@ impl Archetype {
             component_metas: Some(metas),
             uses_blob: true,
             change_ticks,
-        }
+        })
     }
 
     /// Check if this archetype uses BlobVec storage.
@@ -214,10 +318,10 @@ impl Archetype {
     /// This is used for the high-performance typed path when transitioning
     /// entities between archetypes.
     ///
-    /// # Safety
-    /// - Entity must already be added to this archetype
-    /// - Component type must be in the signature
-    /// - Archetype must use BlobVec storage
+    /// The caller must ensure the entity is already present in this archetype
+    /// and that `T` is in the signature. Blob archetypes created through
+    /// [`Self::new_with_blob`] bind each column to `ComponentMeta::of::<T>()`,
+    /// so `TypeId` lookup is a type match.
     pub fn push_component_typed<T: Component>(&mut self, component: T) {
         self.push_component_typed_with_tick(component, 0)
     }
@@ -229,8 +333,10 @@ impl Archetype {
 
         if let Some(blob_components) = &mut self.blob_components {
             if let Some(blob) = blob_components.get_mut(&type_id) {
-                // SAFETY: Caller ensures T matches the component type registered
-                // for this column. BlobVec handles capacity internally.
+                // SAFETY: `new_with_blob` only creates a column after
+                // `ComponentMeta::type_id()` equals this `TypeId`, so `T` is
+                // the type the BlobVec was created for. BlobVec handles
+                // capacity internally.
                 unsafe {
                     blob.push(component);
                 }
@@ -249,48 +355,140 @@ impl Archetype {
     ///
     /// # Arguments
     /// * `entity` - The entity to add
-    /// * `components` - Raw component data as bytes with clone functions
-    pub fn add_entity_typed_raw(&mut self, entity: Entity, components: &[(TypeId, *const u8)]) {
-        self.add_entity_typed_raw_with_tick(entity, components, 0)
+    /// * `components` - Raw component data as `(TypeId, pointer)` pairs
+    ///
+    /// # Safety
+    /// For every `(type_id, src_ptr)` in `components`:
+    /// - `src_ptr` must point to a live, initialized value of the type
+    ///   identified by `type_id`
+    /// - that value must stay valid and not be mutated for the duration of
+    ///   this call
+    ///
+    /// Structural problems (non-blob storage, incomplete or duplicate
+    /// `TypeId`s, null or misaligned pointers) are rejected with
+    /// [`ArchetypeBlobError`] before `entities` or `entity_index` change.
+    ///
+    /// ```compile_fail
+    /// use astraweave_ecs::archetype::{Archetype, ArchetypeId, ArchetypeSignature};
+    /// use astraweave_ecs::component_meta::ComponentMeta;
+    /// use astraweave_ecs::World;
+    /// use std::any::TypeId;
+    /// use std::collections::HashMap;
+    ///
+    /// let mut world = World::new();
+    /// let entity = world.spawn();
+    /// let mut metas = HashMap::new();
+    /// metas.insert(TypeId::of::<u64>(), ComponentMeta::of::<u64>());
+    /// let sig = ArchetypeSignature::new(vec![TypeId::of::<u64>()]);
+    /// let mut arch = Archetype::new_with_blob(ArchetypeId(0), sig, metas).unwrap();
+    /// arch.add_entity_typed_raw(entity, &[(TypeId::of::<u64>(), std::ptr::null())]);
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`ArchetypeBlobError`] without mutating entity tables when the
+    /// archetype is not in BlobVec mode or `components` is not a 1:1 cover of
+    /// the signature.
+    pub unsafe fn add_entity_typed_raw(
+        &mut self,
+        entity: Entity,
+        components: &[(TypeId, *const u8)],
+    ) -> Result<(), ArchetypeBlobError> {
+        // SAFETY: forwarded from this function's caller contract.
+        unsafe { self.add_entity_typed_raw_with_tick(entity, components, 0) }
     }
 
     /// Add entity with raw typed components and stamp the given change tick.
-    pub fn add_entity_typed_raw_with_tick(
+    ///
+    /// # Safety
+    /// Same pointer contract as [`Self::add_entity_typed_raw`].
+    pub unsafe fn add_entity_typed_raw_with_tick(
         &mut self,
         entity: Entity,
         components: &[(TypeId, *const u8)],
         tick: u32,
-    ) {
-        debug_assert!(self.uses_blob, "add_entity_typed_raw requires BlobVec mode");
+    ) -> Result<(), ArchetypeBlobError> {
+        self.validate_raw_insert(components)?;
 
+        // Mutate entity tables only after validation so a rejected insert cannot
+        // leave `entities` and the component columns out of sync.
         self.entity_index.insert(entity);
         self.entities.push(entity);
 
-        let blob_components = match &mut self.blob_components {
-            Some(bc) => bc,
-            None => return,
-        };
-        let component_metas = match &self.component_metas {
-            Some(cm) => cm,
-            None => return,
-        };
-
-        for (type_id, src_ptr) in components {
-            if let (Some(blob), Some(meta)) = (
-                blob_components.get_mut(type_id),
-                component_metas.get(type_id),
-            ) {
-                // SAFETY: `src_ptr` points to valid component data (caller guarantee).
-                // `meta.clone_fn` is the matching clone function from component registration.
-                unsafe {
-                    blob.push_raw(*src_ptr, meta.clone_fn);
+        for index in 0..self.signature.components.len() {
+            let ty = self.signature.components[index];
+            let src_ptr = components
+                .iter()
+                .find(|(type_id, _)| *type_id == ty)
+                .map(|(_, ptr)| *ptr);
+            let clone_fn = self
+                .component_metas
+                .as_ref()
+                .and_then(|metas| metas.get(&ty))
+                .map(ComponentMeta::clone_fn);
+            if let (Some(src_ptr), Some(clone_fn), Some(blob_components)) =
+                (src_ptr, clone_fn, self.blob_components.as_mut())
+            {
+                if let Some(blob) = blob_components.get_mut(&ty) {
+                    // SAFETY: `validate_raw_insert` rejected null/misaligned
+                    // pointers and required a 1:1 signature cover. The caller
+                    // guarantees `src_ptr` points to a live value of the type
+                    // identified by `ty`. Construction bound `clone_fn` to that type.
+                    unsafe {
+                        blob.push_raw(src_ptr, clone_fn);
+                    }
                 }
             }
-            // Push change tick for this column
-            if let Some(ticks) = self.change_ticks.get_mut(type_id) {
+            if let Some(ticks) = self.change_ticks.get_mut(&ty) {
                 ticks.push(tick);
             }
         }
+        Ok(())
+    }
+
+    fn validate_raw_insert(
+        &self,
+        components: &[(TypeId, *const u8)],
+    ) -> Result<(), ArchetypeBlobError> {
+        if !self.uses_blob {
+            return Err(ArchetypeBlobError::NotBlobStorage);
+        }
+        let metas = match &self.component_metas {
+            Some(metas) => metas,
+            None => return Err(ArchetypeBlobError::NotBlobStorage),
+        };
+        if self.blob_components.is_none() {
+            return Err(ArchetypeBlobError::NotBlobStorage);
+        }
+
+        for (index, (type_id, src_ptr)) in components.iter().enumerate() {
+            if !self.signature.contains(*type_id) {
+                return Err(ArchetypeBlobError::UnknownComponent { type_id: *type_id });
+            }
+            if components[..index].iter().any(|(seen, _)| seen == type_id) {
+                return Err(ArchetypeBlobError::DuplicateTypeId { type_id: *type_id });
+            }
+            if src_ptr.is_null() {
+                return Err(ArchetypeBlobError::NullComponentPointer { type_id: *type_id });
+            }
+            if let Some(meta) = metas.get(type_id) {
+                let align = meta.layout().align();
+                if !(*src_ptr as usize).is_multiple_of(align) {
+                    return Err(ArchetypeBlobError::MisalignedComponentPointer {
+                        type_id: *type_id,
+                    });
+                }
+            } else {
+                return Err(ArchetypeBlobError::MissingComponentMeta { type_id: *type_id });
+            }
+        }
+
+        for ty in &self.signature.components {
+            if !components.iter().any(|(type_id, _)| type_id == ty) {
+                return Err(ArchetypeBlobError::IncompleteComponents);
+            }
+        }
+
+        Ok(())
     }
 
     /// Get component for entity (hybrid: checks BlobVec first, then Box)
@@ -300,7 +498,8 @@ impl Archetype {
         // Fast path: BlobVec storage
         if self.uses_blob {
             let blob = self.blob_components.as_ref()?.get(&TypeId::of::<T>())?;
-            // SAFETY: T matches the type this column was created for (same TypeId lookup).
+            // SAFETY: `new_with_blob` binds each column to `ComponentMeta` whose
+            // `type_id` equals this lookup key, so `T` matches the column type.
             // `row` is a valid index from entity_index.
             return unsafe { blob.get::<T>(row) };
         }
@@ -318,7 +517,8 @@ impl Archetype {
         // Fast path: BlobVec storage
         if self.uses_blob {
             let blob = self.blob_components.as_mut()?.get_mut(&TypeId::of::<T>())?;
-            // SAFETY: T matches the type this column was created for (same TypeId lookup).
+            // SAFETY: `new_with_blob` binds each column to `ComponentMeta` whose
+            // `type_id` equals this lookup key, so `T` matches the column type.
             // `row` is a valid index from entity_index. Mutable borrow of self prevents aliasing.
             return unsafe { blob.get_mut::<T>(row) };
         }
@@ -491,8 +691,10 @@ impl Archetype {
         }
 
         let blob = self.blob_components.as_ref()?.get(&TypeId::of::<T>())?;
-        // SAFETY: T matches the column type (same TypeId). Immutable borrow of self
-        // ensures no concurrent modification. Slice is valid for the lifetime of &self.
+        // SAFETY: `new_with_blob` binds each column to `ComponentMeta` whose
+        // `type_id` equals this lookup key, so `T` matches the column type.
+        // Immutable borrow of self ensures no concurrent modification. Slice is
+        // valid for the lifetime of &self.
         let components = unsafe { blob.as_slice::<T>() };
         Some((&self.entities, components))
     }
@@ -510,8 +712,10 @@ impl Archetype {
         }
 
         let blob = self.blob_components.as_mut()?.get_mut(&TypeId::of::<T>())?;
-        // SAFETY: T matches the column type (same TypeId). Mutable borrow of self
-        // prevents aliasing. Slice is valid for the lifetime of &mut self.
+        // SAFETY: `new_with_blob` binds each column to `ComponentMeta` whose
+        // `type_id` equals this lookup key, so `T` matches the column type.
+        // Mutable borrow of self prevents aliasing. Slice is valid for the
+        // lifetime of &mut self.
         let components = unsafe { blob.as_slice_mut::<T>() };
         Some((&self.entities, components))
     }
@@ -595,15 +799,22 @@ impl ArchetypeStorage {
     /// # Arguments
     /// * `signature` - Component type signature
     /// * `metas` - Component metadata for each type (must include all signature types)
+    ///
+    /// # Errors
+    /// Returns the same construction errors as [`Archetype::new_with_blob`].
+    /// Metadata is validated even when the signature already exists, so a
+    /// mismatched map cannot be ignored on the reuse path.
     pub fn get_or_create_archetype_with_blob(
         &mut self,
         signature: ArchetypeSignature,
         metas: HashMap<TypeId, ComponentMeta>,
-    ) -> ArchetypeId {
+    ) -> Result<ArchetypeId, ArchetypeBlobError> {
+        validate_blob_metas(&signature, &metas)?;
+
         if let Some(&id) = self.signature_to_id.get(&signature) {
             // If archetype already exists but uses Box mode, we can't upgrade it
             // (would require migrating all existing entities)
-            return id;
+            return Ok(id);
         }
 
         let id = ArchetypeId(self.next_id);
@@ -614,11 +825,11 @@ impl ArchetypeStorage {
             self.component_to_archetypes.entry(ty).or_default().push(id);
         }
 
-        let archetype = Archetype::new_with_blob(id, signature.clone(), metas);
+        let archetype = Archetype::new_with_blob(id, signature.clone(), metas)?;
         self.archetypes.insert(id, archetype);
         self.signature_to_id.insert(signature, id);
 
-        id
+        Ok(id)
     }
 
     pub fn get_archetype(&self, id: ArchetypeId) -> Option<&Archetype> {
@@ -970,7 +1181,8 @@ mod tests {
         metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
 
         let sig = ArchetypeSignature::new(vec![TypeId::of::<Health>()]);
-        let mut archetype = Archetype::new_with_blob(ArchetypeId(0), sig, metas);
+        let mut archetype = Archetype::new_with_blob(ArchetypeId(0), sig, metas)
+            .expect("matching ComponentMeta must construct a blob archetype");
 
         // Add entities using typed blob path
         let e1 = unsafe { Entity::from_raw(1) };
@@ -1029,7 +1241,8 @@ mod tests {
         metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
 
         let sig = ArchetypeSignature::new(vec![TypeId::of::<Health>()]);
-        let mut archetype = Archetype::new_with_blob(ArchetypeId(0), sig, metas);
+        let mut archetype = Archetype::new_with_blob(ArchetypeId(0), sig, metas)
+            .expect("matching ComponentMeta must construct a blob archetype");
 
         let e1 = unsafe { Entity::from_raw(1) };
         let e2 = unsafe { Entity::from_raw(2) };
@@ -1085,9 +1298,15 @@ mod tests {
         metas3.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
         metas3.insert(TypeId::of::<Position>(), ComponentMeta::of::<Position>());
 
-        let id1 = storage.get_or_create_archetype_with_blob(sig1.clone(), metas1);
-        let id2 = storage.get_or_create_archetype_with_blob(sig2.clone(), metas2);
-        let id3 = storage.get_or_create_archetype_with_blob(sig3.clone(), metas3);
+        let id1 = storage
+            .get_or_create_archetype_with_blob(sig1.clone(), metas1)
+            .expect("matching ComponentMeta must construct a blob archetype");
+        let id2 = storage
+            .get_or_create_archetype_with_blob(sig2.clone(), metas2)
+            .expect("matching ComponentMeta must construct a blob archetype");
+        let id3 = storage
+            .get_or_create_archetype_with_blob(sig3.clone(), metas3)
+            .expect("matching ComponentMeta must construct a blob archetype");
 
         // IDs must be strictly increasing
         assert!(id2.0 > id1.0, "id2 ({}) must be > id1 ({})", id2.0, id1.0);
@@ -1101,7 +1320,9 @@ mod tests {
             m.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
             m
         };
-        let id1_dup = storage.get_or_create_archetype_with_blob(sig1, metas1_dup);
+        let id1_dup = storage
+            .get_or_create_archetype_with_blob(sig1, metas1_dup)
+            .expect("matching ComponentMeta must reuse a blob archetype");
         assert_eq!(id1, id1_dup, "duplicate signature must return same ID");
 
         // Archetype is actually usable for blob operations
@@ -1139,5 +1360,256 @@ mod tests {
         assert_eq!(storage.get_entity_archetype(e0), Some(arch_id));
         // Verify e1 is gone
         assert_eq!(storage.get_entity_archetype(e1), None);
+    }
+
+    fn health_blob_archetype() -> Archetype {
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching ComponentMeta must construct a blob archetype")
+    }
+
+    fn assert_archetype_empty(archetype: &Archetype) {
+        assert_eq!(archetype.len(), 0);
+        assert!(archetype.entities_vec().is_empty());
+        let entity = unsafe { Entity::from_raw(1) };
+        assert!(archetype.get::<Health>(entity).is_none());
+    }
+
+    #[test]
+    fn new_with_blob_rejects_mismatched_component_meta() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<u64>(), ComponentMeta::of::<u8>());
+        match Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<u64>()]),
+            metas,
+        ) {
+            Err(err) => assert_eq!(
+                err,
+                ArchetypeBlobError::MismatchedComponentMeta {
+                    key: TypeId::of::<u64>(),
+                    meta_type_id: TypeId::of::<u8>(),
+                }
+            ),
+            Ok(_) => panic!("mismatched TypeId -> ComponentMeta must be rejected"),
+        }
+    }
+
+    #[test]
+    fn new_with_blob_rejects_missing_component_meta() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        match Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]),
+            metas,
+        ) {
+            Err(err) => assert_eq!(
+                err,
+                ArchetypeBlobError::MissingComponentMeta {
+                    type_id: TypeId::of::<Position>(),
+                }
+            ),
+            Ok(_) => panic!("missing ComponentMeta for a signature type must be rejected"),
+        }
+    }
+
+    #[test]
+    fn get_or_create_archetype_with_blob_rejects_mismatched_and_missing_metas() {
+        use crate::component_meta::ComponentMeta;
+
+        let mut storage = ArchetypeStorage::new();
+        let mut mismatched = HashMap::new();
+        mismatched.insert(TypeId::of::<u64>(), ComponentMeta::of::<u8>());
+        let mismatch_err = storage
+            .get_or_create_archetype_with_blob(
+                ArchetypeSignature::new(vec![TypeId::of::<u64>()]),
+                mismatched,
+            )
+            .expect_err("storage must reject mismatched ComponentMeta");
+        assert!(matches!(
+            mismatch_err,
+            ArchetypeBlobError::MismatchedComponentMeta { .. }
+        ));
+        assert_eq!(storage.iter().count(), 0);
+
+        let missing_err = storage
+            .get_or_create_archetype_with_blob(
+                ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+                HashMap::new(),
+            )
+            .expect_err("storage must reject missing ComponentMeta");
+        assert_eq!(
+            missing_err,
+            ArchetypeBlobError::MissingComponentMeta {
+                type_id: TypeId::of::<Health>(),
+            }
+        );
+        assert_eq!(storage.iter().count(), 0);
+
+        let mut partial = HashMap::new();
+        partial.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        let partial_err = storage
+            .get_or_create_archetype_with_blob(
+                ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<Position>()]),
+                partial,
+            )
+            .expect_err("storage must reject a signature type with no ComponentMeta");
+        assert_eq!(
+            partial_err,
+            ArchetypeBlobError::MissingComponentMeta {
+                type_id: TypeId::of::<Position>(),
+            }
+        );
+        assert_eq!(storage.iter().count(), 0);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_non_blob_without_desync() {
+        let mut archetype = Archetype::new(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+        );
+        let entity = unsafe { Entity::from_raw(1) };
+        let health = Health(7);
+        let err = unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
+            )
+        }
+        .expect_err("Box-mode archetypes must reject raw blob insertion");
+        assert_eq!(err, ArchetypeBlobError::NotBlobStorage);
+        assert_archetype_empty(&archetype);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_incomplete_and_duplicate_slices_without_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        let health = Health(11);
+        let position = Position(1.0, 2.0);
+
+        let incomplete = unsafe { archetype.add_entity_typed_raw(entity, &[]) }
+            .expect_err("empty slice must be rejected");
+        assert_eq!(incomplete, ArchetypeBlobError::IncompleteComponents);
+        assert_archetype_empty(&archetype);
+
+        let duplicate = unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[
+                    (
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    ),
+                    (
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    ),
+                ],
+            )
+        }
+        .expect_err("duplicate TypeIds must be rejected");
+        assert_eq!(
+            duplicate,
+            ArchetypeBlobError::DuplicateTypeId {
+                type_id: TypeId::of::<Health>(),
+            }
+        );
+        assert_archetype_empty(&archetype);
+
+        let unknown = unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[(
+                    TypeId::of::<Position>(),
+                    &position as *const Position as *const u8,
+                )],
+            )
+        }
+        .expect_err("TypeIds outside the signature must be rejected");
+        assert_eq!(
+            unknown,
+            ArchetypeBlobError::UnknownComponent {
+                type_id: TypeId::of::<Position>(),
+            }
+        );
+        assert_archetype_empty(&archetype);
+    }
+
+    #[test]
+    fn add_entity_typed_raw_with_tick_rejects_invalid_input_without_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        let health = Health(3);
+
+        let mut box_archetype = Archetype::new(
+            ArchetypeId(1),
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+        );
+        let non_blob = unsafe {
+            box_archetype.add_entity_typed_raw_with_tick(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
+                9,
+            )
+        }
+        .expect_err("with_tick must reject non-blob archetypes");
+        assert_eq!(non_blob, ArchetypeBlobError::NotBlobStorage);
+        assert_archetype_empty(&box_archetype);
+
+        let incomplete = unsafe { archetype.add_entity_typed_raw_with_tick(entity, &[], 4) }
+            .expect_err("with_tick must reject incomplete slices");
+        assert_eq!(incomplete, ArchetypeBlobError::IncompleteComponents);
+        assert_archetype_empty(&archetype);
+
+        unsafe {
+            archetype
+                .add_entity_typed_raw_with_tick(
+                    entity,
+                    &[(
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    )],
+                    12,
+                )
+                .expect("complete slice must insert");
+        }
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.get::<Health>(entity), Some(&Health(3)));
+        assert_eq!(archetype.get_change_tick::<Health>(entity), Some(12));
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rejects_null_pointer_without_desync() {
+        let mut archetype = health_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        let err = unsafe {
+            archetype.add_entity_typed_raw(entity, &[(TypeId::of::<Health>(), std::ptr::null())])
+        }
+        .expect_err("null component pointers must be rejected");
+        assert_eq!(
+            err,
+            ArchetypeBlobError::NullComponentPointer {
+                type_id: TypeId::of::<Health>(),
+            }
+        );
+        assert_archetype_empty(&archetype);
     }
 }
