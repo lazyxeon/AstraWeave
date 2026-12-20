@@ -109,7 +109,7 @@ There are several distinct flows through this layer. The first is the canonical 
     file: astraweave-ecs/src/system_param.rs (Query types)
     file: astraweave-ecs/src/lib.rs:259-312 (insert), 404-447 (get/get_mut),
            509-532 (each_mut), 573-586 (each_changed)
-    role: archetype-keyed component access; change-tick stamped on every mutation
+    role: archetype-keyed component access; change-tick stamped on insert, get_mut, and each_mut; Query2Mut writes A without stamp_change_tick
     │
     │ structural changes via CommandBuffer (queued, flushed at safe point)
     │   file: astraweave-ecs/src/command_buffer.rs
@@ -226,7 +226,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | **Resource** | `pub trait Resource: 'static + Send + Sync {}` — blanket-implemented; stored as singletons on `World`. | `astraweave-ecs/src/lib.rs:89-90` |
 | **System** | `pub type SystemFn = fn(&mut World);` — bare function pointer (no closure state). | `astraweave-ecs/src/lib.rs:688` |
 | **Stage** | A named bucket of systems within a `Schedule`. Systems within a stage run in registration order; stages run in registration order. | `astraweave-ecs/src/lib.rs:691-697` |
-| **Change tick** | Monotonically increasing `u32` stamped on every component mutation. Wraps via `wrapping_add` (`astraweave-ecs/src/lib.rs:170`). | `astraweave-ecs/src/lib.rs:131-172, 573-586` |
+| **Change tick** | Monotonically increasing `u32` stamped on `insert`, `get_mut`, and `each_mut`. `Query2Mut` writes `A` without `stamp_change_tick`. Wraps via `wrapping_add` (`astraweave-ecs/src/lib.rs:170`). | `astraweave-ecs/src/lib.rs:131-172, 573-586` |
 | **WorldSnapshot** | The canonical AI perception snapshot: `{ t, player, me, enemies, pois, obstacles, objective }`. Field names are hard-coded in LLM prompts. | `astraweave-core/src/schema.rs:270` |
 | **PlanIntent** | The canonical AI output: `{ plan_id, steps: Vec<ActionStep> }`. Validated by `validate_and_execute`. | `astraweave-core/src/schema.rs` and `astraweave-core/src/validation.rs:10-…` |
 | **EntityBridge** | Bidirectional map between legacy `Entity` (u32) and ECS `Entity`. Lives in a `Resource` slot when `build_app` is used. | `astraweave-core/src/ecs_bridge.rs:6-83` |
@@ -587,6 +587,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Version | Date | Change |
 |---|---|---|
+| 1.19 | 2026-12-20 | `Query2Mut::new` panics unless `A` and `B` are distinct. Matching archetypes capture disjoint column pointers once. `Query2Mut` writes `A` without `stamp_change_tick`. Stamp names parent `8464bd9f`. |
 | 1.18 | 2026-11-04 | Re-entry is defined only for outer `clear_raw` through a raw pointer; re-entry through `swap_remove_raw`, `clear`, `Drop`, `drop_last`, or `swap_remove_raw_to` is undefined behavior. Panic guard restores the not-yet-dropped tail only on the outer path (invariant 19). Stamp names `634017802`. |
 | 1.17 | 2026-10-29 | `drop_fn` must not re-enter this `BlobVec`. `drop_last` returns when `len` is already 0 (invariant 19). |
 | 1.16 | 2026-10-29 | `default_tool_registry` names `MoveTo`, `Throw`, `CoverFire`, and `Revive`. `BlobVec` commits `len` before `drop_fn` and drops each element once, including when a destructor panics (invariant 19). |
