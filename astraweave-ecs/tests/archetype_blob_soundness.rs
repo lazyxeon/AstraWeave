@@ -60,6 +60,37 @@ fn public_constructors_reject_mismatched_and_missing_metas() {
 }
 
 #[test]
+fn public_constructors_report_lowest_mismatched_meta_key() {
+    let health = TypeId::of::<Health>();
+    let position = TypeId::of::<Position>();
+    let (lower, _) = if health < position {
+        (health, position)
+    } else {
+        (position, health)
+    };
+    let mut metas = HashMap::new();
+    metas.insert(health, ComponentMeta::of::<Position>());
+    metas.insert(position, ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let err = storage
+        .get_or_create_archetype_with_blob(ArchetypeSignature::new(vec![health, position]), metas)
+        .expect_err("two mismatched metas must fail");
+    let expected_meta = if lower == health {
+        TypeId::of::<Position>()
+    } else {
+        TypeId::of::<Health>()
+    };
+    assert_eq!(
+        err,
+        ArchetypeBlobError::MismatchedComponentMeta {
+            key: lower,
+            meta_type_id: expected_meta,
+        }
+    );
+    assert_eq!(storage.iter().count(), 0);
+}
+
+#[test]
 fn public_raw_insert_rejects_invalid_slices_without_desync() {
     let mut world = World::new();
     let entity = world.spawn();

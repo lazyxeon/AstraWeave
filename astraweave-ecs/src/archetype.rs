@@ -108,6 +108,12 @@ impl std::fmt::Display for ArchetypeBlobError {
 
 impl std::error::Error for ArchetypeBlobError {}
 
+fn sorted_type_ids(keys: impl IntoIterator<Item = TypeId>) -> Vec<TypeId> {
+    let mut keys: Vec<TypeId> = keys.into_iter().collect();
+    keys.sort_unstable();
+    keys
+}
+
 fn validate_canonical_signature(signature: &ArchetypeSignature) -> Result<(), ArchetypeBlobError> {
     // `ArchetypeSignature.components` is public, so a caller can skip
     // `ArchetypeSignature::new` and supply duplicates or an unsorted list.
@@ -128,12 +134,15 @@ fn validate_blob_metas(
     metas: &HashMap<TypeId, ComponentMeta>,
 ) -> Result<(), ArchetypeBlobError> {
     validate_canonical_signature(signature)?;
-    for (key, meta) in metas {
-        if meta.type_id() != *key {
-            return Err(ArchetypeBlobError::MismatchedComponentMeta {
-                key: *key,
-                meta_type_id: meta.type_id(),
-            });
+    // HashMap iteration order is not stable. Report the lowest mismatched key.
+    for key in sorted_type_ids(metas.keys().copied()) {
+        if let Some(meta) = metas.get(&key) {
+            if meta.type_id() != key {
+                return Err(ArchetypeBlobError::MismatchedComponentMeta {
+                    key,
+                    meta_type_id: meta.type_id(),
+                });
+            }
         }
     }
     for ty in &signature.components {
@@ -556,7 +565,8 @@ impl Archetype {
         {
             return Err(ArchetypeBlobError::SignatureColumnMismatch);
         }
-        for ty in blobs.keys() {
+        let blob_types = sorted_type_ids(blobs.keys().copied());
+        for ty in &blob_types {
             match metas.get(ty) {
                 Some(meta) if meta.type_id() == *ty => {}
                 Some(meta) => {
@@ -593,7 +603,7 @@ impl Archetype {
             }
         }
 
-        for ty in blobs.keys() {
+        for ty in &blob_types {
             if !components.iter().any(|(type_id, _)| type_id == ty) {
                 return Err(ArchetypeBlobError::IncompleteComponents);
             }
@@ -704,9 +714,12 @@ impl Archetype {
         }
 
         if let Some(blobs) = self.blob_components.as_mut() {
-            for blob in blobs.values_mut() {
-                if row < blob.len() {
-                    blob.swap_remove_raw(row);
+            // Drop order across columns follows TypeId, not HashMap iteration.
+            for ty in sorted_type_ids(blobs.keys().copied()) {
+                if let Some(blob) = blobs.get_mut(&ty) {
+                    if row < blob.len() {
+                        blob.swap_remove_raw(row);
+                    }
                 }
             }
         }
@@ -749,9 +762,12 @@ impl Archetype {
         // and swap the surviving last row into place so `get` stays aligned
         // with the SparseSet row.
         if let Some(blobs) = self.blob_components.as_mut() {
-            for blob in blobs.values_mut() {
-                if row < blob.len() {
-                    blob.swap_remove_raw(row);
+            // Drop order across columns follows TypeId, not HashMap iteration.
+            for ty in sorted_type_ids(blobs.keys().copied()) {
+                if let Some(blob) = blobs.get_mut(&ty) {
+                    if row < blob.len() {
+                        blob.swap_remove_raw(row);
+                    }
                 }
             }
         }
@@ -1561,6 +1577,37 @@ mod tests {
     }
 
     #[test]
+    fn new_with_blob_reports_lowest_mismatched_meta_key() {
+        use crate::component_meta::ComponentMeta;
+
+        let health = TypeId::of::<Health>();
+        let position = TypeId::of::<Position>();
+        let lower = if health < position { health } else { position };
+        let mut metas = HashMap::new();
+        metas.insert(health, ComponentMeta::of::<Position>());
+        metas.insert(position, ComponentMeta::of::<Health>());
+        let expected_meta = if lower == health {
+            TypeId::of::<Position>()
+        } else {
+            TypeId::of::<Health>()
+        };
+        match Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![health, position]),
+            metas,
+        ) {
+            Err(err) => assert_eq!(
+                err,
+                ArchetypeBlobError::MismatchedComponentMeta {
+                    key: lower,
+                    meta_type_id: expected_meta,
+                }
+            ),
+            Ok(_) => panic!("two mismatched metas must fail"),
+        }
+    }
+
+    #[test]
     fn new_with_blob_rejects_missing_component_meta() {
         use crate::component_meta::ComponentMeta;
 
@@ -2134,6 +2181,100 @@ mod tests {
         }
         assert_eq!(archetype.get::<Health>(second), Some(&Health(6)));
         assert_eq!(archetype.get::<Health>(third), Some(&Health(7)));
+    }
+
+    thread_local! {
+        static BLOB_DROP_ORDER: std::cell::RefCell<Vec<TypeId>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[derive(Debug)]
+    struct DropMarkA;
+    impl Clone for DropMarkA {
+        fn clone(&self) -> Self {
+            Self
+        }
+    }
+    impl Drop for DropMarkA {
+        fn drop(&mut self) {
+            BLOB_DROP_ORDER.with(|order| order.borrow_mut().push(TypeId::of::<DropMarkA>()));
+        }
+    }
+
+    #[derive(Debug)]
+    struct DropMarkB;
+    impl Clone for DropMarkB {
+        fn clone(&self) -> Self {
+            Self
+        }
+    }
+    impl Drop for DropMarkB {
+        fn drop(&mut self) {
+            BLOB_DROP_ORDER.with(|order| order.borrow_mut().push(TypeId::of::<DropMarkB>()));
+        }
+    }
+
+    fn drop_mark_blob_archetype() -> Archetype {
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<DropMarkA>(), ComponentMeta::of::<DropMarkA>());
+        metas.insert(TypeId::of::<DropMarkB>(), ComponentMeta::of::<DropMarkB>());
+        Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<DropMarkA>(), TypeId::of::<DropMarkB>()]),
+            metas,
+        )
+        .expect("matching drop-mark metas must construct")
+    }
+
+    fn insert_drop_marks(archetype: &mut Archetype, entity: Entity) {
+        let a = DropMarkA;
+        let b = DropMarkB;
+        unsafe {
+            archetype
+                .add_entity_typed_raw(
+                    entity,
+                    &[
+                        (
+                            TypeId::of::<DropMarkA>(),
+                            &a as *const DropMarkA as *const u8,
+                        ),
+                        (
+                            TypeId::of::<DropMarkB>(),
+                            &b as *const DropMarkB as *const u8,
+                        ),
+                    ],
+                )
+                .expect("drop-mark insert");
+        }
+    }
+
+    fn expected_drop_mark_order() -> Vec<TypeId> {
+        let mut order = vec![TypeId::of::<DropMarkA>(), TypeId::of::<DropMarkB>()];
+        order.sort_unstable();
+        order
+    }
+
+    #[test]
+    fn remove_entity_drops_blob_columns_in_typeid_order() {
+        let mut archetype = drop_mark_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        insert_drop_marks(&mut archetype, entity);
+        BLOB_DROP_ORDER.with(|order| order.borrow_mut().clear());
+        assert_eq!(archetype.remove_entity(entity), Some(0));
+        let observed = BLOB_DROP_ORDER.with(|order| order.borrow().clone());
+        assert_eq!(observed, expected_drop_mark_order());
+    }
+
+    #[test]
+    fn remove_entity_components_drops_blob_columns_in_typeid_order() {
+        let mut archetype = drop_mark_blob_archetype();
+        let entity = unsafe { Entity::from_raw(1) };
+        insert_drop_marks(&mut archetype, entity);
+        BLOB_DROP_ORDER.with(|order| order.borrow_mut().clear());
+        let removed = archetype.remove_entity_components(entity);
+        assert!(removed.is_empty());
+        let observed = BLOB_DROP_ORDER.with(|order| order.borrow().clone());
+        assert_eq!(observed, expected_drop_mark_order());
     }
 
     #[test]
