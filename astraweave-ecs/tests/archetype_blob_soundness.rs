@@ -60,35 +60,107 @@ fn public_constructors_reject_mismatched_and_missing_metas() {
     assert_eq!(storage.iter().count(), 0);
 }
 
+macro_rules! mismatch_key {
+    ($name:ident) => {
+        #[derive(Clone, Debug)]
+        struct $name;
+    };
+}
+
+mismatch_key!(MismatchKey00);
+mismatch_key!(MismatchKey01);
+mismatch_key!(MismatchKey02);
+mismatch_key!(MismatchKey03);
+mismatch_key!(MismatchKey04);
+mismatch_key!(MismatchKey05);
+mismatch_key!(MismatchKey06);
+mismatch_key!(MismatchKey07);
+mismatch_key!(MismatchKey08);
+mismatch_key!(MismatchKey09);
+mismatch_key!(MismatchKey10);
+mismatch_key!(MismatchKey11);
+mismatch_key!(MismatchKey12);
+mismatch_key!(MismatchKey13);
+mismatch_key!(MismatchKey14);
+mismatch_key!(MismatchKey15);
+mismatch_key!(MismatchKey16);
+mismatch_key!(MismatchKey17);
+mismatch_key!(MismatchKey18);
+mismatch_key!(MismatchKey19);
+mismatch_key!(MismatchKey20);
+mismatch_key!(MismatchKey21);
+mismatch_key!(MismatchKey22);
+mismatch_key!(MismatchKey23);
+mismatch_key!(MismatchKey24);
+mismatch_key!(MismatchKey25);
+mismatch_key!(MismatchKey26);
+mismatch_key!(MismatchKey27);
+mismatch_key!(MismatchKey28);
+mismatch_key!(MismatchKey29);
+mismatch_key!(MismatchKey30);
+mismatch_key!(MismatchKey31);
+
+fn mismatched_key_metas() -> (Vec<TypeId>, HashMap<TypeId, ComponentMeta>) {
+    // Thirty-two mismatched keys make a HashMap walk unlikely to report the
+    // lowest TypeId. Each key stores Health's meta.
+    let keys = vec![
+        TypeId::of::<MismatchKey00>(),
+        TypeId::of::<MismatchKey01>(),
+        TypeId::of::<MismatchKey02>(),
+        TypeId::of::<MismatchKey03>(),
+        TypeId::of::<MismatchKey04>(),
+        TypeId::of::<MismatchKey05>(),
+        TypeId::of::<MismatchKey06>(),
+        TypeId::of::<MismatchKey07>(),
+        TypeId::of::<MismatchKey08>(),
+        TypeId::of::<MismatchKey09>(),
+        TypeId::of::<MismatchKey10>(),
+        TypeId::of::<MismatchKey11>(),
+        TypeId::of::<MismatchKey12>(),
+        TypeId::of::<MismatchKey13>(),
+        TypeId::of::<MismatchKey14>(),
+        TypeId::of::<MismatchKey15>(),
+        TypeId::of::<MismatchKey16>(),
+        TypeId::of::<MismatchKey17>(),
+        TypeId::of::<MismatchKey18>(),
+        TypeId::of::<MismatchKey19>(),
+        TypeId::of::<MismatchKey20>(),
+        TypeId::of::<MismatchKey21>(),
+        TypeId::of::<MismatchKey22>(),
+        TypeId::of::<MismatchKey23>(),
+        TypeId::of::<MismatchKey24>(),
+        TypeId::of::<MismatchKey25>(),
+        TypeId::of::<MismatchKey26>(),
+        TypeId::of::<MismatchKey27>(),
+        TypeId::of::<MismatchKey28>(),
+        TypeId::of::<MismatchKey29>(),
+        TypeId::of::<MismatchKey30>(),
+        TypeId::of::<MismatchKey31>(),
+    ];
+    let mut metas = HashMap::new();
+    for key in &keys {
+        metas.insert(*key, ComponentMeta::of::<Health>());
+    }
+    (keys, metas)
+}
+
 #[test]
 fn public_constructors_report_lowest_mismatched_meta_key() {
-    let health = TypeId::of::<Health>();
-    let position = TypeId::of::<Position>();
-    let (lower, _) = if health < position {
-        (health, position)
-    } else {
-        (position, health)
-    };
-    let mut metas = HashMap::new();
-    metas.insert(health, ComponentMeta::of::<Position>());
-    metas.insert(position, ComponentMeta::of::<Health>());
-    let mut storage = ArchetypeStorage::new();
-    let err = storage
-        .get_or_create_archetype_with_blob(ArchetypeSignature::new(vec![health, position]), metas)
-        .expect_err("two mismatched metas must fail");
-    let expected_meta = if lower == health {
-        TypeId::of::<Position>()
-    } else {
-        TypeId::of::<Health>()
-    };
-    assert_eq!(
-        err,
-        ArchetypeBlobError::MismatchedComponentMeta {
-            key: lower,
-            meta_type_id: expected_meta,
-        }
-    );
-    assert_eq!(storage.iter().count(), 0);
+    // Eight fresh maps. The 32 mismatched keys are the HashMap-order lock.
+    for _ in 0..8 {
+        let (keys, metas) = mismatched_key_metas();
+        let key = *keys.iter().min().expect("mismatch keys");
+        let meta_type_id = metas.get(&key).expect("mismatched meta").type_id();
+        let mut storage = ArchetypeStorage::new();
+        let err = storage
+            .get_or_create_archetype_with_blob(ArchetypeSignature::new(keys), metas)
+            .expect_err("thirty-two mismatched metas must fail");
+        assert_eq!(
+            err,
+            ArchetypeBlobError::MismatchedComponentMeta { key, meta_type_id }
+        );
+        assert_eq!(storage.iter().count(), 0);
+    }
 }
 
 #[test]

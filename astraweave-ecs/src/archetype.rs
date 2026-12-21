@@ -1643,34 +1643,113 @@ mod tests {
         }
     }
 
+    macro_rules! mismatch_key {
+        ($name:ident) => {
+            #[derive(Clone, Debug)]
+            struct $name;
+        };
+    }
+
+    mismatch_key!(MismatchKey00);
+    mismatch_key!(MismatchKey01);
+    mismatch_key!(MismatchKey02);
+    mismatch_key!(MismatchKey03);
+    mismatch_key!(MismatchKey04);
+    mismatch_key!(MismatchKey05);
+    mismatch_key!(MismatchKey06);
+    mismatch_key!(MismatchKey07);
+    mismatch_key!(MismatchKey08);
+    mismatch_key!(MismatchKey09);
+    mismatch_key!(MismatchKey10);
+    mismatch_key!(MismatchKey11);
+    mismatch_key!(MismatchKey12);
+    mismatch_key!(MismatchKey13);
+    mismatch_key!(MismatchKey14);
+    mismatch_key!(MismatchKey15);
+    mismatch_key!(MismatchKey16);
+    mismatch_key!(MismatchKey17);
+    mismatch_key!(MismatchKey18);
+    mismatch_key!(MismatchKey19);
+    mismatch_key!(MismatchKey20);
+    mismatch_key!(MismatchKey21);
+    mismatch_key!(MismatchKey22);
+    mismatch_key!(MismatchKey23);
+    mismatch_key!(MismatchKey24);
+    mismatch_key!(MismatchKey25);
+    mismatch_key!(MismatchKey26);
+    mismatch_key!(MismatchKey27);
+    mismatch_key!(MismatchKey28);
+    mismatch_key!(MismatchKey29);
+    mismatch_key!(MismatchKey30);
+    mismatch_key!(MismatchKey31);
+
+    fn mismatch_key_types() -> [TypeId; 32] {
+        [
+            TypeId::of::<MismatchKey00>(),
+            TypeId::of::<MismatchKey01>(),
+            TypeId::of::<MismatchKey02>(),
+            TypeId::of::<MismatchKey03>(),
+            TypeId::of::<MismatchKey04>(),
+            TypeId::of::<MismatchKey05>(),
+            TypeId::of::<MismatchKey06>(),
+            TypeId::of::<MismatchKey07>(),
+            TypeId::of::<MismatchKey08>(),
+            TypeId::of::<MismatchKey09>(),
+            TypeId::of::<MismatchKey10>(),
+            TypeId::of::<MismatchKey11>(),
+            TypeId::of::<MismatchKey12>(),
+            TypeId::of::<MismatchKey13>(),
+            TypeId::of::<MismatchKey14>(),
+            TypeId::of::<MismatchKey15>(),
+            TypeId::of::<MismatchKey16>(),
+            TypeId::of::<MismatchKey17>(),
+            TypeId::of::<MismatchKey18>(),
+            TypeId::of::<MismatchKey19>(),
+            TypeId::of::<MismatchKey20>(),
+            TypeId::of::<MismatchKey21>(),
+            TypeId::of::<MismatchKey22>(),
+            TypeId::of::<MismatchKey23>(),
+            TypeId::of::<MismatchKey24>(),
+            TypeId::of::<MismatchKey25>(),
+            TypeId::of::<MismatchKey26>(),
+            TypeId::of::<MismatchKey27>(),
+            TypeId::of::<MismatchKey28>(),
+            TypeId::of::<MismatchKey29>(),
+            TypeId::of::<MismatchKey30>(),
+            TypeId::of::<MismatchKey31>(),
+        ]
+    }
+
+    fn mismatched_key_metas() -> (Vec<TypeId>, HashMap<TypeId, ComponentMeta>) {
+        // Thirty-two mismatched keys make a HashMap walk unlikely to report the
+        // lowest TypeId. Each key stores Health's meta.
+        let keys = mismatch_key_types().to_vec();
+        let mut metas = HashMap::new();
+        for key in &keys {
+            metas.insert(*key, ComponentMeta::of::<Health>());
+        }
+        (keys, metas)
+    }
+
+    fn expected_lowest_mismatch(
+        keys: &[TypeId],
+        metas: &HashMap<TypeId, ComponentMeta>,
+    ) -> ArchetypeBlobError {
+        let key = *keys.iter().min().expect("mismatch keys");
+        let meta_type_id = metas.get(&key).expect("mismatched meta").type_id();
+        ArchetypeBlobError::MismatchedComponentMeta { key, meta_type_id }
+    }
+
     #[test]
     fn new_with_blob_reports_lowest_mismatched_meta_key() {
-        use crate::component_meta::ComponentMeta;
-
-        let health = TypeId::of::<Health>();
-        let position = TypeId::of::<Position>();
-        let lower = if health < position { health } else { position };
-        let mut metas = HashMap::new();
-        metas.insert(health, ComponentMeta::of::<Position>());
-        metas.insert(position, ComponentMeta::of::<Health>());
-        let expected_meta = if lower == health {
-            TypeId::of::<Position>()
-        } else {
-            TypeId::of::<Health>()
-        };
-        match Archetype::new_with_blob(
-            ArchetypeId(0),
-            ArchetypeSignature::new(vec![health, position]),
-            metas,
-        ) {
-            Err(err) => assert_eq!(
-                err,
-                ArchetypeBlobError::MismatchedComponentMeta {
-                    key: lower,
-                    meta_type_id: expected_meta,
-                }
-            ),
-            Ok(_) => panic!("two mismatched metas must fail"),
+        // Eight fresh maps. The 32 mismatched keys are the HashMap-order lock.
+        for _ in 0..8 {
+            let (keys, metas) = mismatched_key_metas();
+            let expected = expected_lowest_mismatch(&keys, &metas);
+            match Archetype::new_with_blob(ArchetypeId(0), ArchetypeSignature::new(keys), metas) {
+                Err(err) => assert_eq!(err, expected),
+                Ok(_) => panic!("thirty-two mismatched metas must fail"),
+            }
         }
     }
 
