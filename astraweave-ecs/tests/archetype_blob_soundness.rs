@@ -6,6 +6,7 @@
 
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use astraweave_ecs::archetype::{ArchetypeBlobError, ArchetypeSignature, ArchetypeStorage};
 use astraweave_ecs::component_meta::ComponentMeta;
@@ -487,4 +488,94 @@ fn public_raw_insert_rejects_push_component_desync() {
     .expect_err("desynced blob column");
     assert_eq!(err, ArchetypeBlobError::TableDesync);
     assert_eq!(archetype.len(), 0);
+}
+
+thread_local! {
+    static PUBLIC_PANIC_CLONE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[derive(Debug)]
+struct PublicPanicCloneOnce;
+
+impl Clone for PublicPanicCloneOnce {
+    fn clone(&self) -> Self {
+        PUBLIC_PANIC_CLONE_ONCE.with(|flag| {
+            if flag.get() {
+                flag.set(false);
+                panic!("clone panic");
+            }
+        });
+        Self
+    }
+}
+
+#[test]
+fn public_raw_insert_rolls_back_when_clone_panics() {
+    PUBLIC_PANIC_CLONE_ONCE.with(|flag| flag.set(true));
+    let mut world = World::new();
+    let entity = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    metas.insert(
+        TypeId::of::<PublicPanicCloneOnce>(),
+        ComponentMeta::of::<PublicPanicCloneOnce>(),
+    );
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![
+                TypeId::of::<Health>(),
+                TypeId::of::<PublicPanicCloneOnce>(),
+            ]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    let health = Health(1);
+    let panic_clone = PublicPanicCloneOnce;
+    let panicked = catch_unwind(AssertUnwindSafe(|| unsafe {
+        archetype
+            .add_entity_typed_raw(
+                entity,
+                &[
+                    (
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    ),
+                    (
+                        TypeId::of::<PublicPanicCloneOnce>(),
+                        &panic_clone as *const PublicPanicCloneOnce as *const u8,
+                    ),
+                ],
+            )
+            .expect("insert setup");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(archetype.len(), 0);
+    assert!(archetype.entities_vec().is_empty());
+    assert_eq!(archetype.get::<Health>(entity), None);
+
+    unsafe {
+        archetype
+            .add_entity_typed_raw(
+                entity,
+                &[
+                    (
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    ),
+                    (
+                        TypeId::of::<PublicPanicCloneOnce>(),
+                        &panic_clone as *const PublicPanicCloneOnce as *const u8,
+                    ),
+                ],
+            )
+            .expect("insert after clone panic");
+    }
+    assert_eq!(archetype.len(), 1);
+    assert_eq!(archetype.get::<Health>(entity), Some(&Health(1)));
 }

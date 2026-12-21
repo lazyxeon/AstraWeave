@@ -108,6 +108,37 @@ impl std::fmt::Display for ArchetypeBlobError {
 
 impl std::error::Error for ArchetypeBlobError {}
 
+/// Rolls back a raw insert if `clone_fn` panics before the entity tables grow.
+struct RawInsertRollback<'a> {
+    archetype: &'a mut Archetype,
+    entity: Entity,
+    keep_len: usize,
+    armed: bool,
+}
+
+impl Drop for RawInsertRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.archetype
+                .rollback_uncommitted_raw_insert(self.entity, self.keep_len);
+        }
+    }
+}
+
+impl Drop for Archetype {
+    fn drop(&mut self) {
+        // HashMap drop order is not stable. Clear blob columns in TypeId order
+        // so remaining component Drop follows the same sequence as removal.
+        if let Some(blobs) = self.blob_components.as_mut() {
+            for ty in sorted_type_ids(blobs.keys().copied()) {
+                if let Some(blob) = blobs.get_mut(&ty) {
+                    blob.clear();
+                }
+            }
+        }
+    }
+}
+
 fn sorted_type_ids(keys: impl IntoIterator<Item = TypeId>) -> Vec<TypeId> {
     let mut keys: Vec<TypeId> = keys.into_iter().collect();
     keys.sort_unstable();
@@ -491,11 +522,6 @@ impl Archetype {
             return Err(ArchetypeBlobError::DuplicateEntity);
         }
 
-        // Mutate entity tables only after validation so a rejected insert cannot
-        // leave `entities` and the component columns out of sync.
-        self.entity_index.insert(entity);
-        self.entities.push(entity);
-
         // Walk the columns created at construction, not the live public
         // signature. A later rewrite of `signature.components` must not skip a
         // column or clone one pointer twice.
@@ -506,19 +532,33 @@ impl Archetype {
             .unwrap_or_default();
         column_types.sort_unstable();
 
+        // Clone blob columns before mutating entity tables. A panicking
+        // `Clone` then leaves `entities` and `entity_index` unchanged, and
+        // the guard drops any blob rows already pushed.
+        let keep_len = self.entities.len();
+        let mut rollback = RawInsertRollback {
+            archetype: self,
+            entity,
+            keep_len,
+            armed: true,
+        };
+
         for ty in column_types {
             let src_ptr = components
                 .iter()
                 .find(|(type_id, _)| *type_id == ty)
                 .map(|(_, ptr)| *ptr);
-            let clone_fn = self
+            let clone_fn = rollback
+                .archetype
                 .component_metas
                 .as_ref()
                 .and_then(|metas| metas.get(&ty))
                 .map(ComponentMeta::clone_fn);
-            if let (Some(src_ptr), Some(clone_fn), Some(blob_components)) =
-                (src_ptr, clone_fn, self.blob_components.as_mut())
-            {
+            if let (Some(src_ptr), Some(clone_fn), Some(blob_components)) = (
+                src_ptr,
+                clone_fn,
+                rollback.archetype.blob_components.as_mut(),
+            ) {
                 if let Some(blob) = blob_components.get_mut(&ty) {
                     // SAFETY: `validate_raw_insert` rejected null/misaligned
                     // pointers and required a 1:1 cover of the constructed
@@ -530,11 +570,38 @@ impl Archetype {
                     }
                 }
             }
-            if let Some(ticks) = self.change_ticks.get_mut(&ty) {
+            if let Some(ticks) = rollback.archetype.change_ticks.get_mut(&ty) {
                 ticks.push(tick);
             }
         }
+
+        rollback.archetype.entity_index.insert(entity);
+        rollback.archetype.entities.push(entity);
+        rollback.armed = false;
         Ok(())
+    }
+
+    /// Drop blob rows and ticks pushed past `keep_len`, and undo a partial
+    /// entity-table insert for `entity`.
+    fn rollback_uncommitted_raw_insert(&mut self, entity: Entity, keep_len: usize) {
+        if let Some(blobs) = self.blob_components.as_mut() {
+            for ty in sorted_type_ids(blobs.keys().copied()) {
+                if let Some(blob) = blobs.get_mut(&ty) {
+                    if blob.len() > keep_len {
+                        blob.drop_last(blob.len() - keep_len);
+                    }
+                }
+            }
+        }
+        for ticks in self.change_ticks.values_mut() {
+            ticks.truncate(keep_len);
+        }
+        if self.entities.len() > keep_len {
+            self.entities.truncate(keep_len);
+        }
+        if self.entities.len() == keep_len && self.entity_index.get(entity).is_some() {
+            let _ = self.entity_index.remove(entity);
+        }
     }
 
     fn validate_raw_insert(
@@ -2330,6 +2397,102 @@ mod tests {
             let removed = archetype.remove_entity_components(entity);
             assert!(removed.is_empty());
         });
+    }
+
+    #[test]
+    fn drop_archetype_drops_blob_columns_in_typeid_order() {
+        for trial in 0..8 {
+            let mut archetype = drop_mark_blob_archetype();
+            let entity = unsafe { Entity::from_raw(trial + 1) };
+            insert_drop_marks(&mut archetype, entity);
+            BLOB_DROP_ORDER.with(|order| order.borrow_mut().clear());
+            drop(archetype);
+            let observed = BLOB_DROP_ORDER.with(|order| order.borrow().clone());
+            assert_eq!(observed, expected_drop_mark_order());
+        }
+    }
+
+    thread_local! {
+        static PANIC_CLONE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    #[derive(Debug)]
+    struct PanicCloneOnce;
+
+    impl Clone for PanicCloneOnce {
+        fn clone(&self) -> Self {
+            PANIC_CLONE_ONCE.with(|flag| {
+                if flag.get() {
+                    flag.set(false);
+                    panic!("clone panic");
+                }
+            });
+            Self
+        }
+    }
+
+    fn health_and_panic_blob_archetype() -> Archetype {
+        let mut metas = HashMap::new();
+        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        metas.insert(
+            TypeId::of::<PanicCloneOnce>(),
+            ComponentMeta::of::<PanicCloneOnce>(),
+        );
+        Archetype::new_with_blob(
+            ArchetypeId(0),
+            ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<PanicCloneOnce>()]),
+            metas,
+        )
+        .expect("matching metas must construct")
+    }
+
+    fn insert_health_and_panic(
+        archetype: &mut Archetype,
+        entity: Entity,
+    ) -> Result<(), ArchetypeBlobError> {
+        let health = Health(1);
+        let panic_clone = PanicCloneOnce;
+        unsafe {
+            archetype.add_entity_typed_raw(
+                entity,
+                &[
+                    (
+                        TypeId::of::<Health>(),
+                        &health as *const Health as *const u8,
+                    ),
+                    (
+                        TypeId::of::<PanicCloneOnce>(),
+                        &panic_clone as *const PanicCloneOnce as *const u8,
+                    ),
+                ],
+            )
+        }
+    }
+
+    #[test]
+    fn add_entity_typed_raw_rolls_back_when_clone_panics() {
+        PANIC_CLONE_ONCE.with(|flag| flag.set(true));
+        let mut archetype = health_and_panic_blob_archetype();
+        let first = unsafe { Entity::from_raw(1) };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            insert_health_and_panic(&mut archetype, first).expect("insert setup");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(archetype.len(), 0);
+        assert!(archetype.entities_vec().is_empty());
+        assert_eq!(archetype.get::<Health>(first), None);
+        let (_, healths) = archetype
+            .iter_components_blob::<Health>()
+            .expect("Health column");
+        assert!(healths.is_empty());
+        let (_, panics) = archetype
+            .iter_components_blob::<PanicCloneOnce>()
+            .expect("PanicCloneOnce column");
+        assert!(panics.is_empty());
+
+        insert_health_and_panic(&mut archetype, first).expect("insert after clone panic");
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.get::<Health>(first), Some(&Health(1)));
     }
 
     #[test]
