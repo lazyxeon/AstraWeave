@@ -2188,39 +2188,58 @@ mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    #[derive(Debug)]
-    struct DropMarkA;
-    impl Clone for DropMarkA {
-        fn clone(&self) -> Self {
-            Self
-        }
-    }
-    impl Drop for DropMarkA {
-        fn drop(&mut self) {
-            BLOB_DROP_ORDER.with(|order| order.borrow_mut().push(TypeId::of::<DropMarkA>()));
-        }
+    macro_rules! drop_mark {
+        ($name:ident) => {
+            #[derive(Debug)]
+            struct $name;
+            impl Clone for $name {
+                fn clone(&self) -> Self {
+                    Self
+                }
+            }
+            impl Drop for $name {
+                fn drop(&mut self) {
+                    BLOB_DROP_ORDER.with(|order| order.borrow_mut().push(TypeId::of::<$name>()));
+                }
+            }
+        };
     }
 
-    #[derive(Debug)]
-    struct DropMarkB;
-    impl Clone for DropMarkB {
-        fn clone(&self) -> Self {
-            Self
-        }
-    }
-    impl Drop for DropMarkB {
-        fn drop(&mut self) {
-            BLOB_DROP_ORDER.with(|order| order.borrow_mut().push(TypeId::of::<DropMarkB>()));
-        }
+    drop_mark!(DropMarkA);
+    drop_mark!(DropMarkB);
+    drop_mark!(DropMarkC);
+    drop_mark!(DropMarkD);
+    drop_mark!(DropMarkE);
+    drop_mark!(DropMarkF);
+    drop_mark!(DropMarkG);
+    drop_mark!(DropMarkH);
+
+    fn drop_mark_type_ids() -> [TypeId; 8] {
+        [
+            TypeId::of::<DropMarkA>(),
+            TypeId::of::<DropMarkB>(),
+            TypeId::of::<DropMarkC>(),
+            TypeId::of::<DropMarkD>(),
+            TypeId::of::<DropMarkE>(),
+            TypeId::of::<DropMarkF>(),
+            TypeId::of::<DropMarkG>(),
+            TypeId::of::<DropMarkH>(),
+        ]
     }
 
     fn drop_mark_blob_archetype() -> Archetype {
         let mut metas = HashMap::new();
         metas.insert(TypeId::of::<DropMarkA>(), ComponentMeta::of::<DropMarkA>());
         metas.insert(TypeId::of::<DropMarkB>(), ComponentMeta::of::<DropMarkB>());
+        metas.insert(TypeId::of::<DropMarkC>(), ComponentMeta::of::<DropMarkC>());
+        metas.insert(TypeId::of::<DropMarkD>(), ComponentMeta::of::<DropMarkD>());
+        metas.insert(TypeId::of::<DropMarkE>(), ComponentMeta::of::<DropMarkE>());
+        metas.insert(TypeId::of::<DropMarkF>(), ComponentMeta::of::<DropMarkF>());
+        metas.insert(TypeId::of::<DropMarkG>(), ComponentMeta::of::<DropMarkG>());
+        metas.insert(TypeId::of::<DropMarkH>(), ComponentMeta::of::<DropMarkH>());
         Archetype::new_with_blob(
             ArchetypeId(0),
-            ArchetypeSignature::new(vec![TypeId::of::<DropMarkA>(), TypeId::of::<DropMarkB>()]),
+            ArchetypeSignature::new(drop_mark_type_ids().to_vec()),
             metas,
         )
         .expect("matching drop-mark metas must construct")
@@ -2229,6 +2248,12 @@ mod tests {
     fn insert_drop_marks(archetype: &mut Archetype, entity: Entity) {
         let a = DropMarkA;
         let b = DropMarkB;
+        let c = DropMarkC;
+        let d = DropMarkD;
+        let e = DropMarkE;
+        let f = DropMarkF;
+        let g = DropMarkG;
+        let h = DropMarkH;
         unsafe {
             archetype
                 .add_entity_typed_raw(
@@ -2242,6 +2267,30 @@ mod tests {
                             TypeId::of::<DropMarkB>(),
                             &b as *const DropMarkB as *const u8,
                         ),
+                        (
+                            TypeId::of::<DropMarkC>(),
+                            &c as *const DropMarkC as *const u8,
+                        ),
+                        (
+                            TypeId::of::<DropMarkD>(),
+                            &d as *const DropMarkD as *const u8,
+                        ),
+                        (
+                            TypeId::of::<DropMarkE>(),
+                            &e as *const DropMarkE as *const u8,
+                        ),
+                        (
+                            TypeId::of::<DropMarkF>(),
+                            &f as *const DropMarkF as *const u8,
+                        ),
+                        (
+                            TypeId::of::<DropMarkG>(),
+                            &g as *const DropMarkG as *const u8,
+                        ),
+                        (
+                            TypeId::of::<DropMarkH>(),
+                            &h as *const DropMarkH as *const u8,
+                        ),
                     ],
                 )
                 .expect("drop-mark insert");
@@ -2249,32 +2298,38 @@ mod tests {
     }
 
     fn expected_drop_mark_order() -> Vec<TypeId> {
-        let mut order = vec![TypeId::of::<DropMarkA>(), TypeId::of::<DropMarkB>()];
+        let mut order = drop_mark_type_ids().to_vec();
         order.sort_unstable();
         order
     }
 
+    fn assert_fresh_drop_order(remove: impl Fn(&mut Archetype, Entity)) {
+        // Eight columns make a HashMap walk unlikely to match TypeId order.
+        // Fresh archetypes repeat that check on new column maps.
+        for trial in 0..8 {
+            let mut archetype = drop_mark_blob_archetype();
+            let entity = unsafe { Entity::from_raw(trial + 1) };
+            insert_drop_marks(&mut archetype, entity);
+            BLOB_DROP_ORDER.with(|order| order.borrow_mut().clear());
+            remove(&mut archetype, entity);
+            let observed = BLOB_DROP_ORDER.with(|order| order.borrow().clone());
+            assert_eq!(observed, expected_drop_mark_order());
+        }
+    }
+
     #[test]
     fn remove_entity_drops_blob_columns_in_typeid_order() {
-        let mut archetype = drop_mark_blob_archetype();
-        let entity = unsafe { Entity::from_raw(1) };
-        insert_drop_marks(&mut archetype, entity);
-        BLOB_DROP_ORDER.with(|order| order.borrow_mut().clear());
-        assert_eq!(archetype.remove_entity(entity), Some(0));
-        let observed = BLOB_DROP_ORDER.with(|order| order.borrow().clone());
-        assert_eq!(observed, expected_drop_mark_order());
+        assert_fresh_drop_order(|archetype, entity| {
+            assert_eq!(archetype.remove_entity(entity), Some(0));
+        });
     }
 
     #[test]
     fn remove_entity_components_drops_blob_columns_in_typeid_order() {
-        let mut archetype = drop_mark_blob_archetype();
-        let entity = unsafe { Entity::from_raw(1) };
-        insert_drop_marks(&mut archetype, entity);
-        BLOB_DROP_ORDER.with(|order| order.borrow_mut().clear());
-        let removed = archetype.remove_entity_components(entity);
-        assert!(removed.is_empty());
-        let observed = BLOB_DROP_ORDER.with(|order| order.borrow().clone());
-        assert_eq!(observed, expected_drop_mark_order());
+        assert_fresh_drop_order(|archetype, entity| {
+            let removed = archetype.remove_entity_components(entity);
+            assert!(removed.is_empty());
+        });
     }
 
     #[test]
