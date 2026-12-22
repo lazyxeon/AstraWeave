@@ -87,7 +87,7 @@ There are several distinct flows through this layer. The first is the canonical 
     │ App::new()  ┐
     ▼             │  registers eight stages
 [astraweave_ecs::App]
-    file: astraweave-ecs/src/lib.rs:758-812
+    file: astraweave-ecs/src/lib.rs:815-858
     role: top-level driver: owns one ECS World + one Schedule
     │
     │ build_app(legacy_world, dt) inserts:
@@ -98,8 +98,8 @@ There are several distinct flows through this layer. The first is the canonical 
     │     sys_refresh_los (perception stage)
     ▼
 [Stage execution: deterministic single-threaded, registration order]
-    file: astraweave-ecs/src/lib.rs:700-735 (Schedule::run)
-    stages (canonical, from App::new at astraweave-ecs/src/lib.rs:783-792):
+    file: astraweave-ecs/src/lib.rs:783-792 (Schedule::run)
+    stages (canonical, from App::new at astraweave-ecs/src/lib.rs:841-849):
         pre_simulation → perception → simulation → sync →
         ai_planning → physics → post_simulation → presentation
     │
@@ -153,7 +153,7 @@ There are several distinct flows through this layer. The first is the canonical 
 ### Stage-by-stage detail
 
 #### Stage 1: ECS App / Schedule construction
-**File:** `astraweave-ecs/src/lib.rs:758-812`
+**File:** `astraweave-ecs/src/lib.rs:827-854`
 **Role:** Construct an `App` with the canonical eight-stage schedule.
 **Inputs:** Caller calls `App::new()`.
 **Outputs:** `App { world: World, schedule: Schedule }` with stages registered in canonical order.
@@ -292,7 +292,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | File | Role | Status | Notes |
 |---|---|---|---|
 | `astraweave-ecs/src/lib.rs` | Top-level: `World`, `Schedule`, `App`, `SystemStage` constants, `Plugin` trait, `Component`/`Resource` blanket impls, change-tick API | Active | `pub mod` declarations at lines 37-46; `pub use` re-exports at lines 73-83. The `ParallelSchedule` removal note lives at lines 78-80. |
-| `astraweave-ecs/src/archetype.rs` | `Archetype`, `ArchetypeId`, `ArchetypeSignature`, `ArchetypeStorage`, change-tick columns | Active | Dual storage modes (Box vs BlobVec) selected per archetype. `new_with_blob` / `get_or_create_archetype_with_blob` reject a `TypeId -> ComponentMeta` map whose meta `type_id` does not match its key or that omits a signature type, and reject a signature that is not a strictly sorted unique `TypeId` list. `add_entity_typed_raw` / `add_entity_typed_raw_with_tick` are `unsafe` and reject non-blob storage, a non-canonical live signature, a live signature that no longer matches the constructed columns, incomplete slices, duplicate `TypeId`s, an entity already in `entity_index` or `entities`, and packed tables that are already out of lockstep before mutating entity tables. `remove_entity` and `remove_entity_components` swap-remove the packed entity row together with BlobVec columns so a surviving `get` stays on that entity's component. Blob construction reports the lowest mismatched `ComponentMeta` key, and blob removals drop columns in `TypeId` order. |
+| `astraweave-ecs/src/archetype.rs` | `Archetype`, `ArchetypeId`, `ArchetypeSignature`, `ArchetypeStorage`, change-tick columns | Active | Dual storage modes (Box vs BlobVec) selected per archetype. `new_with_blob` / `get_or_create_archetype_with_blob` reject a `TypeId -> ComponentMeta` map whose meta `type_id` does not match its key or that omits a signature type, and reject a signature that is not a strictly sorted unique `TypeId` list. `add_entity_typed_raw` / `add_entity_typed_raw_with_tick` are `unsafe` and reject non-blob storage, a non-canonical live signature, a live signature that no longer matches the constructed columns, incomplete slices, duplicate `TypeId`s, an entity already in `entity_index` or `entities`, and packed tables that are already out of lockstep before mutating entity tables. `remove_entity` and `remove_entity_components` swap-remove the packed entity row together with BlobVec columns so a surviving `get` stays on that entity's component. Those raw inserts clone BlobVec columns before `entities` / `entity_index` grow, and a panicking `Clone` rolls the cloned rows back. Blob construction reports the lowest mismatched `ComponentMeta` key. Blob removals, and `Drop` for `Archetype`, drop columns in `TypeId` order. |
 | `astraweave-ecs/src/entity_allocator.rs` | `Entity { id, generation }`, `EntityAllocator` with O(1) free list | Active | 8-byte handle; generational counter on slot reuse |
 | `astraweave-ecs/src/blob_vec.rs` | Type-erased contiguous component column with manual `Layout`/`drop_fn`. A zero-sized column is not allocated. `reserve` uses `checked_mul` and panics `capacity overflow`. `clear` and `drop_last` publish `len`, then drop through `drop_detached_tail(*mut BlobVec)`. Re-entry is defined only for an outer `clear_raw` reached through a raw pointer, with no `&mut BlobVec` live up the stack. On that path the outer call publishes `len == 0` before `drop_fn`, a nested `clear_raw` does not drop again, and on unwind the panic guard restores `len` to the not-yet-dropped tail so those slots are not freed twice. Re-entry through `swap_remove_raw` (`&mut self`) is undefined behavior, as is re-entry during `clear`, `Drop`, `drop_last`, or `swap_remove_raw_to`, each of which keeps a `&mut BlobVec` live across `drop_fn`. | Active | Uses `unsafe` (alloc/dealloc/realloc, pointer arithmetic, drop). `blob_vec_kani.rs` drop-once harness is bounded (≤2 elements) and models a non-reentrant panic as a `drop_last` split plus `clear`. Miri: `clear_panic_*`, `clear_and_drop_publish_len_before_drop_fn`, `hostile_reenter_clear_from_drop`, `clear_raw_reenter_panic_restores_undropped_tail` (`blob_vec.rs:1532`). The restore write is `blob_vec.rs:573`. |
 | `astraweave-ecs/src/sparse_set.rs` | Sparse-set entity → dense-row mapping | Active | O(1) entity lookups; replaced earlier BTreeMap (see `system_param.rs:1-15` perf notes) |
@@ -432,10 +432,10 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Consequences:** ECS tick is single-threaded by contract. Determinism guarantees hold across runs. The bit-for-bit state checksums at frame 100 for both opt-in consumers matched the sequential path (per `docs/audits/parallel_schedule_removal_2026-04-18.md` §1).
 
 ### Decision: Add `pre_simulation`, `sync`, and `post_simulation` stages
-- **Date:** 2026-04-18 (per the comment block at `astraweave-ecs/src/lib.rs:771-782`)
+- **Date:** 2026-04-18 (per the comment block at `astraweave-ecs/src/lib.rs:828-839`)
 - **Status:** Accepted (in active code)
-- **Context:** A binary-inventory audit (`docs/audits/parallel_schedule_binary_inventory_2026-04-18.md` §4, referenced in `astraweave-ecs/src/lib.rs:712-717`) surfaced that `Schedule::add_system` silently dropped systems registered to unknown stage names — including `pre_simulation`, `sync`, and `post_simulation`, which were defined as constants in `SystemStage` but not registered by `App::new()`.
-- **Decision:** Extend `App::new()` to register all eight canonical stages. The `sync` stage is placed between `simulation` and `ai_planning` so that ECS→legacy-World propagation (`sys_sync_to_legacy`) runs after component mutations and before AI planners read the legacy World (`astraweave-ecs/src/lib.rs:778-781`).
+- **Context:** A binary-inventory audit (`docs/audits/parallel_schedule_binary_inventory_2026-04-18.md` §4, referenced in `astraweave-ecs/src/lib.rs:828-831`) surfaced that `Schedule::add_system` silently dropped systems registered to unknown stage names — including `pre_simulation`, `sync`, and `post_simulation`, which were defined as constants in `SystemStage` but not registered by `App::new()`.
+- **Decision:** Extend `App::new()` to register all eight canonical stages. The `sync` stage is placed between `simulation` and `ai_planning` so that ECS→legacy-World propagation (`sys_sync_to_legacy`) runs after component mutations and before AI planners read the legacy World (`astraweave-ecs/src/lib.rs:833-838`).
 - **Alternatives considered:** [Reasoning not recovered beyond the inline comment]
 - **Consequences:** Eight stages total. Current `Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage was not registered; it does not silent-drop.
 
@@ -605,7 +605,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 **Update this doc when:**
 - A new module is added to any of the four crates, or an existing module's role changes
-- The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:783-792`) changes
+- The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:841-849`) changes
 - The `WorldSnapshot`, `CompanionState`, `PlayerState`, `EnemyState`, `Poi`, `PlanIntent`, or `ActionStep` schema changes — especially field names (LLM-prompt impact)
 - The dual `World`/`Entity` situation changes (e.g. legacy World retirement, EntityBridge replacement)
 - The `unsafe` surface in `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `system_param.rs`, `command_buffer.rs`, `component_meta.rs` changes
