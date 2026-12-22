@@ -563,32 +563,81 @@ fn public_raw_insert_rejects_push_component_desync() {
 }
 
 thread_local! {
-    static PUBLIC_PANIC_CLONE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static PUBLIC_CLONE_PANIC_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PUBLIC_CLONES_THIS_INSERT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(Debug)]
+fn public_clone_maybe_panic() {
+    PUBLIC_CLONE_PANIC_ARMED.with(|armed| {
+        if !armed.get() {
+            return;
+        }
+        PUBLIC_CLONES_THIS_INSERT.with(|count| {
+            let next = count.get() + 1;
+            count.set(next);
+            if next >= 2 {
+                panic!("clone panic");
+            }
+        });
+    });
+}
+
+#[derive(Debug, PartialEq)]
+struct PublicRollbackHealth(i32);
+
+impl Clone for PublicRollbackHealth {
+    fn clone(&self) -> Self {
+        public_clone_maybe_panic();
+        Self(self.0)
+    }
+}
+
+#[derive(Debug, PartialEq)]
 struct PublicPanicCloneOnce;
 
 impl Clone for PublicPanicCloneOnce {
     fn clone(&self) -> Self {
-        PUBLIC_PANIC_CLONE_ONCE.with(|flag| {
-            if flag.get() {
-                flag.set(false);
-                panic!("clone panic");
-            }
-        });
+        public_clone_maybe_panic();
         Self
+    }
+}
+
+fn public_insert_rollback_row(
+    archetype: &mut astraweave_ecs::archetype::Archetype,
+    entity: astraweave_ecs::Entity,
+    health: &PublicRollbackHealth,
+    panic_clone: &PublicPanicCloneOnce,
+) -> Result<(), ArchetypeBlobError> {
+    unsafe {
+        archetype.add_entity_typed_raw(
+            entity,
+            &[
+                (
+                    TypeId::of::<PublicRollbackHealth>(),
+                    health as *const PublicRollbackHealth as *const u8,
+                ),
+                (
+                    TypeId::of::<PublicPanicCloneOnce>(),
+                    panic_clone as *const PublicPanicCloneOnce as *const u8,
+                ),
+            ],
+        )
     }
 }
 
 #[test]
 fn public_raw_insert_rolls_back_when_clone_panics() {
-    PUBLIC_PANIC_CLONE_ONCE.with(|flag| flag.set(true));
+    PUBLIC_CLONE_PANIC_ARMED.with(|flag| flag.set(false));
+    PUBLIC_CLONES_THIS_INSERT.with(|count| count.set(0));
     let mut world = World::new();
-    let entity = world.spawn();
+    let first = world.spawn();
+    let second = world.spawn();
 
     let mut metas = HashMap::new();
-    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    metas.insert(
+        TypeId::of::<PublicRollbackHealth>(),
+        ComponentMeta::of::<PublicRollbackHealth>(),
+    );
     metas.insert(
         TypeId::of::<PublicPanicCloneOnce>(),
         ComponentMeta::of::<PublicPanicCloneOnce>(),
@@ -597,7 +646,7 @@ fn public_raw_insert_rolls_back_when_clone_panics() {
     let id = storage
         .get_or_create_archetype_with_blob(
             ArchetypeSignature::new(vec![
-                TypeId::of::<Health>(),
+                TypeId::of::<PublicRollbackHealth>(),
                 TypeId::of::<PublicPanicCloneOnce>(),
             ]),
             metas,
@@ -607,47 +656,40 @@ fn public_raw_insert_rolls_back_when_clone_panics() {
         .get_archetype_mut(id)
         .expect("created archetype must exist");
 
-    let health = Health(1);
+    let health = PublicRollbackHealth(1);
     let panic_clone = PublicPanicCloneOnce;
-    let panicked = catch_unwind(AssertUnwindSafe(|| unsafe {
-        archetype
-            .add_entity_typed_raw(
-                entity,
-                &[
-                    (
-                        TypeId::of::<Health>(),
-                        &health as *const Health as *const u8,
-                    ),
-                    (
-                        TypeId::of::<PublicPanicCloneOnce>(),
-                        &panic_clone as *const PublicPanicCloneOnce as *const u8,
-                    ),
-                ],
-            )
-            .expect("insert setup");
+    public_insert_rollback_row(archetype, first, &health, &panic_clone)
+        .expect("first insert must succeed");
+    assert_eq!(archetype.len(), 1);
+
+    PUBLIC_CLONE_PANIC_ARMED.with(|flag| flag.set(true));
+    PUBLIC_CLONES_THIS_INSERT.with(|count| count.set(0));
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        public_insert_rollback_row(archetype, second, &health, &panic_clone).expect("insert setup");
     }));
     assert!(panicked.is_err());
-    assert_eq!(archetype.len(), 0);
-    assert!(archetype.entities_vec().is_empty());
-    assert_eq!(archetype.get::<Health>(entity), None);
-
-    unsafe {
-        archetype
-            .add_entity_typed_raw(
-                entity,
-                &[
-                    (
-                        TypeId::of::<Health>(),
-                        &health as *const Health as *const u8,
-                    ),
-                    (
-                        TypeId::of::<PublicPanicCloneOnce>(),
-                        &panic_clone as *const PublicPanicCloneOnce as *const u8,
-                    ),
-                ],
-            )
-            .expect("insert after clone panic");
-    }
     assert_eq!(archetype.len(), 1);
-    assert_eq!(archetype.get::<Health>(entity), Some(&Health(1)));
+    assert_eq!(archetype.entities_vec(), &[first]);
+    assert_eq!(
+        archetype.get::<PublicRollbackHealth>(first),
+        Some(&PublicRollbackHealth(1))
+    );
+    assert_eq!(archetype.get::<PublicRollbackHealth>(second), None);
+    let (_, healths) = archetype
+        .iter_components_blob::<PublicRollbackHealth>()
+        .expect("PublicRollbackHealth column");
+    assert_eq!(healths, &[PublicRollbackHealth(1)]);
+    let (_, panics) = archetype
+        .iter_components_blob::<PublicPanicCloneOnce>()
+        .expect("PublicPanicCloneOnce column");
+    assert_eq!(panics.len(), 1);
+
+    PUBLIC_CLONE_PANIC_ARMED.with(|flag| flag.set(false));
+    public_insert_rollback_row(archetype, second, &health, &panic_clone)
+        .expect("insert after clone panic");
+    assert_eq!(archetype.len(), 2);
+    assert_eq!(
+        archetype.get::<PublicRollbackHealth>(second),
+        Some(&PublicRollbackHealth(1))
+    );
 }

@@ -2518,34 +2518,61 @@ mod tests {
     }
 
     thread_local! {
-        static PANIC_CLONE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        static CLONE_PANIC_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CLONES_THIS_INSERT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
-    #[derive(Debug)]
+    fn clone_maybe_panic() {
+        CLONE_PANIC_ARMED.with(|armed| {
+            if !armed.get() {
+                return;
+            }
+            CLONES_THIS_INSERT.with(|count| {
+                let next = count.get() + 1;
+                count.set(next);
+                if next >= 2 {
+                    panic!("clone panic");
+                }
+            });
+        });
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RollbackHealth(i32);
+
+    impl Clone for RollbackHealth {
+        fn clone(&self) -> Self {
+            clone_maybe_panic();
+            Self(self.0)
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
     struct PanicCloneOnce;
 
     impl Clone for PanicCloneOnce {
         fn clone(&self) -> Self {
-            PANIC_CLONE_ONCE.with(|flag| {
-                if flag.get() {
-                    flag.set(false);
-                    panic!("clone panic");
-                }
-            });
+            clone_maybe_panic();
             Self
         }
     }
 
     fn health_and_panic_blob_archetype() -> Archetype {
         let mut metas = HashMap::new();
-        metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+        metas.insert(
+            TypeId::of::<RollbackHealth>(),
+            ComponentMeta::of::<RollbackHealth>(),
+        );
         metas.insert(
             TypeId::of::<PanicCloneOnce>(),
             ComponentMeta::of::<PanicCloneOnce>(),
         );
         Archetype::new_with_blob(
             ArchetypeId(0),
-            ArchetypeSignature::new(vec![TypeId::of::<Health>(), TypeId::of::<PanicCloneOnce>()]),
+            ArchetypeSignature::new(vec![
+                TypeId::of::<RollbackHealth>(),
+                TypeId::of::<PanicCloneOnce>(),
+            ]),
             metas,
         )
         .expect("matching metas must construct")
@@ -2555,15 +2582,15 @@ mod tests {
         archetype: &mut Archetype,
         entity: Entity,
     ) -> Result<(), ArchetypeBlobError> {
-        let health = Health(1);
+        let health = RollbackHealth(1);
         let panic_clone = PanicCloneOnce;
         unsafe {
             archetype.add_entity_typed_raw(
                 entity,
                 &[
                     (
-                        TypeId::of::<Health>(),
-                        &health as *const Health as *const u8,
+                        TypeId::of::<RollbackHealth>(),
+                        &health as *const RollbackHealth as *const u8,
                     ),
                     (
                         TypeId::of::<PanicCloneOnce>(),
@@ -2581,42 +2608,58 @@ mod tests {
 
     #[test]
     fn add_entity_typed_raw_rolls_back_when_clone_panics() {
-        PANIC_CLONE_ONCE.with(|flag| flag.set(true));
+        CLONE_PANIC_ARMED.with(|flag| flag.set(false));
+        CLONES_THIS_INSERT.with(|count| count.set(0));
         reset_raw_insert_order_trace();
         let mut archetype = health_and_panic_blob_archetype();
         let first = unsafe { Entity::from_raw(1) };
+        let second = unsafe { Entity::from_raw(2) };
+        insert_health_and_panic(&mut archetype, first).expect("first insert must succeed");
+        assert_eq!(archetype.len(), 1);
+
+        CLONE_PANIC_ARMED.with(|flag| flag.set(true));
+        CLONES_THIS_INSERT.with(|count| count.set(0));
+        reset_raw_insert_order_trace();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            insert_health_and_panic(&mut archetype, first).expect("insert setup");
+            insert_health_and_panic(&mut archetype, second).expect("insert setup");
         }));
         assert!(panicked.is_err());
         // Clone starts while entity tables are still unchanged. Growing those
-        // tables first would record len 1 here even if the guard later truncates.
+        // tables first would record len 2 here even if the guard later truncates.
         assert_eq!(
             RAW_INSERT_CLONE_START.with(|slot| slot.get()),
-            Some((0, false))
+            Some((1, false))
         );
         assert!(!RAW_INSERT_GREW_ENTITY_TABLES.with(|slot| slot.get()));
-        assert_eq!(archetype.len(), 0);
-        assert!(archetype.entities_vec().is_empty());
-        assert_eq!(archetype.get::<Health>(first), None);
+        assert_eq!(archetype.len(), 1);
+        assert_eq!(archetype.entities_vec(), &[first]);
+        assert_eq!(
+            archetype.get::<RollbackHealth>(first),
+            Some(&RollbackHealth(1))
+        );
+        assert_eq!(archetype.get::<RollbackHealth>(second), None);
         let (_, healths) = archetype
-            .iter_components_blob::<Health>()
-            .expect("Health column");
-        assert!(healths.is_empty());
+            .iter_components_blob::<RollbackHealth>()
+            .expect("RollbackHealth column");
+        assert_eq!(healths, &[RollbackHealth(1)]);
         let (_, panics) = archetype
             .iter_components_blob::<PanicCloneOnce>()
             .expect("PanicCloneOnce column");
-        assert!(panics.is_empty());
+        assert_eq!(panics.len(), 1);
 
+        CLONE_PANIC_ARMED.with(|flag| flag.set(false));
         reset_raw_insert_order_trace();
-        insert_health_and_panic(&mut archetype, first).expect("insert after clone panic");
+        insert_health_and_panic(&mut archetype, second).expect("insert after clone panic");
         assert_eq!(
             RAW_INSERT_CLONE_START.with(|slot| slot.get()),
-            Some((0, false))
+            Some((1, false))
         );
         assert!(RAW_INSERT_GREW_ENTITY_TABLES.with(|slot| slot.get()));
-        assert_eq!(archetype.len(), 1);
-        assert_eq!(archetype.get::<Health>(first), Some(&Health(1)));
+        assert_eq!(archetype.len(), 2);
+        assert_eq!(
+            archetype.get::<RollbackHealth>(second),
+            Some(&RollbackHealth(1))
+        );
     }
 
     #[test]
