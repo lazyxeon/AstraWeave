@@ -224,8 +224,8 @@ There are several distinct flows through this layer. The first is the canonical 
 | **SparseSet** | Sparse-array → dense-array mapping for O(1) `Entity → row` lookup with packed iteration. | `astraweave-ecs/src/sparse_set.rs` |
 | **Component** | `pub trait Component: 'static + Send + Sync {}` — blanket-implemented for any `'static + Send + Sync` type. | `astraweave-ecs/src/lib.rs:85-86` |
 | **Resource** | `pub trait Resource: 'static + Send + Sync {}` — blanket-implemented; stored as singletons on `World`. | `astraweave-ecs/src/lib.rs:89-90` |
-| **System** | `pub type SystemFn = fn(&mut World);` — bare function pointer (no closure state). | `astraweave-ecs/src/lib.rs:688` |
-| **Stage** | A named bucket of systems within a `Schedule`. Systems within a stage run in registration order; stages run in registration order. | `astraweave-ecs/src/lib.rs:691-697` |
+| **System** | `pub type SystemFn = fn(&mut World);` — bare function pointer (no closure state). | `astraweave-ecs/src/lib.rs:707` |
+| **Stage** | A named bucket of systems within a `Schedule`. Systems within a stage run in registration order; stages run in registration order. | `astraweave-ecs/src/lib.rs:714-717` |
 | **Change tick** | Monotonically increasing `u32` stamped on every component mutation. Wraps via `wrapping_add` (`astraweave-ecs/src/lib.rs:170`). | `astraweave-ecs/src/lib.rs:131-172, 573-586` |
 | **WorldSnapshot** | The canonical AI perception snapshot: `{ t, player, me, enemies, pois, obstacles, objective }`. Field names are hard-coded in LLM prompts. | `astraweave-core/src/schema.rs:270` |
 | **PlanIntent** | The canonical AI output: `{ plan_id, steps: Vec<ActionStep> }`. Validated by `validate_and_execute`. | `astraweave-core/src/schema.rs` and `astraweave-core/src/validation.rs:10-…` |
@@ -240,7 +240,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **`Component` vs `Resource`**: Both are blanket-implemented on `'static + Send + Sync` types — the same Rust type can be both a component (per-entity) and a resource (singleton) depending on how it is inserted into the World. The distinction is by API call, not by trait declaration.
 - **`Schedule::add_system` vs `App::add_system`**: Both return `Err(UnknownStage)` for an unregistered stage in every profile. `App::add_system` delegates to `Schedule::add_system` (`astraweave-ecs/src/lib.rs:763-769`, `856-858`). The `pre_simulation`, `sync`, and `post_simulation` stages were added on 2026-04-18 to close out three known silent-drop sites — see `docs/audits/schedule_stage_fix_2026-04-18.md` referenced in `astraweave-ecs/src/lib.rs:828-831`.
 - **`fn(&mut World)` vs Bevy-style `IntoSystem`**: AstraWeave uses bare function pointers, not a system-builder DSL. Closures with captured state cannot be registered; state must live on `World` or `Resource`s. This is intentional (per the audits cited in §7) and constrains how Bevy-flavored patterns can be ported.
-- **`ParallelSchedule` (removed)**: Any reference to `ParallelSchedule`, `SystemAccess`, or `SystemDescriptor` in older docs is outdated as of 2026-04-18. The current scheduler is `Schedule` only (`astraweave-ecs/src/lib.rs:690-735`).
+- **`ParallelSchedule` (removed)**: Any reference to `ParallelSchedule`, `SystemAccess`, or `SystemDescriptor` in older docs is outdated as of 2026-04-18. The current scheduler is `Schedule` only (`astraweave-ecs/src/lib.rs:710-792`).
 
 ---
 
@@ -524,7 +524,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **SDK `aw_world_tick`**: Includes legacy `World::tick` plus optional JSON snapshot serialization and delta computation. Reusable buffers (`astraweave-sdk/src/lib.rs:138-141`) avoid per-tick allocation; JSON serialization to `json_buf` via `serde_json::to_writer` (`lib.rs:190, 228`).
 
 ### Resource ownership
-- **`astraweave_ecs::World`**: One per `App` (`astraweave-ecs/src/lib.rs:759-761`). Lifetime = App lifetime.
+- **`astraweave_ecs::World`**: One per `App` (`astraweave-ecs/src/lib.rs:816`). Lifetime = App lifetime.
 - **`astraweave_ecs::EntityAllocator`**: Owned by World. Lifetime = World lifetime.
 - **`astraweave_ecs::ArchetypeStorage`**: Owned by World. Lifetime = World lifetime.
 - **Resources (singletons)**: Owned by World's `HashMap<TypeId, Box<dyn Any>>` (`astraweave-ecs/src/lib.rs:124`). Type-erased; cannot be queried in `Query`.
