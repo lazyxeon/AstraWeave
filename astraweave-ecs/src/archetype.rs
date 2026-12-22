@@ -116,6 +116,25 @@ struct RawInsertRollback<'a> {
     armed: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `(entities.len(), entity_index contains the inserting entity)` at clone start.
+    static RAW_INSERT_CLONE_START: std::cell::Cell<Option<(usize, bool)>> =
+        const { std::cell::Cell::new(None) };
+    static RAW_INSERT_GREW_ENTITY_TABLES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn record_raw_insert_clone_start(entities_len: usize, index_has_entity: bool) {
+    RAW_INSERT_CLONE_START.with(|slot| slot.set(Some((entities_len, index_has_entity))));
+}
+
+#[cfg(test)]
+fn record_raw_insert_entity_grow() {
+    RAW_INSERT_GREW_ENTITY_TABLES.with(|slot| slot.set(true));
+}
+
 impl Drop for RawInsertRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -544,6 +563,11 @@ impl Archetype {
         };
 
         for ty in column_types {
+            #[cfg(test)]
+            record_raw_insert_clone_start(
+                rollback.archetype.entities.len(),
+                rollback.archetype.entity_index.get(entity).is_some(),
+            );
             let src_ptr = components
                 .iter()
                 .find(|(type_id, _)| *type_id == ty)
@@ -577,6 +601,8 @@ impl Archetype {
 
         rollback.archetype.entity_index.insert(entity);
         rollback.archetype.entities.push(entity);
+        #[cfg(test)]
+        record_raw_insert_entity_grow();
         rollback.armed = false;
         Ok(())
     }
@@ -2548,15 +2574,28 @@ mod tests {
         }
     }
 
+    fn reset_raw_insert_order_trace() {
+        RAW_INSERT_CLONE_START.with(|slot| slot.set(None));
+        RAW_INSERT_GREW_ENTITY_TABLES.with(|slot| slot.set(false));
+    }
+
     #[test]
     fn add_entity_typed_raw_rolls_back_when_clone_panics() {
         PANIC_CLONE_ONCE.with(|flag| flag.set(true));
+        reset_raw_insert_order_trace();
         let mut archetype = health_and_panic_blob_archetype();
         let first = unsafe { Entity::from_raw(1) };
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             insert_health_and_panic(&mut archetype, first).expect("insert setup");
         }));
         assert!(panicked.is_err());
+        // Clone starts while entity tables are still unchanged. Growing those
+        // tables first would record len 1 here even if the guard later truncates.
+        assert_eq!(
+            RAW_INSERT_CLONE_START.with(|slot| slot.get()),
+            Some((0, false))
+        );
+        assert!(!RAW_INSERT_GREW_ENTITY_TABLES.with(|slot| slot.get()));
         assert_eq!(archetype.len(), 0);
         assert!(archetype.entities_vec().is_empty());
         assert_eq!(archetype.get::<Health>(first), None);
@@ -2569,7 +2608,13 @@ mod tests {
             .expect("PanicCloneOnce column");
         assert!(panics.is_empty());
 
+        reset_raw_insert_order_trace();
         insert_health_and_panic(&mut archetype, first).expect("insert after clone panic");
+        assert_eq!(
+            RAW_INSERT_CLONE_START.with(|slot| slot.get()),
+            Some((0, false))
+        );
+        assert!(RAW_INSERT_GREW_ENTITY_TABLES.with(|slot| slot.get()));
         assert_eq!(archetype.len(), 1);
         assert_eq!(archetype.get::<Health>(first), Some(&Health(1)));
     }
