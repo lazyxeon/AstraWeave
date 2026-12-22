@@ -108,7 +108,7 @@ There are several distinct flows through this layer. The first is the canonical 
 [Component access via Query/Query2/Query2Mut OR World::each_mut/get/insert]
     file: astraweave-ecs/src/system_param.rs (Query types)
     file: astraweave-ecs/src/lib.rs:259-312 (insert), 404-447 (get/get_mut),
-           509-532 (each_mut), 573-586 (each_changed)
+           509-551 (each_mut), 575-605 (each_changed)
     role: archetype-keyed component access; change-tick stamped on every mutation
     │
     │ structural changes via CommandBuffer (queued, flushed at safe point)
