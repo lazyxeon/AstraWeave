@@ -94,8 +94,11 @@ const READ_CHUNK: usize = 1024;
 /// after it. It is not a client timeout.
 const MOCK_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// Gap between NDJSON chunks in `serve_slow_chunks`. The shutdown receiver is
-/// polled for this long; a queued shutdown returns immediately.
+/// Gap between NDJSON chunks in `serve_slow_chunks`.
+///
+/// Sixty of these outlast the 2s idle timeout and still finish inside the 8s
+/// kill only when each wait is 50 ms. [`gap_elapsed`] is that wait. A shutdown
+/// already queued on the receiver returns without waiting.
 const CHUNK_GAP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `wait_until_socket_peek` applies this to each `peek`.
@@ -878,10 +881,141 @@ fn joined_output(
     }
 }
 
+fn shutdown_is_set(shutdown: &std::sync::mpsc::Receiver<()>) -> bool {
+    match shutdown.try_recv() {
+        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+    }
+}
+
+/// Wait `wait`, then return true. A shutdown that is already queued, or a
+/// dropped sender, returns false without waiting.
+///
+/// macOS runners coalesce a condvar `recv_timeout`. A 50 ms gap then wakes
+/// about 80 ms late, and sixty of those gaps pass the 8s kill in
+/// `slow_chunks_longer_than_the_timeout_are_kept` (`complete still running
+/// after 8s`). The macOS wait is a one-shot `EVFILT_TIMER` with
+/// `NOTE_CRITICAL`, which the kernel does not coalesce. Other platforms keep
+/// `recv_timeout`: that wake is already on time, and it still returns as soon
+/// as shutdown is signaled.
 fn gap_elapsed(shutdown: &std::sync::mpsc::Receiver<()>, wait: std::time::Duration) -> bool {
-    match shutdown.recv_timeout(wait) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+    if shutdown_is_set(shutdown) {
+        return false;
+    }
+    if wait.is_zero() {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    #[cfg(target_os = "macos")]
+    {
+        if !wait_critical(deadline) {
+            return spin_until(shutdown, deadline);
+        }
+        return !shutdown_is_set(shutdown);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match shutdown.recv_timeout(left) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+        }
+    }
+}
+
+/// Burn the rest of `deadline` when the critical timer cannot be armed.
+/// Shutdown still wins.
+#[cfg(target_os = "macos")]
+fn spin_until(shutdown: &std::sync::mpsc::Receiver<()>, deadline: std::time::Instant) -> bool {
+    loop {
+        if shutdown_is_set(shutdown) {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// Block until `deadline` on a critical kqueue timer.
+///
+/// `true` means the deadline has passed. `false` means the timer could not be
+/// armed; the caller spins the remainder instead of using a coalesced wait.
+/// The `kevent` timeout is twice the remaining gap. It is only a backstop so
+/// an event that never arms cannot block the thread. A healthy wait ends when
+/// the critical timer fires, which is earlier than that backstop.
+///
+/// `nevents` is 1, so a rejected changelist entry is copied into `ready` with
+/// `EV_ERROR` set and `kevent` returns 1. That is not a completed wait.
+/// `EINTR` leaves `kevent` with `-1` and is retried. Any other failure returns
+/// `false`.
+#[cfg(target_os = "macos")]
+fn wait_critical(deadline: std::time::Instant) -> bool {
+    struct OwnedKq(libc::c_int);
+    impl Drop for OwnedKq {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the descriptor `kqueue` returned, and
+            // `close` is the matching release for that descriptor.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
+    let raw = unsafe { libc::kqueue() };
+    if raw < 0 {
+        return false;
+    }
+    let kq = OwnedKq(raw);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let Ok(nanos) = libc::intptr_t::try_from(left.as_nanos()) else {
+            return false;
+        };
+        let change = libc::kevent {
+            ident: 1,
+            filter: libc::EVFILT_TIMER,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
+            data: nanos,
+            udata: std::ptr::null_mut(),
+        };
+        let mut ready = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let backup = left.saturating_add(left);
+        let timeout = libc::timespec {
+            tv_sec: libc::time_t::try_from(backup.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(backup.subsec_nanos()),
+        };
+        // SAFETY: `kq` is an open kqueue owned by this function. `change`,
+        // `ready`, and `timeout` are locals that outlive the call. `nchanges`
+        // and `nevents` are 1, matching those single-element buffers. A
+        // changelist error is reported in `ready` with `EV_ERROR`, not as -1.
+        let rc = unsafe { libc::kevent(kq.0, &change, 1, &mut ready, 1, &timeout) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if rc > 0 && (ready.flags & libc::EV_ERROR) != 0 {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
     }
 }
 
@@ -1618,9 +1752,9 @@ fn write_chunk(sock: &mut std::net::TcpStream, data: &str) {
 /// writing and leaves the socket open so the client must idle out.
 ///
 /// `TCP_NODELAY` keeps macOS delayed ACK from holding a flushed chunk. The gap
-/// is the shutdown wait: the mock leaves the loop when the test drops it,
-/// instead of sleeping out a fixed hang. The client keeps chunks whose gaps
-/// stay inside the idle window.
+/// is [`gap_elapsed`]: the mock leaves the loop when the test drops it, instead
+/// of sleeping out a fixed hang. The client keeps chunks whose gaps stay inside
+/// the idle window.
 fn serve_slow_chunks(count: usize, hang_after: Option<usize>) -> MockServer {
     let (flag, reads, joined, pins, park_tx, park_rx) = fresh_flags();
     let mut server = start_server(move |listener, shutdown| {
@@ -2906,6 +3040,41 @@ fn collect_queued_panics_when_the_peer_resets() {
     });
 }
 
+/// Wait until `want` is in `sock`'s receive buffer. `peek` does not consume
+/// the bytes, so [`queued_bytes`] still has to drain them.
+///
+/// `write_all` returns when the local stack accepts the bytes. On macOS the
+/// peer can still read an empty nonblocking queue. The wait is bounded at 2s.
+fn wait_until_queued(sock: &std::net::TcpStream, want: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut buf = vec![0u8; want.len()];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "peer bytes {want:?} were not queued within 2s"
+        );
+        sock.set_read_timeout(Some(left.min(PEEK_WAIT)))
+            .expect("peek timeout");
+        match sock.peek(&mut buf) {
+            Ok(n) if n >= want.len() => {
+                assert_eq!(&buf[..want.len()], want, "queued prefix");
+                return;
+            }
+            Ok(0) => panic!("peer closed before {want:?} was queued"),
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => panic!("peek failed: {err}"),
+        }
+    }
+}
+
 #[test]
 fn queued_bytes_returns_bytes_the_peer_already_wrote() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2915,6 +3084,7 @@ fn queued_bytes_returns_bytes_the_peer_already_wrote() {
     use std::io::Write;
     client.write_all(b"hello").expect("write");
     client.flush().expect("flush");
+    wait_until_queued(&server, b"hello");
     assert_eq!(queued_bytes(&mut server), b"hello");
     drop(client);
 }
@@ -3131,6 +3301,24 @@ fn gap_elapsed_follows_the_shutdown_channel() {
     assert!(!gap_elapsed(&rx, std::time::Duration::ZERO));
     drop(tx);
     assert!(!gap_elapsed(&rx, std::time::Duration::from_secs(30)));
+}
+
+#[test]
+fn chunk_gap_wakes_inside_the_kill_slack() {
+    // CHUNK_GAP is 50 ms. The lower bound is that gap. The upper bound is
+    // CHUNK_GAP + CHUNK_GAP, just under 100 ms. A coalesced macOS condvar
+    // wake of about 130 ms fails this upper bound. Sixty gaps are not part
+    // of this assertion. The 8s kill stays on
+    // `slow_chunks_longer_than_the_timeout_are_kept`.
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    assert!(gap_elapsed(&rx, CHUNK_GAP));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= CHUNK_GAP, "gap returned early ({elapsed:?})");
+    assert!(
+        elapsed < CHUNK_GAP + CHUNK_GAP,
+        "gap ran long ({elapsed:?})"
+    );
 }
 
 #[test]
