@@ -1,8 +1,9 @@
 # AstraWeave Miri UB Detection Workflow
 # Runs Miri on unsafe-heavy crates to detect undefined behavior.
 # Schedule: Weekly (Saturday 2 AM UTC)
-# Pull requests that touch BlobVec, SparseSet, or Archetype also run the
-# ECS hot-path job. The nightly channel is .github/rust-nightly-channel (#560).
+# Pull requests that touch BlobVec, SparseSet, Archetype, or system_param
+# also run the ECS hot-path job. The nightly channel is
+# .github/rust-nightly-channel (#560).
 #
 # Miri detects:
 # - Out-of-bounds memory access, use-after-free
@@ -32,6 +33,7 @@ on:
       - 'astraweave-ecs/src/blob_vec.rs'
       - 'astraweave-ecs/src/sparse_set.rs'
       - 'astraweave-ecs/src/archetype.rs'
+      - 'astraweave-ecs/src/system_param.rs'
       - '.github/workflows/miri.yml'
       - '.github/rust-nightly-channel'
       - '.github/actions/rust-nightly/**'
@@ -118,7 +120,7 @@ jobs:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
 
   miri-ecs-hotpath:
-    name: Miri - ECS blob_vec/sparse_set/archetype
+    name: Miri - ECS blob_vec/sparse_set/archetype/system_param
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -143,10 +145,10 @@ jobs:
       - name: Setup Miri
         run: cargo +$AW_NIGHTLY miri setup
 
-      - name: Run Miri on BlobVec, SparseSet, and Archetype
+      - name: Run Miri on BlobVec, SparseSet, Archetype, and system_param
         run: |
           cargo +$AW_NIGHTLY miri test -p astraweave-ecs --lib -- \
-            blob_vec:: sparse_set:: archetype:: --test-threads=1
+            blob_vec:: sparse_set:: archetype:: system_param:: --test-threads=1
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
 
@@ -308,7 +310,7 @@ jobs:
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-ecs --lib | ${{ needs.miri-ecs.result == 'success' && '✅ Pass' || needs.miri-ecs.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-ecs --tests | ${{ needs.miri-ecs-tests.result == 'success' && '✅ Pass' || needs.miri-ecs-tests.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| ecs blob_vec/sparse_set/archetype | ${{ needs.miri-ecs-hotpath.result == 'success' && '✅ Pass' || needs.miri-ecs-hotpath.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| ecs blob_vec/sparse_set/archetype/system_param | ${{ needs.miri-ecs-hotpath.result == 'success' && '✅ Pass' || needs.miri-ecs-hotpath.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-sdk --lib --tests | ${{ needs.miri-sdk.result == 'success' && '✅ Pass' || needs.miri-sdk.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-core | ${{ needs.miri-core.result == 'success' && '✅ Pass' || needs.miri-core.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-physics | non-blocking until #558 |" >> $GITHUB_STEP_SUMMARY

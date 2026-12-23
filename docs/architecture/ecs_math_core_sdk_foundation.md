@@ -8,8 +8,8 @@ domain: core
 lifecycle_status: active
 integration_status: wired
 owns: [astraweave-alloc, astraweave-core, astraweave-ecs, astraweave-math, astraweave-sdk]
-doc_version: "1.19"
-last_verified_commit: 8464bd9feeaf68ffed850091c0bea7b0eeaec074
+doc_version: "1.20"
+last_verified_commit: dbdc70c8925d97bdd86c3b6f6fe604248945b219
 ---
 
 # Architecture Trace: ECS Substrate + Math / Core / SDK Primitives
@@ -20,12 +20,14 @@ last_verified_commit: 8464bd9feeaf68ffed850091c0bea7b0eeaec074
 |---|---|
 | **System name** | ECS substrate + Math / Core / SDK primitives (foundation layer) |
 | **Primary crates** | `astraweave-ecs`, `astraweave-math`, `astraweave-core`, `astraweave-sdk` |
-| **Document version** | 1.19 |
-| **Last verified against commit** | `8464bd9feeaf68ffed850091c0bea7b0eeaec074` |
-| **Last verified date** | 2026-12-20 |
+| **Document version** | 1.20 |
+| **Last verified against commit** | `dbdc70c8925d97bdd86c3b6f6fe604248945b219` |
+| **Last verified date** | 2026-12-23 |
 | **Status** | Active foundation. `astraweave-ecs` and `astraweave-math` are canonical; `astraweave-core` contains a canonical schema **plus** a transitional legacy `World` that bridges to ECS; `astraweave-sdk` is a stable C ABI surface with a single in-tree consumer (`examples/sdk_c_harness`) and an otherwise out-of-tree audience. |
 | **Owner notes** | This trace covers four related-but-distinct foundation crates as one document, per Andrew's request. Note: the doc is a foundation **layer**, not a single tightly-coupled system. Per-crate roles are kept distinct throughout. Deep investigation pass 2026-05-10 resolved the `lib_new.rs` status, corrected the SDK-consumer claim (one in-tree example exists), added the loom-tests + `simd`-feature-no-op findings, and refined Invariant 8 against the actual JSON-serializer code paths.<br><br>**R-series M1 trace-honesty (2026-06-30) — per-crate verified verdicts (the group `active/wired` front-matter syncs to the primary crate `astraweave-core` only):** `astraweave-core`, `astraweave-ecs`, `astraweave-sdk` are **VERIFIED-PRODUCTION** (`sdk` via the R3 island-by-design FFI boundary carve-out). **`astraweave-math` is individually COMPILES-BUT-ORPHANED** — off the v1.0 critical path; its only workspace consumer is `examples/profiling_demo` (the "canonical" framing above is aspirational for `math`). `astraweave-alloc` is **WIRED-BUT-UNTESTED** (0 tests). |
 
+> **Revision notice — 2026-12-23 (v1.20).** `Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage is not registered; it does not silent-drop. Pull-request Miri also runs when `system_param.rs` changes, and the hot-path job includes `system_param::`. Checked at `dbdc70c8`.
+>
 > **Revision notice — 2026-12-20 (v1.19).** `Query2Mut::new` panics unless `A` and `B` are distinct types. Matching archetypes capture disjoint column pointers once; `Iterator::next` never reconstructs `&mut World` or `&mut Archetype`. Archetype and entity order stay the inverted-index / packed-entity order. `Query2Mut` still writes `A` without `stamp_change_tick`, matching the previous iterator. Checked at `8464bd9f`.
 >
 > **Revision notice — 2026-11-04 (v1.18).** Re-entry is defined only for an outer `clear_raw` reached through a raw pointer, with no `&mut BlobVec` live up the stack. On that path the outer call publishes `len == 0` before `drop_fn`, a nested `clear_raw` does not drop again, and on unwind the panic guard restores `len` to the not-yet-dropped tail so those slots are not freed twice. Re-entry through `swap_remove_raw` (`&mut self`) is undefined behavior, as is re-entry during `clear`, `Drop`, `drop_last`, or `swap_remove_raw_to`, each of which keeps a `&mut BlobVec` live across `drop_fn`. `drop_detached_tail` is not `#[inline(never)]`. `clear_raw_reenter_panic_restores_undropped_tail` (`astraweave-ecs/src/blob_vec.rs:1532`) is that outer path; deleting the restore at `blob_vec.rs:573` leaves `len == 0`. Checked at `634017802`.
@@ -87,7 +89,7 @@ There are several distinct flows through this layer. The first is the canonical 
     │ App::new()  ┐
     ▼             │  registers eight stages
 [astraweave_ecs::App]
-    file: astraweave-ecs/src/lib.rs:758-812
+    file: astraweave-ecs/src/lib.rs:826-868
     role: top-level driver: owns one ECS World + one Schedule
     │
     │ build_app(legacy_world, dt) inserts:
@@ -99,7 +101,7 @@ There are several distinct flows through this layer. The first is the canonical 
     ▼
 [Stage execution: deterministic single-threaded, registration order]
     file: astraweave-ecs/src/lib.rs:700-735 (Schedule::run)
-    stages (canonical, from App::new at astraweave-ecs/src/lib.rs:783-792):
+    stages (canonical, from App::new at astraweave-ecs/src/lib.rs:841-849):
         pre_simulation → perception → simulation → sync →
         ai_planning → physics → post_simulation → presentation
     │
@@ -153,11 +155,11 @@ There are several distinct flows through this layer. The first is the canonical 
 ### Stage-by-stage detail
 
 #### Stage 1: ECS App / Schedule construction
-**File:** `astraweave-ecs/src/lib.rs:758-812`
+**File:** `astraweave-ecs/src/lib.rs:826-868`
 **Role:** Construct an `App` with the canonical eight-stage schedule.
 **Inputs:** Caller calls `App::new()`.
 **Outputs:** `App { world: World, schedule: Schedule }` with stages registered in canonical order.
-**Notes:** Stage order is fixed by registration: `pre_simulation → perception → simulation → sync → ai_planning → physics → post_simulation → presentation` (`astraweave-ecs/src/lib.rs:783-792`). `Schedule::add_system` for an unregistered stage prints a debug-build warning and silently drops the system in release (`astraweave-ecs/src/lib.rs:708-725`) — this was added after the binary-inventory audit (see `docs/audits/parallel_schedule_binary_inventory_2026-04-18.md`).
+**Notes:** Stage order is fixed by registration: `pre_simulation → perception → simulation → sync → ai_planning → physics → post_simulation → presentation` (`astraweave-ecs/src/lib.rs:841-849`). `Schedule::add_system` for an unregistered stage returns `Err(UnknownStage)` in every profile and does not insert the system (`astraweave-ecs/src/lib.rs:719-725, 763-769`). The eight canonical stages were registered after the binary-inventory audit (see `docs/audits/parallel_schedule_binary_inventory_2026-04-18.md`).
 
 #### Stage 2: World storage and entity lifecycle
 **File:** `astraweave-ecs/src/lib.rs:106-685` (World), `astraweave-ecs/src/archetype.rs`, `astraweave-ecs/src/entity_allocator.rs`, `astraweave-ecs/src/blob_vec.rs`, `astraweave-ecs/src/sparse_set.rs`
@@ -238,7 +240,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **ECS World vs Legacy World**: These are different types in different crates. `astraweave_ecs::World` is the archetype substrate. `astraweave_core::World` is HashMap-based. They are linked only by the `build_app` bridge, which makes the legacy World available as an `astraweave_ecs::Resource` inside the ECS schedule. Code in the AI/director/example layers commonly takes a `&mut astraweave_ecs::World` and pulls the legacy `World` via `world.get_resource_mut::<astraweave_core::World>()`.
 - **ECS Entity vs Legacy Entity**: These are different types. ECS `Entity` has a generation; legacy `Entity` is a bare `u32`. Code that holds both must be specific about which it has. `EntityBridge::get` / `EntityBridge::get_legacy` are the only safe conversion points.
 - **`Component` vs `Resource`**: Both are blanket-implemented on `'static + Send + Sync` types — the same Rust type can be both a component (per-entity) and a resource (singleton) depending on how it is inserted into the World. The distinction is by API call, not by trait declaration.
-- **`Schedule::add_system` (debug-warns) vs `App::add_system` (delegates)**: Calling `add_system` with an unregistered stage name silently drops the registration in release builds (`astraweave-ecs/src/lib.rs:708-725`). The `pre_simulation`, `sync`, and `post_simulation` stages were added on 2026-04-18 to close out three known silent-drop sites — see `docs/audits/schedule_stage_fix_2026-04-18.md` referenced in `astraweave-ecs/src/lib.rs:771-782`.
+- **`Schedule::add_system` vs `App::add_system` (delegates)**: Calling `add_system` with an unregistered stage name returns `Err(UnknownStage)` in every profile and does not insert the system (`astraweave-ecs/src/lib.rs:763-769`). `App::add_system` returns the same error (`astraweave-ecs/src/lib.rs:856-858`). The `pre_simulation`, `sync`, and `post_simulation` stages were added on 2026-04-18 to close out three sites that previously silent-dropped — see `docs/audits/schedule_stage_fix_2026-04-18.md` referenced in `astraweave-ecs/src/lib.rs:828-831`.
 - **`fn(&mut World)` vs Bevy-style `IntoSystem`**: AstraWeave uses bare function pointers, not a system-builder DSL. Closures with captured state cannot be registered; state must live on `World` or `Resource`s. This is intentional (per the audits cited in §7) and constrains how Bevy-flavored patterns can be ported.
 - **`ParallelSchedule` (removed)**: Any reference to `ParallelSchedule`, `SystemAccess`, or `SystemDescriptor` in older docs is outdated as of 2026-04-18. The current scheduler is `Schedule` only (`astraweave-ecs/src/lib.rs:690-735`).
 
@@ -397,7 +399,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Trap**: Adding parallel scheduling to ECS systems.
   **What's actually true**: `ParallelSchedule` was removed on 2026-04-18. The current scheduler is deterministic single-threaded by design. Parallelism is delivered at the subsystem level (rayon, tokio, GPU compute). See `docs/audits/parallel_schedule_removal_2026-04-18.md` and the framing note in `astraweave-ecs/src/lib.rs:78-80`.
 - **Trap**: Registering a system on a stage name that isn't in the canonical eight-stage list.
-  **What's actually true**: `Schedule::add_system` for an unknown stage name prints a `[astraweave-ecs] Schedule::add_system: stage '…' is not registered` warning in debug builds and silently drops the registration in release builds (`astraweave-ecs/src/lib.rs:708-725`). Always go through `App::new()` for the canonical stages, or call `Schedule::with_stage` first for custom names.
+  **What's actually true**: `Schedule::add_system` for an unknown stage name returns `Err(UnknownStage)` in every profile and does not insert the system (`astraweave-ecs/src/lib.rs:719-725, 763-769`). Always go through `App::new()` for the canonical stages, call `Schedule::with_stage` first for custom names, or use `add_system_known_stage`.
 - **Trap**: Calling `World::register_component::<T>()` and expecting all archetypes to switch to BlobVec mode.
   **What's actually true**: Box mode and BlobVec mode coexist per-archetype. Registration enables the BlobVec path but does not migrate existing archetypes. New archetypes created after registration that contain the registered component will use the BlobVec column for that type; this is documented at `astraweave-ecs/src/lib.rs:108-119` and `astraweave-ecs/src/archetype.rs:45-93`.
 - **Trap**: Treating `WorldSnapshot` field names as flexible.
@@ -432,12 +434,12 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Consequences:** ECS tick is single-threaded by contract. Determinism guarantees hold across runs. The bit-for-bit state checksums at frame 100 for both opt-in consumers matched the sequential path (per `docs/audits/parallel_schedule_removal_2026-04-18.md` §1).
 
 ### Decision: Add `pre_simulation`, `sync`, and `post_simulation` stages
-- **Date:** 2026-04-18 (per the comment block at `astraweave-ecs/src/lib.rs:771-782`)
+- **Date:** 2026-04-18 (per the comment block at `astraweave-ecs/src/lib.rs:828-831`)
 - **Status:** Accepted (in active code)
-- **Context:** A binary-inventory audit (`docs/audits/parallel_schedule_binary_inventory_2026-04-18.md` §4, referenced in `astraweave-ecs/src/lib.rs:712-717`) surfaced that `Schedule::add_system` silently dropped systems registered to unknown stage names — including `pre_simulation`, `sync`, and `post_simulation`, which were defined as constants in `SystemStage` but not registered by `App::new()`.
-- **Decision:** Extend `App::new()` to register all eight canonical stages. The `sync` stage is placed between `simulation` and `ai_planning` so that ECS→legacy-World propagation (`sys_sync_to_legacy`) runs after component mutations and before AI planners read the legacy World (`astraweave-ecs/src/lib.rs:778-781`).
+- **Context:** A binary-inventory audit (`docs/audits/parallel_schedule_binary_inventory_2026-04-18.md` §4, referenced in `astraweave-ecs/src/lib.rs:828-831`) surfaced that `Schedule::add_system` silently dropped systems registered to unknown stage names — including `pre_simulation`, `sync`, and `post_simulation`, which were defined as constants in `SystemStage` but not registered by `App::new()`.
+- **Decision:** Extend `App::new()` to register all eight canonical stages. The `sync` stage is placed between `simulation` and `ai_planning` so that ECS→legacy-World propagation (`sys_sync_to_legacy`) runs after component mutations and before AI planners read the legacy World (`astraweave-ecs/src/lib.rs:835-838`).
 - **Alternatives considered:** [Reasoning not recovered beyond the inline comment]
-- **Consequences:** Eight stages total; `Schedule::add_system` now logs a debug-build warning for unknown stage names while keeping release-build behaviour for backward compatibility with optional custom stages.
+- **Consequences:** Eight stages total; `Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage name is not registered (`astraweave-ecs/src/lib.rs:763-769`).
 
 ### Decision: Bridge legacy `World` into ECS via `ecs_adapter::build_app`
 - **Date:** Date of original introduction not recovered. Subsequent fixes: `d00d398b8` corrected cooldown decay direction (increment vs decrement); `07648ab76` added mutation-killing tests for cooldown decay and sync.
@@ -496,7 +498,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | 8 | LLM-facing JSON keys produced from `WorldSnapshot` remain stable. Top-level keys (`t`, `player`, `me`, `enemies`, `pois`, `obstacles`, `objective`) are emitted 1:1 with Rust field names; sub-level keys are **translated** by some serializers (e.g. `prompts.rs:212` emits `"position"` for `snapshot.player.pos`; `prompts.rs:229` emits `"points_of_interest"` for `snapshot.pois`; `prompts.rs:213` emits `"health"` for `snapshot.player.hp`) and preserved by others (`compression.rs:152` emits `"pois"`; `prompt_template.rs:227-251` uses `pos`/`hp` directly in few-shot example strings) | Partially | Rust-side compilation enforces struct shape and catches access-site renames. Cross-LLM-prompt alignment between Rust fields, the three serializers (`astraweave-llm/src/prompts.rs:209-238`, `astraweave-llm/src/compression.rs:139-300`, `astraweave-llm/src/prompt_template.rs:227-251`), and the LLM training corpus is doc-only — no build script, lint, or test compares serializer output keys to schema field names. Kani proof in `astraweave-core/src/schema_kani.rs` covers `IVec2` numerical properties and `WorldSnapshot` helper correctness (`schema_kani.rs:1-60+`), not field-name stability |
 | 9 | All `unsafe` in this layer has a corresponding Kani proof or Miri test | Partially | Miri CI weekly (`miri.yml`, `docs/architecture/ARCHITECTURE_MAP.md:577`): `ecs` (120m), `core` (90m). Kani CI weekly (`kani.yml`): `ecs` (120m), `math` (60m), `sdk` (60m), `core` (90m). 1,059 tests, 0 UB per `CLAIMS_REGISTRY.md` (the dated `MIRI_VALIDATION_REPORT.md` records the earlier 977) |
 | 10 | C ABI entry points reject NULL handles and NULL string pointers without UB | Yes | `astraweave-sdk/src/lib.rs:177, 245, 265, 389-393` explicit null checks; `astraweave-sdk/src/lib_kani.rs` proves FFI safety properties |
-| 11 | `Schedule::add_system` for an unregistered stage name does not panic — it either logs (debug) or silently drops (release) | Yes (behavioural) | `astraweave-ecs/src/lib.rs:708-724`. This is the documented behavioural contract — silent-drop is intentional for optional custom stages, while debug-mode logging surfaces typos |
+| 11 | `Schedule::add_system` for an unregistered stage name returns `Err(UnknownStage)` in every profile and does not insert the system | Yes | `astraweave-ecs/src/lib.rs:719-725, 763-769`. Tests `test_add_system_with_unknown_stage_is_still_dropped` and `schedule_add_system_to_nonexistent_stage_is_noop` |
 | 12 | `Component` and `Resource` traits are blanket-implemented for `'static + Send + Sync` types — any such type can be both | Yes (compile-time) | `astraweave-ecs/src/lib.rs:85-90` |
 | 13 | SIMD math functions handle NaN/Inf input — `debug_assert!(a.is_finite())` in debug. `cross_simd` and `length_simd` fall through to scalar glam on non-x86_64. `normalize_simd` does not: the non-SSE2 arm returns zero when `len_sq < 1e-16` and otherwise divides by `sqrt`, so a NaN length propagates instead of becoming `Vec3::ZERO` | Yes (debug) | `astraweave-math/src/simd_vec.rs` normalize arm; `simd_quat.rs:33-34`. Release builds do not check finiteness |
 | 14 | Perception queries that feed a snapshot are ordered. `all_of_team`, `enemies_of`, and `entities` sort by entity id. Obstacle snapshots sort by `(x, y)`. The replay hash does not re-sort those lists | Yes | `world.rs` `sorted_entities` / `sorted_obstacles`; `perception.rs` `assemble_snapshot`. `astraweave-core/tests/perception_order.rs` builds two worlds and compares enemy ids, the first-enemy plan, and SHA-256 |
@@ -554,7 +556,7 @@ There are several distinct flows through this layer. The first is the canonical 
   - `astraweave-math/benches/`: `simd_benchmarks.rs`, `simd_mat_benchmarks.rs`, `simd_quat_benchmarks.rs`, `simd_movement.rs`
   - `astraweave-sdk/benches/`: `sdk_benchmarks.rs`, `sdk_adversarial.rs`
 - **Miri validation (UB detection):**
-  - CI workflow `.github/workflows/miri.yml`. Weekly jobs: `astraweave-ecs --lib`, `astraweave-ecs --tests`, `astraweave-sdk --lib --tests`, `astraweave-core --lib`, `astraweave-ai --lib`, and `astraweave-physics --lib`. Physics stays non-blocking until #558 (libm x86 `sqrtf`). A pull request that edits `blob_vec.rs`, `sparse_set.rs`, or `archetype.rs` runs Miri on those modules. The nightly channel is `.github/rust-nightly-channel` (#560). `events::tests::test_large_event_batch_maintains_order` uses 64 events under `cfg(miri)` and 10_000 otherwise (#571). Per `docs/architecture/ARCHITECTURE_MAP.md:577`: `ecs` (120m), `core` (90m). Per `docs/campaigns/doc-truth/CLAIMS_REGISTRY.md`: 1,059 tests across `ecs`, `math`, `core`, `sdk` with ZERO undefined behaviour (the dated `MIRI_VALIDATION_REPORT.md` records the earlier 977).
+  - CI workflow `.github/workflows/miri.yml`. Weekly jobs: `astraweave-ecs --lib`, `astraweave-ecs --tests`, `astraweave-sdk --lib --tests`, `astraweave-core --lib`, `astraweave-ai --lib`, and `astraweave-physics --lib`. Physics stays non-blocking until #558 (libm x86 `sqrtf`). A pull request that edits `blob_vec.rs`, `sparse_set.rs`, `archetype.rs`, or `system_param.rs` runs Miri on those modules. The nightly channel is `.github/rust-nightly-channel` (#560). `events::tests::test_large_event_batch_maintains_order` uses 64 events under `cfg(miri)` and 10_000 otherwise (#571). Per `docs/architecture/ARCHITECTURE_MAP.md:577`: `ecs` (120m), `core` (90m). Per `docs/campaigns/doc-truth/CLAIMS_REGISTRY.md`: 1,059 tests across `ecs`, `math`, `core`, `sdk` with ZERO undefined behaviour (the dated `MIRI_VALIDATION_REPORT.md` records the earlier 977).
 - **Kani formal verification:**
   - CI workflow `.github/workflows/kani.yml`, weekly. Per `docs/architecture/ARCHITECTURE_MAP.md:578`: `ecs` (120m), `math` (60m), `sdk` (60m), `core` (90m).
   - Proof files (per `docs/architecture/ARCHITECTURE_MAP.md:546-550`):
@@ -576,7 +578,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **`Component` vs `Resource` as blanket impls — is the lack of a distinguishing trait method intentional, or a deferred tightening?** [Decisional — design intent inquiry.] Factual state (verified 2026-05-10): both traits are blanket-implemented at `astraweave-ecs/src/lib.rs:85-90`, with identical bounds (`'static + Send + Sync`). The same definition appears in the orphan `astraweave-ecs/src/lib_new.rs:12-16`. No record found in `docs/` or git log of either (a) a stricter trait definition being deliberately rejected, or (b) a planned tightening. The distinction is enforced only by the API (call `insert` vs `insert_resource`), which Rust compiles successfully either way.
 - **Should the BlobVec and Box storage modes be unified?** [Decisional — "should" question.] Factual state (verified 2026-05-10): both still coexist per-archetype (`astraweave-ecs/src/archetype.rs:66-99`). Migration to BlobVec-only would require every component type used in the engine to implement `Clone` (BlobVec requirement at `astraweave-ecs/src/lib.rs:827`) and to be registered via `World::register_component::<T>()` before use. Workspace grep for `register_component::<` reveals which types are already on the BlobVec path. No active campaign was identified in `docs/current/` that targets unification.
 - **What is the SDK's intended audience, and what is its versioning/stability commitment?** [Decisional remainder only — factual portion resolved.] Factual state (verified 2026-05-10): the SDK has exactly one in-tree consumer (`examples/sdk_c_harness`, which exercises `aw_version` / `aw_version_string` via `#[link]` + `extern "C"` per `examples/sdk_c_harness/src/main.rs:4-8`). The crate type at `astraweave-sdk/Cargo.toml:19` is `rlib, cdylib, staticlib` — supporting both Rust-link and C/C++/etc. static or dynamic linking. cbindgen 0.29 is a dev-dependency with explicit `package.metadata.cbindgen` config at `astraweave-sdk/Cargo.toml:33-36` for C header generation. SDK version is `0.4.0` (`astraweave-sdk/Cargo.toml:3`) — distinct from ecs/math/core at `0.1.0` and from the engine root version. The decisional remainder: whether to commit to a stability tier for the FFI surface, and what versioning policy applies.
-- **`Schedule::add_system` silent-drop behaviour in release builds — is this the final disposition?** [Decisional — "final disposition" inquiry.] Factual state (verified 2026-05-10): the inline comment at `astraweave-ecs/src/lib.rs:712-724` describes this as a backward-compatibility concession for call sites that register to optional custom stages. Debug builds emit a single `eprintln!` warning per unknown-stage registration (`lib.rs:718-723`). No alternative disposition (e.g. hard panic, soft `Result` return, or registry of declared-optional stages) was found documented in the codebase, audit docs (including `docs/audits/parallel_schedule_binary_inventory_2026-04-18.md` §4 that originally surfaced the issue), or commit messages.
+- **`Schedule::add_system` returning `Err(UnknownStage)` — is this the final disposition?** [Decisional — "final disposition" inquiry.] Factual state (verified 2026-12-23): `Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage is not registered (`astraweave-ecs/src/lib.rs:763-769`). The rustdoc on `UnknownStage` says release and debug both return this, and the system is not inserted (`astraweave-ecs/src/lib.rs:719-721`). `add_system_known_stage` registers the stage first (`astraweave-ecs/src/lib.rs:777-781`). The earlier release silent-drop is no longer the behaviour.
 - **Multiple `WorldSnapshot` JSON serializers with different key conventions — should the LLM-facing JSON format be normalized to a single canonical encoder?** [Decisional — surfaced by 2026-05-10 deep investigation pass.] Factual state: three serializers emit JSON for LLM consumption: `astraweave-llm/src/prompts.rs:209-238` (translates Rust names: `pos`→`position`, `hp`→`health`, `pois`→`points_of_interest`); `astraweave-llm/src/compression.rs:139-300` (mostly preserves Rust names: emits `"pois"`, `"morale"`, `"cooldowns"`, `"ammo"`); `astraweave-llm/src/prompt_template.rs:227-251` (uses Rust names like `"pos"`, `"hp"`, `"k"` in static few-shot example strings the LLM is trained against). The three encoders are not cross-checked against each other or against the schema. Any LLM that has been trained against one encoder's outputs is implicitly bound to that encoder's keys. The decisional remainder: whether to consolidate to a single canonical encoder, accept the multiple-encoder state, or split the question into a Schema Stability vs Prompt Format ADR.
 
 ---
@@ -587,6 +589,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Version | Date | Change |
 |---|---|---|
+| 1.20 | 2026-12-23 | `Schedule::add_system` returns `Err(UnknownStage)` in every profile. Pull-request Miri covers `system_param.rs` / `system_param::`. Stamp names parent `dbdc70c8`. |
 | 1.19 | 2026-12-20 | `Query2Mut::new` panics unless `A` and `B` are distinct. Matching archetypes capture disjoint column pointers once. `Query2Mut` writes `A` without `stamp_change_tick`. Stamp names parent `8464bd9f`. |
 | 1.18 | 2026-11-04 | Re-entry is defined only for outer `clear_raw` through a raw pointer; re-entry through `swap_remove_raw`, `clear`, `Drop`, `drop_last`, or `swap_remove_raw_to` is undefined behavior. Panic guard restores the not-yet-dropped tail only on the outer path (invariant 19). Stamp names `634017802`. |
 | 1.17 | 2026-10-29 | `drop_fn` must not re-enter this `BlobVec`. `drop_last` returns when `len` is already 0 (invariant 19). |
@@ -605,7 +608,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 **Update this doc when:**
 - A new module is added to any of the four crates, or an existing module's role changes
-- The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:783-792`) changes
+- The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:841-849`) changes
 - The `WorldSnapshot`, `CompanionState`, `PlayerState`, `EnemyState`, `Poi`, `PlanIntent`, or `ActionStep` schema changes — especially field names (LLM-prompt impact)
 - The dual `World`/`Entity` situation changes (e.g. legacy World retirement, EntityBridge replacement)
 - The `unsafe` surface in `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `system_param.rs`, `command_buffer.rs`, `component_meta.rs` changes
@@ -629,7 +632,7 @@ There are several distinct flows through this layer. The first is the canonical 
 2. **ECS is single-threaded by design.** Do not add a parallel scheduler; the removal of `ParallelSchedule` is documented at `docs/audits/parallel_schedule_removal_2026-04-18.md`. Parallelism lives in subsystems (rayon, tokio, GPU compute), not in the ECS schedule.
 3. **`WorldSnapshot` field names are load-bearing in LLM prompts.** Renaming `me`, `enemies`, `pois`, `obstacles`, `objective`, `me.pos`, `me.ammo`, `me.cooldowns`, etc. requires a coordinated LLM-prompt update — even after Rust compiles, the LLM has been trained against existing names.
 4. **All `unsafe` in this layer must round-trip through Miri and Kani.** Don't ship new `unsafe` to `astraweave-ecs`, `astraweave-math`, `astraweave-core`, or `astraweave-sdk` without a Kani proof or a Miri-validated test and a `// SAFETY:` comment documenting the invariant.
-5. **Stage names matter.** Registering a system on a stage name not in `App::new()`'s canonical eight will silently drop the registration in release builds.
+5. **Stage names matter.** Registering a system on a stage name not in `App::new()`'s canonical eight returns `Err(UnknownStage)` and does not insert the system.
 6. **Stale entity handles are silent.** They do not panic — they return `None` or no-op. Code reasoning about entity liveness should call `World::is_alive` first if a stale handle could be meaningful.
 7. **Math primitives are stateless and `glam`-compatible.** Take `glam::Vec3`/`Mat4`/`Quat` in, give them back. The SSE2 path uses `#[target_feature]` gating. `cross_simd` and `length_simd` fall through to glam on non-x86_64. `normalize_simd` uses the SSE2 near-zero guard on that path instead.
 8. **The SDK has one in-tree consumer and an otherwise out-of-tree audience.** `examples/sdk_c_harness` exercises the FFI surface via `#[link]` + `extern "C"` (`examples/sdk_c_harness/src/main.rs:4-8`) and statically links the SDK. Beyond that example, no engine crate `use`s `astraweave-sdk` — so most C ABI changes affect out-of-tree embedders plus the one harness example.
@@ -653,7 +656,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Mistake**: Passing an `astraweave_core::Entity` (u32) where an `astraweave_ecs::Entity` is required (or vice versa).
   **Why wrong**: They are distinct types with different memory layouts. The compiler will catch the mismatch; the fix is `EntityBridge::get` / `EntityBridge::get_legacy`, not casting.
 - **Mistake**: Adding a system on a stage name that isn't in `App::new()`'s canonical list, expecting it to run.
-  **Why wrong**: Release builds silently drop unknown-stage registrations. Either use a canonical stage or extend `App::new()`.
+  **Why wrong**: `add_system` returns `Err(UnknownStage)` and does not insert the system. Check the `Result`, use a canonical stage, or call `add_system_known_stage`.
 - **Mistake**: Renaming a `WorldSnapshot` field as a refactor.
   **Why wrong**: LLM prompts reference the field name by string; renaming breaks Rust **and** AI behaviour in two separate places.
 - **Mistake**: Adding `unsafe` to ECS storage code without updating the corresponding Kani proof.

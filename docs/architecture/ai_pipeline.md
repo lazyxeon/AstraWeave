@@ -560,7 +560,7 @@ This section enumerates the load-bearing files. Per-file enumeration of all 112 
 - **Trap**: Renaming a `WorldSnapshot` field as a refactor.
   **What's actually true**: LLM prompts at `astraweave-llm/src/prompts.rs:209+` and `compression.rs:139+` and few-shot examples at `prompt_template.rs:227-251` reference the field names (translated, but the translation function uses Rust field accessors). The LLM has been trained against the output JSON keys. Renaming requires coordinated Rust + serializer + prompt audit. See `docs/architecture/ecs_math_core_sdk_foundation.md` Invariant 8 for the canonical discussion.
 - **Trap**: Registering an AI system on a stage name other than `"ai_planning"` and expecting it to run.
-  **What's actually true**: Per `docs/architecture/ecs_math_core_sdk_foundation.md` §6 Trap on stage-name silent-drop: `Schedule::add_system` for an unknown stage name silently drops the registration in release builds. Use `"ai_planning"` (the canonical stage) or extend `App::new()`.
+  **What's actually true**: Per `docs/architecture/ecs_math_core_sdk_foundation.md` §6 Trap on unknown stage names: `Schedule::add_system` for an unknown stage name returns `Err(UnknownStage)` in every profile and does not insert the system. Use `"ai_planning"` (the canonical stage) or extend `App::new()`.
 - **Trap**: Treating the Arbiter as thread-safe.
   **What's actually true**: `AIArbiter` is **not `Send`/`Sync`** (`ai_arbiter.rs:194-195`). Sharing across threads requires external synchronization or per-thread instances.
 - **Trap**: Setting `LLM_CACHE_SIM_THRESH` to a value <1.0 to "improve cache hit rate".
