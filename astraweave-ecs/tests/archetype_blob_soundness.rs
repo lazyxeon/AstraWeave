@@ -10,7 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use astraweave_ecs::archetype::{ArchetypeBlobError, ArchetypeSignature, ArchetypeStorage};
 use astraweave_ecs::component_meta::ComponentMeta;
-use astraweave_ecs::World;
+use astraweave_ecs::{Entity, World};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Health(i32);
@@ -692,4 +692,118 @@ fn public_raw_insert_rolls_back_when_clone_panics() {
         archetype.get::<PublicRollbackHealth>(second),
         Some(&PublicRollbackHealth(1))
     );
+}
+
+fn boxed_health(value: i32) -> HashMap<TypeId, Box<dyn std::any::Any + Send + Sync>> {
+    let mut components = HashMap::new();
+    components.insert(
+        TypeId::of::<Health>(),
+        Box::new(Health(value)) as Box<dyn std::any::Any + Send + Sync>,
+    );
+    components
+}
+
+fn insert_blob_health(
+    archetype: &mut astraweave_ecs::archetype::Archetype,
+    entity: Entity,
+    health: Health,
+    tick: u32,
+) {
+    unsafe {
+        archetype
+            .add_entity_typed_raw_with_tick(
+                entity,
+                &[(
+                    TypeId::of::<Health>(),
+                    &health as *const Health as *const u8,
+                )],
+                tick,
+            )
+            .expect("blob insert with tick");
+    }
+}
+
+#[test]
+fn public_remove_entity_keeps_survivor_box_get_aligned() {
+    let mut world = World::new();
+    let first = world.spawn();
+    let second = world.spawn();
+    let third = world.spawn();
+
+    let mut storage = ArchetypeStorage::new();
+    let id = storage.get_or_create_archetype(ArchetypeSignature::new(vec![TypeId::of::<Health>()]));
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    archetype.add_entity_with_tick(first, boxed_health(1), 10);
+    archetype.add_entity_with_tick(second, boxed_health(2), 20);
+    archetype.add_entity_with_tick(third, boxed_health(3), 30);
+
+    assert_eq!(archetype.remove_entity(first), Some(0));
+    assert_eq!(archetype.len(), 2);
+    assert_eq!(archetype.get::<Health>(first), None);
+    assert_eq!(archetype.get::<Health>(second), Some(&Health(2)));
+    assert_eq!(archetype.get::<Health>(third), Some(&Health(3)));
+}
+
+#[test]
+fn public_remove_entity_keeps_survivor_change_tick_aligned() {
+    let mut world = World::new();
+    let first = world.spawn();
+    let second = world.spawn();
+    let third = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    insert_blob_health(archetype, first, Health(1), 10);
+    insert_blob_health(archetype, second, Health(2), 20);
+    insert_blob_health(archetype, third, Health(3), 30);
+
+    assert_eq!(archetype.remove_entity(first), Some(0));
+    assert_eq!(archetype.get_change_tick::<Health>(first), None);
+    assert_eq!(archetype.get_change_tick::<Health>(second), Some(20));
+    assert_eq!(archetype.get_change_tick::<Health>(third), Some(30));
+}
+
+#[test]
+fn public_remove_entity_components_keeps_survivor_change_tick_aligned() {
+    let mut world = World::new();
+    let first = world.spawn();
+    let second = world.spawn();
+    let third = world.spawn();
+
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    insert_blob_health(archetype, first, Health(1), 10);
+    insert_blob_health(archetype, second, Health(2), 20);
+    insert_blob_health(archetype, third, Health(3), 30);
+
+    let removed = archetype.remove_entity_components(first);
+    assert!(removed.is_empty());
+    assert_eq!(archetype.get_change_tick::<Health>(first), None);
+    assert_eq!(archetype.get_change_tick::<Health>(second), Some(20));
+    assert_eq!(archetype.get_change_tick::<Health>(third), Some(30));
 }
