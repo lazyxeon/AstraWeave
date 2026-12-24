@@ -1051,6 +1051,11 @@ impl PhysicsWorld {
         self.async_scheduler.as_ref().map(|s| s.get_last_profile())
     }
 
+    /// Id the next inserted body will receive. Ids start at 1 and are not reused.
+    pub const fn next_body_id(&self) -> BodyId {
+        self.next_body_id
+    }
+
     fn alloc_id(&mut self) -> BodyId {
         let id = self.next_body_id;
         self.next_body_id += 1;

@@ -10,8 +10,12 @@ use glam::Vec3;
 /// Mixed into [`aw_save::sim_save_id`] for this demo. Not a random uuid.
 pub const ARAVATH_SAVE_SEED: u64 = 0xA2A7_5A7E;
 
+use crate::combat::MAX_ENEMIES;
 use crate::ground::VoxelEdit;
 use crate::motor::MotorMode;
+
+/// Latest sim tick [`aw_save::sim_timestamp`] stores: `9999-12-31 23:59:59 UTC`.
+pub const MAX_CHECKPOINT_TICK: u64 = 253_402_300_799;
 
 /// One enemy the checkpoint can put back into the fight.
 #[derive(Clone, Debug)]
@@ -283,6 +287,14 @@ pub fn load_checkpoint(root: &Path) -> Result<Checkpoint> {
         Some(text) => decode_enemies(text)?,
         None => Vec::new(),
     };
+    if tick > MAX_CHECKPOINT_TICK {
+        bail!("tick is out of range");
+    }
+    if let Some(index) = lock {
+        if index >= enemies.len() {
+            bail!("lock is out of range");
+        }
+    }
     Ok(Checkpoint {
         edits,
         demolition,
@@ -409,7 +421,13 @@ fn decode_enemies(text: &str) -> Result<Vec<SavedEnemy>> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let mut enemies = Vec::new();
+    // Count rows before the enemy vector exists. A longer list is an error.
+    let count = text.split(';').count();
+    if count > MAX_ENEMIES {
+        bail!("enemy count is above {MAX_ENEMIES}");
+    }
+    let mut enemies = Vec::with_capacity(count);
+    let mut bodies = [0u64; MAX_ENEMIES];
     for row in text.split(';') {
         let mut parts = row.split(',');
         let body = parts
@@ -417,6 +435,13 @@ fn decode_enemies(text: &str) -> Result<Vec<SavedEnemy>> {
             .context("enemy body")?
             .parse()
             .context("enemy body")?;
+        if body == 0 {
+            bail!("enemy body is out of range");
+        }
+        if bodies[..enemies.len()].contains(&body) {
+            bail!("enemy body is duplicated");
+        }
+        bodies[enemies.len()] = body;
         let health = finite_limited(parts.next().context("health")?, "health", 10_000.0)?;
         let stagger = finite_limited(parts.next().context("stagger")?, "stagger", 10_000.0)?;
         let windup = finite_limited(parts.next().context("windup")?, "windup", 10_000.0)?;
@@ -679,6 +704,96 @@ mod tests {
         let mut legacy = bundle.meta.clone();
         legacy.remove("ground");
         require_saved_ground(&legacy).unwrap();
+    }
+
+    fn load_err(root: &std::path::Path) -> String {
+        match load_checkpoint(root) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("load returned a checkpoint"),
+        }
+    }
+
+    fn one_enemy(body: u64) -> SavedEnemy {
+        SavedEnemy {
+            body,
+            health: 1.0,
+            stagger: 0.0,
+            windup: 0.0,
+            attack_cooldown: 0.0,
+            attack_time: 0.0,
+            swinging: false,
+            hit_landed: false,
+            closing: false,
+            position: Vec3::ZERO,
+        }
+    }
+
+    #[test]
+    fn decode_enemies_stops_at_the_fight_size() {
+        let kept: Vec<_> = (1..=MAX_ENEMIES as u64).map(one_enemy).collect();
+        let decoded = decode_enemies(&encode_enemies(&kept)).unwrap();
+        assert_eq!(decoded.len(), MAX_ENEMIES);
+        assert_eq!(decoded[0].body, 1);
+        assert_eq!(decoded[MAX_ENEMIES - 1].body, MAX_ENEMIES as u64);
+
+        let extra: Vec<_> = (1..=MAX_ENEMIES as u64 + 1).map(one_enemy).collect();
+        let err = decode_enemies(&encode_enemies(&extra)).unwrap_err();
+        assert!(err.to_string().contains("enemy count"), "{err}");
+
+        let err = decode_enemies(&encode_enemies(&[one_enemy(4), one_enemy(4)])).unwrap_err();
+        assert!(err.to_string().contains("duplicated"), "{err}");
+        let err = decode_enemies(&encode_enemies(&[one_enemy(0)])).unwrap_err();
+        assert!(err.to_string().contains("range"), "{err}");
+    }
+
+    fn save_in_new_dir(checkpoint: &Checkpoint) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        save_checkpoint(dir.path(), checkpoint).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_rejects_an_out_of_range_tick_and_lock() {
+        let mut checkpoint = Checkpoint::basic(Vec3::new(1.0, 2.0, 3.0), 0.0, 1.0, 1.0);
+        checkpoint.tick = MAX_CHECKPOINT_TICK;
+        let dir = save_in_new_dir(&checkpoint);
+        let loaded = load_checkpoint(dir.path()).unwrap();
+        assert_eq!(loaded.tick, MAX_CHECKPOINT_TICK);
+        assert_eq!(gameplay_hash(&loaded), gameplay_hash(&checkpoint));
+        assert_eq!(
+            aw_save::sim_timestamp(MAX_CHECKPOINT_TICK).unix_timestamp(),
+            MAX_CHECKPOINT_TICK as i64
+        );
+
+        checkpoint.tick = MAX_CHECKPOINT_TICK + 1;
+        let dir = save_in_new_dir(&checkpoint);
+        let err = load_err(dir.path());
+        assert!(err.contains("tick"), "{err}");
+
+        checkpoint.tick = u64::MAX;
+        let dir = save_in_new_dir(&checkpoint);
+        let err = load_err(dir.path());
+        assert!(err.contains("tick"), "{err}");
+        assert_ne!(
+            aw_save::sim_timestamp(MAX_CHECKPOINT_TICK + 1).unix_timestamp(),
+            (MAX_CHECKPOINT_TICK + 1) as i64
+        );
+
+        checkpoint.tick = 4;
+        checkpoint.enemies = vec![one_enemy(1)];
+        checkpoint.lock = Some(0);
+        let dir = save_in_new_dir(&checkpoint);
+        assert_eq!(load_checkpoint(dir.path()).unwrap().lock, Some(0));
+
+        checkpoint.lock = Some(1);
+        let dir = save_in_new_dir(&checkpoint);
+        let err = load_err(dir.path());
+        assert!(err.contains("lock"), "{err}");
+
+        checkpoint.lock = Some(usize::MAX);
+        let dir = save_in_new_dir(&checkpoint);
+        let err = load_err(dir.path());
+        assert!(err.contains("lock"), "{err}");
     }
 }
 

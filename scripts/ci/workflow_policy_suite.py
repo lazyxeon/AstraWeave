@@ -5268,7 +5268,6 @@ class WorkflowPolicyTest(unittest.TestCase):
             "sanitizers.yml",
             "coverage.yml",
             "codeql-analysis.yml",
-            "toolchain-management.yml",
             "integration-tests.yml",
             "sdk-ci.yml",
             "pbr-pipeline-ci.yml",
@@ -9097,6 +9096,20 @@ jobs:
         workflow_policy_cases.WorkflowPolicyTest(
             "test_ui_trace_names_release_build"
         ).test_ui_trace_names_release_build()
+
+    def test_composite_actions_pin_third_party_shas(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_composite_actions_pin_third_party_shas"
+        ).test_composite_actions_pin_third_party_shas()
+
+    def test_toolchain_disables_microsoft_apt_source(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_toolchain_disables_microsoft_apt_source"
+        ).test_toolchain_disables_microsoft_apt_source()
 
 if __name__ == "__main__":
     unittest.main()

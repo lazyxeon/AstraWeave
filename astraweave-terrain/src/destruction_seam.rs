@@ -186,9 +186,7 @@ impl SeamSlot {
                 CommandKind::Brush(brush) if brush_touches(brush, coord) => {
                     apply_one(&mut self.occ, brush);
                 }
-                CommandKind::Weave(weave)
-                    if chunk_of(weave.origin[0], weave.origin[2]) == coord =>
-                {
+                CommandKind::Weave(weave) if weave_touches(weave, coord) => {
                     apply_weave(&mut self.occ, weave);
                 }
                 _ => {}
@@ -245,46 +243,33 @@ pub(crate) fn chunk_of(x: i32, z: i32) -> (i32, i32) {
 pub(crate) fn command_touches(cmd: &DestructionCommand, chunk: (i32, i32)) -> bool {
     match cmd.kind {
         CommandKind::Brush(brush) => brush_touches(brush, chunk),
-        CommandKind::Weave(weave) => chunk_of(weave.origin[0], weave.origin[2]) == chunk,
+        CommandKind::Weave(weave) => weave_touches(weave, chunk),
         _ => false,
     }
 }
 
 fn brush_touches(brush: Brush, chunk: (i32, i32)) -> bool {
-    let mut touched = [(0i32, 0i32); 8];
+    let mut touched = [(0i32, 0i32); 4];
     let count = touched_chunks(brush, &mut touched);
     touched[..count].contains(&chunk)
 }
 
 fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
-    let reach = i32::from(brush.radius)
-        .max(i32::from(brush.half_extents[0]))
-        .max(i32::from(brush.half_extents[2]));
-    let min_x = brush.origin[0] - reach;
-    let max_x = brush.origin[0] + reach;
-    let min_z = brush.origin[2] - reach;
-    let max_z = brush.origin[2] + reach;
-    let mut count = 0usize;
-    let mut x = min_x;
-    while x <= max_x {
-        let mut z = min_z;
-        while z <= max_z {
-            push_unique(out, &mut count, chunk_of(x, z));
-            z += CHUNK_EXTENT;
-        }
-        push_unique(out, &mut count, chunk_of(x, max_z));
-        x += CHUNK_EXTENT;
-    }
-    push_unique(out, &mut count, chunk_of(max_x, max_z));
-    count
+    astraweave_destruction::terrain::touched_chunks(brush, out)
 }
 
-fn push_unique(out: &mut [(i32, i32)], count: &mut usize, chunk: (i32, i32)) {
-    if out[..*count].contains(&chunk) || *count >= out.len() {
-        return;
-    }
-    out[*count] = chunk;
-    *count += 1;
+fn weave_touches(weave: Weave, chunk: (i32, i32)) -> bool {
+    brush_touches(
+        Brush {
+            shape: BrushShape::Sphere,
+            op: BrushOp::Subtract,
+            origin: weave.origin,
+            radius: weave.radius,
+            half_extents: [0, 0, 0],
+            strength: 1,
+        },
+        chunk,
+    )
 }
 
 fn apply_one(occ: &mut Occupancy, brush: Brush) {
@@ -429,5 +414,40 @@ pub fn column_step_brush(x: i32, y: i32, z: i32, subtract: bool) -> Brush {
         radius: 0,
         half_extents: [0, 0, 0],
         strength: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brush(shape: BrushShape, origin: [i32; 3], radius: u16, half: [u16; 3]) -> Brush {
+        Brush {
+            shape,
+            op: BrushOp::Subtract,
+            origin,
+            radius,
+            half_extents: half,
+            strength: 1,
+        }
+    }
+
+    #[test]
+    fn seam_chunks_match_the_destruction_footprint() {
+        let brushes = [
+            brush(BrushShape::Sphere, [31, 2, 31], 7, [1, 1, 1]),
+            brush(BrushShape::Box, [0, 0, 20], 1, [1, 1, 20]),
+            brush(BrushShape::Box, [0, 0, 0], 1, [100, 1, 1]),
+            brush(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 16]),
+            brush(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 15]),
+            brush(BrushShape::Box, [i32::MAX - 10, 0, 0], 1, [1, 1, 100]),
+        ];
+        for sample in brushes {
+            let mut seam = [(0i32, 0i32); 8];
+            let mut shared = [(0i32, 0i32); 8];
+            let seam_len = touched_chunks(sample, &mut seam);
+            let shared_len = astraweave_destruction::terrain::touched_chunks(sample, &mut shared);
+            assert_eq!(&seam[..seam_len], &shared[..shared_len]);
+        }
     }
 }
