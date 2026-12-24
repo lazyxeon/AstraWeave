@@ -581,6 +581,54 @@ mod tests {
     }
 
     #[test]
+    fn ring_replay_lowers_the_corner_cell() {
+        let mut stream = ColumnStream::new();
+        let _ = stream.around(0, 0, 1);
+        let corner = stream.surface_y(33, 25);
+        let center = stream.surface_y(31, 31);
+        stream
+            .append_brush(Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [31, 2, 31],
+                radius: 7,
+                half_extents: [1, 1, 1],
+                strength: 7,
+            })
+            .unwrap();
+        assert!(stream.dag_ready((1, 0)));
+        assert!(stream.surface_y(33, 25) < corner);
+        assert!(stream.surface_y(31, 31) < center);
+    }
+
+    #[test]
+    fn append_brush_rejects_a_box_past_the_origin_bound() {
+        let mut stream = ColumnStream::new();
+        let err = stream
+            .append_brush(Brush {
+                shape: BrushShape::Box,
+                op: BrushOp::Subtract,
+                origin: [i32::MAX - 10, 0, 0],
+                radius: 1,
+                half_extents: [1, 1, 100],
+                strength: 1,
+            })
+            .unwrap_err();
+        assert_eq!(err, CommandError::BrushTooLarge);
+        let err = stream
+            .append_brush(Brush {
+                shape: BrushShape::Box,
+                op: BrushOp::Subtract,
+                origin: [0, 0, i32::MAX - 1],
+                radius: 1,
+                half_extents: [1, 1, 2],
+                strength: 1,
+            })
+            .unwrap_err();
+        assert_eq!(err, CommandError::BrushTooLarge);
+    }
+
+    #[test]
     fn rebuild_budget_leaves_later_chunks_dirty_for_the_next_tick() {
         let mut stream = ColumnStream::new();
         let _ = stream.around(0, 0, 1);

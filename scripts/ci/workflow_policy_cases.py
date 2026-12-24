@@ -93,6 +93,9 @@ EXPECTED_SCCACHE_ACTION_STEPS = 10
 # sccache is a violation. The stats line is the one command the workflows run.
 _PINNED_REPO = "mozilla-actions/sccache-action"
 _PINNED_REF = "v0.0.11"
+# v0.0.11 is an annotated tag. uses: needs the commit, not the tag object.
+_PINNED_SCCACHE_SHA = "fc920bf0ec8de6ee65d409111f7ec508035751ba"
+_PINNED_REFS = frozenset({_PINNED_REF, _PINNED_SCCACHE_SHA})
 _FOLLOW_MAX = 2
 _SCRIPT_STEPS = 32
 BENIGN_ENV_NAMES = {
@@ -742,7 +745,7 @@ def _check_uses(
     if repo == _PINNED_REPO:
         if sites is not None:
             sites.append(f"{path}: {where}")
-        if ref != _PINNED_REF:
+        if ref not in _PINNED_REFS:
             _note(violations, path, where, "unpinned sccache action")
         else:
             violations.extend(_pin_problems(step, path, where))
@@ -2959,7 +2962,6 @@ class WorkflowPolicyTest(unittest.TestCase):
             "sanitizers.yml",
             "coverage.yml",
             "codeql-analysis.yml",
-            "toolchain-management.yml",
             "integration-tests.yml",
             "sdk-ci.yml",
             "pbr-pipeline-ci.yml",
@@ -3341,7 +3343,7 @@ class WorkflowPolicyTest(unittest.TestCase):
     def _guard_tool_path(self, root: Path, lsb_release: str | None) -> str:
         bindir = root / "bin"
         bindir.mkdir()
-        for name in ("sed", "mktemp", "cp", "rm", "dirname", "chmod"):
+        for name in ("sed", "mktemp", "cp", "rm", "dirname", "chmod", "bash"):
             source = shutil.which(name)
             self.assertIsNotNone(source, name)
             os.symlink(source, bindir / name)
@@ -3376,6 +3378,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIsNotNone(bash)
         env = os.environ.copy()
         env["PATH"] = self._guard_tool_path(root, lsb_release)
+        empty_apt = root / "empty-apt"
+        empty_apt.mkdir()
+        env["APT_ROOT"] = str(empty_apt)
+        env["AW_DISABLE_MICROSOFT_APT_SCRIPT"] = str(
+            ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        )
         env["UBUNTU_SOURCES_PATH"] = str(sources)
         env["UBUNTU_KEYRING_PATH"] = str(keyring_path)
         if os_release is None:
@@ -3505,6 +3513,1052 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertIn("not [a-z0-9-]+", failed.stderr)
                 self.assertEqual((root / label / "ubuntu.sources").read_text(encoding="utf-8"), "")
                 self.assertNotIn("::warning::", failed.stdout)
+
+    def _install_fake_sudo(self, root: Path, sudo_body: str) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        bindir = root / "bin"
+        bindir.mkdir(exist_ok=True)
+        sudo = bindir / "sudo"
+        sudo.write_text(sudo_body, encoding="utf-8")
+        sudo.chmod(0o755)
+        return bindir
+
+    def _run_disable_microsoft_apt(
+        self,
+        root: Path,
+        *,
+        sudo_body: str,
+    ) -> subprocess.CompletedProcess[str]:
+        bindir = self._install_fake_sudo(root, sudo_body)
+        script = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        env["APT_ROOT"] = str(root / "apt")
+        return subprocess.run(
+            [bash, str(script)],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def _run_disable_microsoft_apt_as_nobody(
+        self,
+        root: Path,
+        *,
+        sudo_body: str,
+    ) -> subprocess.CompletedProcess[str]:
+        # Root's access(W_OK) ignores mode 0444, so a chmod cannot force the
+        # sudo branch for every caller. Drop to nobody, which cannot write a
+        # 0755 directory owned by the caller. The launcher is an absolute
+        # path so the fake sudo on PATH is the one the script invokes.
+        bindir = self._install_fake_sudo(root, sudo_body)
+        apt = root / "apt"
+        for path in (root, apt, apt / "sources.list.d", bindir):
+            if path.is_dir():
+                path.chmod(path.stat().st_mode | 0o005)
+        source = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        # A mode 0750 ancestor of the checkout is not searchable by nobody
+        # (Gate job 151272607602, bash exit 126). Copy into a fresh directory
+        # nobody can traverse. Do not chmod the checkout or the home directory.
+        with tempfile.TemporaryDirectory(prefix="aw-apt-nobody-") as raw_copy:
+            copy_dir = Path(raw_copy)
+            copy_dir.chmod(0o755)
+            script = copy_dir / source.name
+            shutil.copyfile(source, script)
+            script.chmod(0o755)
+            self.assertEqual(copy_dir.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(script.stat().st_mode & 0o777, 0o755)
+            self.assertNotEqual(script.resolve(), source.resolve())
+            path = os.pathsep.join((str(bindir), "/usr/bin", "/bin"))
+            env_cmd = [
+                "/usr/bin/env",
+                f"APT_ROOT={apt}",
+                f"PATH={path}",
+                bash,
+                str(script),
+            ]
+            if os.geteuid() == 0:
+                launcher = ["/usr/sbin/runuser", "-u", "nobody", "--", *env_cmd]
+            else:
+                launcher = ["/usr/bin/sudo", "-n", "-u", "nobody", "--", *env_cmd]
+            result = subprocess.run(
+                launcher,
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        self.assertFalse(copy_dir.exists())
+        return result
+
+    def _yaml_get(self, node: yaml.Node, key: str) -> yaml.Node | None:
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        for item_key, item_value in node.value:
+            if isinstance(item_key, yaml.ScalarNode) and item_key.value == key:
+                return item_value
+        return None
+
+    def _yaml_step_maps(self, steps: yaml.Node | None) -> list[yaml.MappingNode]:
+        if not isinstance(steps, yaml.SequenceNode):
+            return []
+        return [step for step in steps.value if isinstance(step, yaml.MappingNode)]
+
+    def _iter_step_maps(self, text: str) -> list[yaml.MappingNode]:
+        """Composite `runs.steps` and workflow `jobs.*.steps`, in order."""
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+        if not isinstance(root, yaml.MappingNode):
+            return []
+        found: list[yaml.MappingNode] = []
+        runs = self._yaml_get(root, "runs")
+        if isinstance(runs, yaml.MappingNode):
+            found.extend(self._yaml_step_maps(self._yaml_get(runs, "steps")))
+        jobs = self._yaml_get(root, "jobs")
+        if isinstance(jobs, yaml.MappingNode):
+            for _name, job in jobs.value:
+                if isinstance(job, yaml.MappingNode):
+                    found.extend(self._yaml_step_maps(self._yaml_get(job, "steps")))
+        return found
+
+    def _step_uses_nodes(self, text: str) -> list[yaml.Node]:
+        nodes: list[yaml.Node] = []
+        for step in self._iter_step_maps(text):
+            uses = self._yaml_get(step, "uses")
+            if uses is not None:
+                nodes.append(uses)
+        return nodes
+
+    def _parsed_step_uses(self, text: str) -> list[str]:
+        """Parsed step `uses` scalars. A comment is not a step."""
+        values: list[str] = []
+        for node in self._step_uses_nodes(text):
+            if isinstance(node, yaml.ScalarNode):
+                values.append(node.value.strip())
+        return values
+
+    def _uses_version_comment(self, line: str, value: str) -> bool:
+        """The text after `value` is one ASCII version comment.
+
+        After one closing quote, when the scalar is quoted, the rest of
+        the line is one space, `#`, one space, then `v<int>`,
+        `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`.
+        Each `<int>` and the date are ASCII digits `[0-9]`. Only trailing
+        whitespace may follow.
+        """
+        idx = line.find(value)
+        if idx < 0:
+            return False
+        after = line[idx + len(value) :]
+        if after[:1] in {"'", '"'}:
+            after = after[1:]
+        return (
+            re.fullmatch(
+                r" # (?:v[0-9]+(?:\.[0-9]+){0,2}|master [0-9]{4}-[0-9]{2}-[0-9]{2})\s*",
+                after,
+            )
+            is not None
+        )
+
+    def _uses_value_is_alias(
+        self, lines: list[str], key: yaml.ScalarNode, node: yaml.Node
+    ) -> bool:
+        """The `uses` value is a YAML alias `*name`.
+
+        PyYAML reuses the anchored node, so its start mark precedes this
+        key's end mark. That covers `*name` on the key's line, on a later
+        line, and after an explicit key. A value written after the key
+        starts at or after the key's end mark.
+        """
+        if (node.start_mark.line, node.start_mark.column) < (
+            key.end_mark.line,
+            key.end_mark.column,
+        ):
+            return True
+        line_no = key.end_mark.line
+        if line_no != key.start_mark.line or not (0 <= line_no < len(lines)):
+            return False
+        rest = lines[line_no][key.end_mark.column :].lstrip()
+        if rest.startswith(":"):
+            rest = rest[1:].lstrip()
+        return rest.startswith("*")
+
+    def _action_name(self, value: str) -> str:
+        """`owner/repo[/path]` or a local path. The SHA is not part of the name."""
+        if value.startswith(("docker://", "./", "../")) or "@" not in value:
+            return value
+        return value.rsplit("@", 1)[0]
+
+    def _step_action_names(self, text: str) -> list[str]:
+        return [self._action_name(value) for value in self._parsed_step_uses(text)]
+
+    def _mapping_uses_pairs(
+        self, node: yaml.Node
+    ) -> list[tuple[yaml.ScalarNode, yaml.Node]]:
+        if not isinstance(node, yaml.MappingNode):
+            return []
+        pairs: list[tuple[yaml.ScalarNode, yaml.Node]] = []
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.value == "uses":
+                pairs.append((key, value))
+        return pairs
+
+    def _all_uses_pairs(self, text: str) -> list[tuple[yaml.ScalarNode, yaml.Node]]:
+        """Step `uses` and job-level `jobs.*.uses`, in document order."""
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+        if not isinstance(root, yaml.MappingNode):
+            return []
+        found: list[tuple[yaml.ScalarNode, yaml.Node]] = []
+        runs = self._yaml_get(root, "runs")
+        if isinstance(runs, yaml.MappingNode):
+            for step in self._yaml_step_maps(self._yaml_get(runs, "steps")):
+                found.extend(self._mapping_uses_pairs(step))
+        jobs = self._yaml_get(root, "jobs")
+        if isinstance(jobs, yaml.MappingNode):
+            for _name, job in jobs.value:
+                if not isinstance(job, yaml.MappingNode):
+                    continue
+                found.extend(self._mapping_uses_pairs(job))
+                for step in self._yaml_step_maps(self._yaml_get(job, "steps")):
+                    found.extend(self._mapping_uses_pairs(step))
+        return found
+
+    def _uses_source_has_version_comment(
+        self, lines: list[str], node: yaml.ScalarNode, value: str
+    ) -> bool:
+        start = node.start_mark.line
+        end = max(node.end_mark.line, start)
+        for index in range(start, end + 1):
+            if 0 <= index < len(lines) and self._uses_version_comment(lines[index], value):
+                return True
+        return False
+
+    def _unpinned_third_party_uses(self, text: str) -> list[str]:
+        """Third-party `uses` values that are not a full pin.
+
+        Walks composite `runs.steps`, workflow `jobs.*.steps`, and
+        job-level `jobs.*.uses`. A local `./` or `../` path is exempt
+        only when it contains no `@`. `docker://` passes only as
+        `docker://...@sha256:` plus 64 ASCII lowercase hex digits. Any
+        other third-party value passes only with exactly one `@`, then
+        40 ASCII lowercase hex digits. The text before that `@` contains
+        `/`. Immediately after
+        that value, and after its closing quote when the scalar is quoted,
+        the line is one space, `#`, one space, then `v<int>`,
+        `v<int>.<int>`, `v<int>.<int>.<int>`, or `master YYYY-MM-DD`.
+        Each `<int>` and the date are ASCII digits `[0-9]`. Only trailing
+        whitespace may follow.
+
+        A block scalar (`|` or `>`, including a chomping indicator or an
+        indent digit) is a finding. Its comment is not read. A YAML alias
+        `*name` is a finding, including one visit, a later line, a blank
+        line, an explicit key, or a job-level `uses`. A job-level `uses`
+        that fails these rules is a finding. A `uses` string that appears
+        only in a comment is not a `uses`.
+        """
+        lines = text.splitlines()
+        findings: list[str] = []
+        seen: set[int] = set()
+        for key, node in self._all_uses_pairs(text):
+            shown = node.value.strip() if isinstance(node, yaml.ScalarNode) else ""
+            if self._uses_value_is_alias(lines, key, node) or id(node) in seen:
+                findings.append(f"alias: {shown}")
+                seen.add(id(node))
+                continue
+            seen.add(id(node))
+            if not isinstance(node, yaml.ScalarNode) or node.style in {"|", ">"}:
+                findings.append(
+                    shown or f"uses is not a plain scalar line {node.start_mark.line + 1}"
+                )
+                continue
+            value = node.value.strip()
+            if value.startswith(("./", "../")) and "@" not in value:
+                continue
+            if value.startswith("docker://"):
+                pinned = (
+                    re.fullmatch(r"docker://\S+@sha256:[0-9a-f]{64}", value) is not None
+                )
+            elif value.count("@") != 1:
+                pinned = False
+            else:
+                action, ref = value.split("@", 1)
+                pinned = (
+                    "/" in action
+                    and len(ref) == 40
+                    and all(ch in "0123456789abcdef" for ch in ref)
+                )
+            if not pinned or not self._uses_source_has_version_comment(lines, node, value):
+                findings.append(value)
+        return findings
+
+    def test_composite_actions_pin_third_party_shas(self) -> None:
+        dtolnay = "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"
+        sccache = "mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba"
+        pins = {
+            "rust-nightly": (
+                ROOT / ".github" / "actions" / "rust-nightly" / "action.yml",
+                ["dtolnay/rust-toolchain"],
+            ),
+            "rust-ci-setup": (
+                ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml",
+                [
+                    "dtolnay/rust-toolchain",
+                    "mozilla-actions/sccache-action",
+                    "Swatinem/rust-cache",
+                    "taiki-e/install-action",
+                ],
+            ),
+        }
+        texts: dict[str, str] = {}
+        for name, (path, required) in pins.items():
+            text = path.read_text(encoding="utf-8")
+            texts[name] = text
+            self.assertEqual(self._step_action_names(text), required, name)
+            self.assertEqual(self._unpinned_third_party_uses(text), [], name)
+        workflow_text = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self._step_action_names(workflow_text),
+            [
+                "actions/checkout",
+                "./.github/actions/rust-nightly",
+                "dtolnay/rust-toolchain",
+                "mozilla-actions/sccache-action",
+                "Swatinem/rust-cache",
+                "actions/checkout",
+                "dtolnay/rust-toolchain",
+                "Swatinem/rust-cache",
+                "actions/checkout",
+                "dtolnay/rust-toolchain",
+                "mozilla-actions/sccache-action",
+                "Swatinem/rust-cache",
+                "actions/upload-artifact",
+                "actions/checkout",
+                "actions/upload-artifact",
+            ],
+        )
+        self.assertEqual(self._unpinned_third_party_uses(workflow_text), [])
+        setup = texts["rust-ci-setup"]
+        self.assertIn('version: "v0.19.0"', setup)
+        nextest = setup.split("name: Install cargo-nextest", 1)[1]
+        self.assertIn("tool: nextest", nextest)
+        self.assertNotIn("@nextest", nextest.split("#", 1)[0])
+
+        sha = "ab" * 20
+        digest = "cd" * 32
+
+        def expect_fail(extra: str, needle: str) -> None:
+            found = self._unpinned_third_party_uses(setup + extra)
+            self.assertTrue(found, extra)
+            self.assertTrue(any(needle in item for item in found), (extra, found))
+
+        def expect_clean(extra: str) -> None:
+            self.assertEqual(self._unpinned_third_party_uses(setup + extra), [], extra)
+
+        expect_fail("\n    - uses: some/other-action@v1\n", "some/other-action@v1")
+        expect_fail('\n    - uses: "some/other-action@main"\n', "some/other-action@main")
+        expect_fail("\n    - uses: 'some/other-action@v2'\n", "some/other-action@v2")
+        expect_fail(
+            "\n    - name: decoy\n      uses: some/other-action@v1\n",
+            "some/other-action@v1",
+        )
+        expect_fail(
+            "\n    - { name: Evil, uses: some/other-action@v1 }\n",
+            "some/other-action@v1",
+        )
+        expect_fail(
+            '\n    - {"uses": "some/other-action@v1"}\n',
+            "some/other-action@v1",
+        )
+        expect_fail(
+            "\n    - uses: >-\n        some/other-action@v1\n",
+            "some/other-action@v1",
+        )
+        expect_fail(
+            "\n    - uses: |\n        some/other-action@v1\n",
+            "some/other-action@v1",
+        )
+        expect_fail("\n    - uses : some/other-action@v1\n", "some/other-action@v1")
+        expect_fail('\n    - "uses": some/other-action@v1\n', "some/other-action@v1")
+        expect_fail("\n    - 'uses': some/other-action@v1\n", "some/other-action@v1")
+        expect_fail(f"\n    - uses: example/action@{sha}#v1\n", f"example/action@{sha}#v1")
+        expect_fail(f"\n    - uses: example/action@{sha} #\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # nope\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha}\n", f"example/action@{sha}")
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # nope # v1.2.3\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # TODO verify pin # master 2026-12-10\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f'\n    - uses: "example/action@{sha}" # unverified # v1.2.3\n',
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} #x # v1.2.3\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # master  2026-12-10\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v1.2.3 extra\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(f"\n    - uses: example/action@{sha} # v\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # v7.\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # v7.x\n", f"example/action@{sha}")
+        expect_fail(f"\n    - uses: example/action@{sha} # 7.0.1\n", f"example/action@{sha}")
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v1.2.3.4\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: >- # example/action@{sha} # v1.2.3\n"
+            f"        example/action@{sha}\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: | # example/action@{sha} # v1.2.3\n"
+            f"        example/action@{sha}\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: |2-\n        example/action@{sha}\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v\u0667\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v\uff17\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha} # v\uff12.\uff19.\uff13\n",
+            f"example/action@{sha}",
+        )
+        expect_fail(
+            "\n    - name: &zzq example/action@" + sha + " # v1.2.3\n"
+            "      uses: *zzq\n",
+            "alias:",
+        )
+        alias_anchor = "\n    - name: &zzq example/action@" + sha + " # v1.2.3\n"
+        expect_fail(alias_anchor + "      uses:\n        *zzq\n", "alias:")
+        expect_fail(alias_anchor + "      uses:\n\n        *zzq\n", "alias:")
+        expect_fail(alias_anchor + "      uses: # c\n        *zzq\n", "alias:")
+        expect_fail(alias_anchor + "      ? uses\n      : *zzq\n", "alias:")
+        expect_fail(alias_anchor + '      "uses":\n        *zzq\n', "alias:")
+        expect_fail(alias_anchor + "      uses :\n        *zzq\n", "alias:")
+        expect_fail(
+            "\n    - uses: docker://ghcr.io/example/img:latest\n",
+            "docker://ghcr.io/example/img:latest",
+        )
+        expect_fail("\n    - uses: docker://foo:1\n", "docker://foo:1")
+        expect_fail(
+            "\n    - uses: docker://foo:1 # v1.2.3\n",
+            "docker://foo:1",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{digest}\n",
+            f"docker://ghcr.io/example/img@sha256:{digest}",
+        )
+        short_sha = sha[:-1]
+        long_sha = sha + "a"
+        expect_fail(
+            f"\n    - uses: example/action@{short_sha} # v1.2.3\n",
+            f"example/action@{short_sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{long_sha} # v1.2.3\n",
+            f"example/action@{long_sha}",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@{sha.upper()} # v1.2.3\n",
+            f"example/action@{sha.upper()}",
+        )
+        short_digest = digest[:-1]
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{short_digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha256:{short_digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{digest.upper()} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha256:{digest.upper()}",
+        )
+        long_digest = digest + "e"
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{long_digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha256:{long_digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@sha512:{digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@sha512:{digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://ghcr.io/example/img@SHA256:{digest} # v1.2.3\n",
+            f"docker://ghcr.io/example/img@SHA256:{digest}",
+        )
+        expect_fail(
+            f"\n    - uses: docker://@sha256:{digest} # v1.2.3\n",
+            f"docker://@sha256:{digest}",
+        )
+        expect_fail(
+            f"\n    - uses: name@{sha} # v1.2.3\n",
+            f"name@{sha}",
+        )
+        expect_fail(
+            "\n    - uses: some/other-action # v1.2.3\n",
+            "some/other-action",
+        )
+        expect_fail(
+            "\n    - uses: .hidden/action@v1 # v1\n",
+            ".hidden/action@v1",
+        )
+        expect_fail(
+            "\n    - uses: .hidden/action # v1\n",
+            ".hidden/action",
+        )
+        expect_clean("\n    - uses: ../.github/actions/local-helper\n")
+        expect_fail(
+            "\n    - uses: ../owner/repo@v1 # v1\n",
+            "../owner/repo@v1",
+        )
+        expect_fail(
+            "\n    - uses: ./owner/repo@v1 # v1\n",
+            "./owner/repo@v1",
+        )
+        expect_fail(
+            f"\n    - uses: example/action@v1@{sha} # v1.2.3\n",
+            f"example/action@v1@{sha}",
+        )
+        expect_fail(
+            "\n    - ? uses\n      : some/other-action@v1\n",
+            "some/other-action@v1",
+        )
+        expect_fail(
+            "\n    - uses: !!str some/other-action@v1\n",
+            "some/other-action@v1",
+        )
+        expect_fail(
+            "\n    - uses: &u example/action@" + sha + " # v1.2.3\n"
+            "    - uses: *u\n",
+            "alias:",
+        )
+        expect_clean(f"\n    - uses: example/action@{sha} # v1.2.3\n")
+        expect_clean(f"\n    - uses: example/action@{sha} # v1\n")
+        expect_clean(f"\n    - uses: example/action@{sha} # v7\n")
+        expect_clean(f"\n    - uses: example/action@{sha} # v4.2\n")
+        expect_clean(
+            f'\n    - uses: "example/action@{sha}" # master 2026-12-10\n'
+        )
+        expect_clean(
+            f"\n    - uses: docker://ghcr.io/example/img@sha256:{digest} # v1.2.3\n"
+        )
+        expect_clean("\n    # - uses: some/other-action@v1\n")
+        expect_clean("\n    - uses: ./.github/actions/rust-nightly\n")
+        expect_clean(f"\n    - uses:\n        example/action@{sha} # v1.2.3\n")
+        sccache_pin = (
+            "mozilla-actions/sccache-action@"
+            "fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11"
+        )
+        self.assertEqual(setup.count(sccache_pin), 1)
+        swapped = setup.replace(
+            sccache_pin,
+            f"mozilla-actions/sccache-action@{sha} # v1.2.3",
+            1,
+        )
+        self.assertEqual(self._step_action_names(swapped), self._step_action_names(setup))
+        self.assertEqual(self._unpinned_third_party_uses(swapped), [])
+        pinned_job = (
+            "jobs:\n  called:\n    uses: example/org/.github/workflows/called.yml@"
+            f"{sha} # v1.2.3\n"
+        )
+        self.assertEqual(self._unpinned_third_party_uses(pinned_job), [])
+        local_job = "jobs:\n  called:\n    uses: ./.github/workflows/called.yml\n"
+        self.assertEqual(self._unpinned_third_party_uses(local_job), [])
+        job_alias = (
+            "jobs:\n  called:\n    name: &zzq example/org/.github/workflows/called.yml@"
+            f"{sha} # v1.2.3\n    uses:\n      *zzq\n"
+        )
+        self.assertTrue(
+            any("alias:" in item for item in self._unpinned_third_party_uses(job_alias))
+        )
+        evil_job = "jobs:\n  evil:\n    uses: some/org/.github/workflows/evil.yml@main\n"
+        self.assertTrue(
+            any(
+                "evil.yml@main" in item
+                for item in self._unpinned_third_party_uses(evil_job)
+            )
+        )
+        workflow = (
+            "jobs:\n  build:\n    steps:\n      - name: bad\n"
+            "        uses: some/other-action@v1\n"
+        )
+        self.assertTrue(
+            any(
+                "some/other-action@v1" in item
+                for item in self._unpinned_third_party_uses(workflow)
+            )
+        )
+        live = (
+            "      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 "
+            "# master 2026-12-10"
+        )
+        nightly = texts["rust-nightly"]
+        self.assertEqual(nightly.count(live), 1)
+        spliced = nightly.replace(
+            live,
+            "      # " + live.strip() + "\n      uses: >-\n        dtolnay/rust-toolchain@master",
+            1,
+        )
+        self.assertNotIn(dtolnay, self._parsed_step_uses(spliced))
+        self.assertIn("dtolnay/rust-toolchain@master", self._parsed_step_uses(spliced))
+        self.assertTrue(self._unpinned_third_party_uses(spliced))
+        sccache_line = (
+            "      uses: mozilla-actions/sccache-action@"
+            "fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11"
+        )
+        self.assertEqual(setup.count(sccache_line), 1)
+        bumped = setup.replace(
+            sccache_line,
+            sccache_line.replace("# v0.0.11", "# unreviewed bump # v0.0.11"),
+            1,
+        )
+        self.assertIn(sccache, self._parsed_step_uses(bumped))
+        self.assertIn(sccache, self._unpinned_third_party_uses(bumped))
+
+    def test_toolchain_disables_microsoft_apt_source(self) -> None:
+        workflow = (WORKFLOWS / "toolchain-management.yml").read_text(encoding="utf-8")
+        script_path = ROOT / "scripts" / "ci" / "disable-microsoft-apt-source.sh"
+        script = script_path.read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn('apt_root="${APT_ROOT:-/etc/apt}"', script)
+        self.assertIn("sudo grep -vE", script)
+        self.assertIn("^[[:space:]]*(#|$)", script)
+        self.assertIn(
+            r"mirror\+file:|ports\.ubuntu\.com|archive\.ubuntu\.com|security\.ubuntu\.com|ubuntu-archive-keyring",
+            script,
+        )
+        self.assertIn("grep -qiF", script)
+        self.assertIn("grep -qiE", script)
+        self.assertIn("apt-mirrors.txt", script)
+        self.assertIn("sudo mv", script)
+        action = (
+            ROOT / ".github" / "actions" / "rust-ci-setup" / "action.yml"
+        ).read_text(encoding="utf-8")
+        linux = action.split("name: Install system dependencies (Linux)", 1)[1]
+        linux = linux.split("name: Install system dependencies (macOS)", 1)[0]
+        self.assertIn(
+            'disable_script="${AW_DISABLE_MICROSOFT_APT_SCRIPT:-scripts/ci/disable-microsoft-apt-source.sh}"',
+            linux,
+        )
+        linux_code = [
+            line.split("#", 1)[0].strip()
+            for line in linux.splitlines()
+            if line.split("#", 1)[0].strip()
+        ]
+        update_at = linux_code.index("sudo apt-get update -q")
+        self.assertEqual(linux_code[update_at - 1], 'bash "$disable_script"')
+        for line in linux.splitlines():
+            code = line.split("#", 1)[0]
+            if "apt-get" in code and "update" in code:
+                self.assertEqual(code.strip(), "sudo apt-get update -q")
+                self.assertNotIn("||", code)
+        for line in script.splitlines():
+            code = line.split("#", 1)[0]
+            self.assertNotIn("apt-get", code)
+            self.assertNotIn("|| true", code)
+        call = "bash scripts/ci/disable-microsoft-apt-source.sh"
+        validation, rest = workflow.split("\n  msrv-check:", 1)
+        msrv, rest = rest.split("\n  performance-benchmarking:", 1)
+        perf, report = rest.split("\n  toolchain-report:", 1)
+        for name, text in (
+            ("toolchain-validation", validation),
+            ("msrv-check", msrv),
+            ("performance-benchmarking", perf),
+        ):
+            self.assertEqual(text.count(call), 1, name)
+            lines = text.splitlines()
+            idx = next(i for i, line in enumerate(lines) if line.strip() == call)
+            self.assertEqual(lines[idx + 1].strip(), "sudo apt-get update", name)
+        self.assertNotIn(call, report)
+        for line in workflow.splitlines():
+            if "apt-get" in line and "update" in line:
+                self.assertEqual(line.strip(), "sudo apt-get update")
+                self.assertNotIn("||", line)
+
+        # d77020bf hardcodes toolchain 1.89.0 and has no toolchain input.
+        # d915a31d (dtolnay master, 2026-12-10) declares toolchain and sets
+        # toolchain: ${{ inputs.toolchain }}.
+        pin = (
+            "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 "
+            "# master 2026-12-10"
+        )
+        self.assertEqual(workflow.count(pin), 3)
+        self.assertNotIn("d77020bf130f2e8c39c025bf9c4c3a445fe2b9fa", workflow)
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertIn("pull_request:\n    paths:", workflow)
+        loaded = yaml.safe_load(workflow)
+        self.assertIsInstance(loaded, dict)
+        trigger = loaded.get(True, loaded.get("on"))
+        self.assertIsInstance(trigger, dict)
+        pull_request = trigger.get("pull_request")
+        self.assertIsInstance(pull_request, dict)
+        self.assertEqual(
+            pull_request.get("paths"),
+            [
+                ".github/workflows/toolchain-management.yml",
+                "scripts/ci/disable-microsoft-apt-source.sh",
+                ".github/actions/rust-ci-setup/**",
+                ".github/actions/rust-nightly/**",
+                ".github/rust-nightly-channel",
+            ],
+        )
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertEqual(workflow.count("persist-credentials: false"), 4)
+        self.assertIn("SCCACHE_GHA_RW_MODE=READ_ONLY", workflow)
+        self.assertIn(
+            '[ "$GITHUB_EVENT_NAME" != "pull_request" ]',
+            workflow,
+        )
+        self.assertEqual(workflow.count('echo "AW_RUSTC_VERSION=$(rustc --version)"'), 3)
+        for title, end in (
+            ("name: Check workspace compatibility", "name: macOS runners"),
+            ("name: Run minimal test suite\n", "name: Report GPU skips"),
+            ("name: Run clippy with toolchain", "name: Test nightly features"),
+        ):
+            block = workflow.split(title, 1)[1].split(end, 1)[0]
+            self.assertIn("shell: bash", block, title)
+            self.assertIn('echo "AW_EXCLUDED_PACKAGES=$EXCLUDED_PACKAGES"', block, title)
+
+        # rust-toolchain.toml overrides rustup's default. Each toolchain job
+        # sets RUSTUP_TOOLCHAIN so the row's compiler is the one that runs.
+        resolved = (
+            "github.event.inputs.toolchain_version != '' && "
+            "github.event.inputs.toolchain_version || matrix.toolchain"
+        )
+        self.assertEqual(validation.count(resolved), 2)
+        self.assertIn("\n    env:\n      RUSTUP_TOOLCHAIN: ${{ " + resolved + " }}", validation)
+        self.assertIn('echo "RUSTUP_TOOLCHAIN=$AW_NIGHTLY" >> "$GITHUB_ENV"', validation)
+        self.assertIn('echo "RUSTUP_TOOLCHAIN=$MSRV" >> "$GITHUB_ENV"', msrv)
+        self.assertIn("RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}", perf)
+        self.assertIn("github.event_name == 'pull_request'", perf)
+        upload = perf.split("name: Upload performance results", 1)[1].split("uses:", 1)[0]
+        self.assertIn("github.event_name != 'pull_request'", upload)
+        self.assertNotIn("secrets.", perf)
+        dispatch = workflow.split("toolchain_version:", 1)[1].split("test_mode:", 1)[0]
+        self.assertIn("default: ''", dispatch)
+        self.assertNotIn("default: 'stable'", dispatch)
+        self.assertNotIn('- "1.88.0"', workflow)
+        self.assertNotIn('toolchain: "1.88.0"', workflow)
+        jobs = workflow.split("\njobs:", 1)[1]
+        self.assertNotIn("1.88.0", jobs)
+        self.assertNotIn("five toolchains", workflow)
+        self.assertNotIn("Five matrix toolchains", workflow)
+
+        # -D warnings stays on the 1.89.0 rows. Newer rows change only the
+        # clippy flag. Check, test, and clippy have no continue-on-error.
+        clippy = workflow.split("name: Run clippy with toolchain", 1)[1].split(
+            "name: Test nightly features", 1
+        )[0]
+        self.assertIn(
+            "CLIPPY_LINT_FLAG: ${{ matrix.toolchain == '1.89.0' && '-D' || '-W' }}",
+            clippy,
+        )
+        self.assertIn(
+            'cargo clippy --locked --workspace $EXCLUDED_PACKAGES -- "$CLIPPY_LINT_FLAG" warnings',
+            clippy,
+        )
+        self.assertNotIn("continue-on-error:", clippy)
+        self.assertNotIn("-- -D warnings", clippy)
+        for title, end in (
+            ("name: Check workspace compatibility", "name: macOS runners"),
+            ("name: Run minimal test suite (Linux)", "name: Run minimal test suite\n"),
+            ("name: Run minimal test suite\n", "name: Report GPU skips"),
+        ):
+            block = workflow.split(title, 1)[1].split(end, 1)[0]
+            self.assertNotIn("continue-on-error:", block, title)
+            self.assertIn("cargo ", block, title)
+        continue_keys = [
+            line.split("#", 1)[0].strip()
+            for line in validation.splitlines()
+            if line.split("#", 1)[0].strip().startswith("continue-on-error:")
+        ]
+        self.assertEqual(
+            continue_keys,
+            ["continue-on-error: ${{ matrix.experimental || false }}"],
+        )
+        configure = validation.split("name: Configure sccache", 1)[1].split(
+            "name: Validate toolchain configuration", 1
+        )[0]
+        self.assertIn(
+            '[ "$RUNNER_OS" = "Windows" ] && [ "$RUSTUP_TOOLCHAIN" != "1.89.0" ]',
+            configure,
+        )
+        self.assertIn('echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"', configure)
+        self.assertIn('echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"', configure)
+
+        forbid = "#!/bin/sh\necho 'sudo should not run' >&2\nexit 97\n"
+        prod = (
+            "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] "
+            "https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        ubuntu = (
+            "Types: deb\n"
+            "URIs: https://archive.ubuntu.com/ubuntu/\n"
+            "Suites: resolute resolute-updates resolute-security\n"
+            "Components: main universe\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        deb822 = (
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        mixed = ubuntu + "\n" + deb822
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apt = root / "apt"
+            listed = apt / "sources.list.d"
+            listed.mkdir(parents=True)
+            (apt / "sources.list").write_text(prod, encoding="utf-8")
+            (listed / "microsoft-prod.list").write_text(prod, encoding="utf-8")
+            (listed / "microsoft-prod.sources").write_text(deb822, encoding="utf-8")
+            (listed / "ubuntu.sources").write_text(ubuntu, encoding="utf-8")
+            (listed / "google-chrome.list").write_text(
+                "deb https://dl.google.com/linux/chrome/deb stable main\n",
+                encoding="utf-8",
+            )
+            (listed / "old-microsoft.list.disabled").write_text(
+                "keep-disabled\n", encoding="utf-8"
+            )
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertFalse((apt / "sources.list").exists())
+            self.assertEqual((apt / "sources.list.disabled").read_text(encoding="utf-8"), prod)
+            self.assertFalse((listed / "microsoft-prod.list").exists())
+            self.assertEqual(
+                (listed / "microsoft-prod.list.disabled").read_text(encoding="utf-8"),
+                prod,
+            )
+            self.assertFalse((listed / "microsoft-prod.sources").exists())
+            self.assertEqual(
+                (listed / "microsoft-prod.sources.disabled").read_text(encoding="utf-8"),
+                deb822,
+            )
+            self.assertEqual((listed / "ubuntu.sources").read_text(encoding="utf-8"), ubuntu)
+            self.assertTrue((listed / "google-chrome.list").is_file())
+            self.assertIn("packages.microsoft.com", ran.stdout)
+            self.assertNotIn("sudo should not run", ran.stderr)
+            again = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertFalse((listed / "microsoft-prod.list.disabled.disabled").exists())
+            self.assertEqual(
+                (listed / "microsoft-prod.list.disabled").read_text(encoding="utf-8"),
+                prod,
+            )
+            self.assertEqual(
+                (listed / "old-microsoft.list.disabled").read_text(encoding="utf-8"),
+                "keep-disabled\n",
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "apt").mkdir()
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "")
+            self.assertEqual(list((root / "apt").iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apt = root / "apt" / "sources.list.d"
+            apt.mkdir(parents=True)
+            kept = apt / "ubuntu.sources"
+            kept.write_text(mixed, encoding="utf-8")
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertNotEqual(ran.returncode, 0)
+            self.assertIn("mixes packages.microsoft.com", ran.stderr)
+            self.assertIn("Refusing to disable", ran.stderr)
+            self.assertEqual(kept.read_text(encoding="utf-8"), mixed)
+            self.assertFalse(kept.with_name("ubuntu.sources.disabled").exists())
+
+        mirror = (
+            "Types: deb\n"
+            "URIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+            "\n"
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        ports = (
+            "deb http://ports.ubuntu.com/ubuntu-ports resolute main\n"
+            "deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        security_ports = (
+            "deb http://security.ports.ubuntu.com/ubuntu-ports resolute-security main\n"
+            "deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        keyring = (
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        refusals = (
+            ("mirror.sources", mirror),
+            ("ports.list", ports),
+            ("security-ports.list", security_ports),
+            ("keyring.sources", keyring),
+        )
+        for name, text in refusals:
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                apt = root / "apt" / "sources.list.d"
+                apt.mkdir(parents=True)
+                kept = apt / name
+                kept.write_text(text, encoding="utf-8")
+                ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+                self.assertNotEqual(ran.returncode, 0, name)
+                self.assertIn("mixes packages.microsoft.com", ran.stderr)
+                self.assertIn("Refusing to disable", ran.stderr)
+                self.assertEqual(kept.read_text(encoding="utf-8"), text, name)
+                self.assertFalse(Path(str(kept) + ".disabled").exists(), name)
+
+        commented = (
+            "# https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "Types: deb\n"
+            "URIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        )
+        comment_only = (
+            "# leftover https://packages.microsoft.com/ubuntu/26.04/prod\n"
+            "deb https://dl.google.com/linux/chrome/deb stable main\n"
+        )
+        comment_archive = (
+            "deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+            "# URIs: https://archive.ubuntu.com/ubuntu/\n"
+        )
+        for name, text, renamed in (
+            ("commented.sources", commented, False),
+            ("comment-only.list", comment_only, False),
+            ("comment-archive.list", comment_archive, True),
+        ):
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                apt = root / "apt" / "sources.list.d"
+                apt.mkdir(parents=True)
+                src = apt / name
+                src.write_text(text, encoding="utf-8")
+                ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+                self.assertEqual(ran.returncode, 0, (name, ran.stderr))
+                self.assertNotIn("sudo should not run", ran.stderr)
+                disabled = Path(str(src) + ".disabled")
+                if renamed:
+                    self.assertFalse(src.exists(), name)
+                    self.assertEqual(disabled.read_text(encoding="utf-8"), text, name)
+                else:
+                    self.assertEqual(src.read_text(encoding="utf-8"), text, name)
+                    self.assertFalse(disabled.exists(), name)
+
+        mixed_case = (
+            "deb https://Packages.Microsoft.com/ubuntu/26.04/prod resolute main\n"
+        )
+        upper_host = (
+            "deb https://PACKAGES.MICROSOFT.COM/ubuntu/26.04/prod resolute main\n"
+        )
+        deb822_case = (
+            "Types: deb\n"
+            "URIs: https://packages.microsoft.COM/ubuntu/26.04/prod\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            listed = root / "apt" / "sources.list.d"
+            listed.mkdir(parents=True)
+            case_files = {
+                "mixed.list": mixed_case,
+                "upper.list": upper_host,
+                "microsoft-prod.sources": deb822_case,
+            }
+            for name, text in case_files.items():
+                (listed / name).write_text(text, encoding="utf-8")
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            for name, text in case_files.items():
+                src = listed / name
+                self.assertFalse(src.exists(), name)
+                self.assertEqual(
+                    (listed / f"{name}.disabled").read_text(encoding="utf-8"),
+                    text,
+                    name,
+                )
+
+        mirror_only = (
+            "Types: deb\n"
+            "URIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute\n"
+            "Components: main\n"
+        )
+        mirror_list_text = "https://packages.microsoft.com/ubuntu/26.04/prod\n"
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apt = root / "apt"
+            listed = apt / "sources.list.d"
+            listed.mkdir(parents=True)
+            src = listed / "ubuntu.sources"
+            src.write_text(mirror_only, encoding="utf-8")
+            mirror_list = apt / "apt-mirrors.txt"
+            mirror_list.write_text(mirror_list_text, encoding="utf-8")
+            ran = self._run_disable_microsoft_apt(root, sudo_body=forbid)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(src.read_text(encoding="utf-8"), mirror_only)
+            self.assertFalse(Path(str(src) + ".disabled").exists())
+            self.assertEqual(mirror_list.read_text(encoding="utf-8"), mirror_list_text)
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            listed = root / "apt" / "sources.list.d"
+            listed.mkdir(parents=True)
+            src = listed / "microsoft-prod.list"
+            src.write_text(prod, encoding="utf-8")
+            expect_sudo = (
+                "#!/bin/sh\n"
+                "if [ \"$1\" = mv ] && [ \"$#\" -eq 3 ]; then\n"
+                "  case \"$3\" in\n"
+                "    \"$2.disabled\") echo 'sudo-mv' >&2; exit 97 ;;\n"
+                "  esac\n"
+                "fi\n"
+                "echo \"unexpected sudo: $*\" >&2\n"
+                "exit 96\n"
+            )
+            blocked = self._run_disable_microsoft_apt_as_nobody(
+                root, sudo_body=expect_sudo
+            )
+            self.assertEqual(blocked.returncode, 97, blocked.stderr)
+            self.assertIn("sudo-mv", blocked.stderr)
+            self.assertTrue(src.is_file())
+            self.assertFalse(src.with_name(src.name + ".disabled").exists())
 
     def test_scoped_workflows_keep_their_checks_and_fail_closed(self) -> None:
         scoped = {

@@ -4,8 +4,12 @@
 //! does not allocate: edits sit in fixed arrays. The DAG is rebuilt from
 //! those arrays when the chunk deforms.
 
+use crate::budget::{MAX_BRUSH_CELLS, MAX_TOUCHED_CHUNKS};
 use crate::column_base::ColumnFns;
-use crate::command::{Brush, BrushOp, BrushShape};
+use crate::command::{
+    footprint_fits_slots, radius_cells, take_i16, take_i32, take_i8, take_u16, take_u8,
+    validate_brush, xz_footprint, Brush, BrushOp, BrushShape, CommandError,
+};
 use crate::octree::{VoxelDag, CHUNK_EXTENT};
 
 pub const CHUNK: i32 = CHUNK_EXTENT;
@@ -202,6 +206,7 @@ pub struct Terrain {
     slots: Box<[ChunkSlot; MAX_CHUNKS]>,
     remesh: [(i32, i32); 8],
     remesh_len: usize,
+    chunk_loads: u32,
 }
 
 impl Terrain {
@@ -217,6 +222,7 @@ impl Terrain {
             ]),
             remesh: [(0, 0); 8],
             remesh_len: 0,
+            chunk_loads: 0,
         }
     }
 
@@ -230,10 +236,18 @@ impl Terrain {
     }
 
     pub fn load(&mut self, chunk: (i32, i32)) {
+        let Some(index) = self.slot_for(chunk, &[]) else {
+            return;
+        };
+        self.chunk_loads = self.chunk_loads.saturating_add(1);
         let base = self.base;
-        let slot = self.slot_mut(chunk);
+        let slot = &mut self.slots[index];
         slot.loaded = true;
         rebuild_slot(&base, slot);
+    }
+
+    pub(crate) fn chunk_loads(&self) -> u32 {
+        self.chunk_loads
     }
 
     pub fn unload(&mut self, chunk: (i32, i32)) {
@@ -249,13 +263,16 @@ impl Terrain {
     }
 
     pub fn apply_brush(&mut self, brush: Brush) {
-        let mut chunks = [(0i32, 0i32); 4];
+        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
         let count = touched_chunks(brush, &mut chunks);
+        self.prepare_chunks(&chunks[..count]);
         for index in 0..count {
             let chunk = chunks[index];
             {
                 let base = self.base;
-                let slot = self.slot_mut(chunk);
+                let Some(slot) = self.find_mut(chunk) else {
+                    continue;
+                };
                 if (slot.brush_len as usize) < MAX_BRUSHES {
                     slot.brushes[slot.brush_len as usize] = brush;
                     slot.brush_len += 1;
@@ -269,27 +286,46 @@ impl Terrain {
     }
 
     pub fn apply_density_delta(&mut self, origin: [i32; 3], radius: i32, delta: i8) {
-        if radius <= 0 {
+        if radius <= 0 || radius > i32::from(u16::MAX) {
             return;
         }
-        let chunk = chunk_of(origin[0], origin[2]);
-        let base = self.base;
-        {
-            let slot = self.slot_mut(chunk);
+        let brush = Brush {
+            shape: BrushShape::Sphere,
+            op: BrushOp::Subtract,
+            origin,
+            radius: radius as u16,
+            half_extents: [0, 0, 0],
+            strength: 1,
+        };
+        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
+        let count = touched_chunks(brush, &mut chunks);
+        self.prepare_chunks(&chunks[..count]);
+        for index in 0..count {
+            let chunk = chunks[index];
+            let base = self.base;
+            let Some(slot) = self.find_mut(chunk) else {
+                continue;
+            };
             if slot.loaded {
-                let r2 = radius.saturating_mul(radius);
+                let r2 = i64::from(radius) * i64::from(radius);
                 for dz in -radius..=radius {
                     for dy in -radius..=radius {
                         for dx in -radius..=radius {
-                            let d2 = dx.saturating_mul(dx)
-                                + dy.saturating_mul(dy)
-                                + dz.saturating_mul(dz);
+                            let d2 = i64::from(dx) * i64::from(dx)
+                                + i64::from(dy) * i64::from(dy)
+                                + i64::from(dz) * i64::from(dz);
                             if d2 > r2 {
                                 continue;
                             }
-                            let x = origin[0].saturating_add(dx);
-                            let y = origin[1].saturating_add(dy);
-                            let z = origin[2].saturating_add(dz);
+                            let Some(x) = origin[0].checked_add(dx) else {
+                                continue;
+                            };
+                            let Some(y) = origin[1].checked_add(dy) else {
+                                continue;
+                            };
+                            let Some(z) = origin[2].checked_add(dz) else {
+                                continue;
+                            };
                             let current = slot.occ.density_at(x, y, z).unwrap_or(0);
                             let next =
                                 (i32::from(current) + i32::from(delta)).clamp(-128, 127) as i8;
@@ -299,8 +335,8 @@ impl Terrain {
                 }
                 rebuild_dag(&base, slot);
             }
+            self.push_remesh(chunk);
         }
-        self.push_remesh(chunk);
     }
 
     pub fn take_remesh(&mut self, limit: usize) -> usize {
@@ -346,19 +382,85 @@ impl Terrain {
         }
     }
 
-    fn slot_mut(&mut self, chunk: (i32, i32)) -> &mut ChunkSlot {
+    pub(crate) fn slot_marks(&self) -> [SlotMark; MAX_CHUNKS] {
+        let mut marks = [SlotMark {
+            used: false,
+            coord: (0, 0),
+            edited: false,
+        }; MAX_CHUNKS];
+        for (index, slot) in self.slots.iter().enumerate() {
+            marks[index] = SlotMark {
+                used: slot.used,
+                coord: slot.coord,
+                edited: column_edited(slot),
+            };
+        }
+        marks
+    }
+
+    pub(crate) fn brush_has_slots(&self, brush: Brush) -> bool {
+        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
+        let count = touched_chunks(brush, &mut chunks);
+        let chunks = &chunks[..count];
+        let need = chunks
+            .iter()
+            .filter(|chunk| {
+                !self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.used && slot.coord == **chunk)
+            })
+            .count();
+        if need == 0 {
+            return true;
+        }
+        let free = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.used || (!chunks.contains(&slot.coord) && !column_edited(slot)))
+            .count();
+        free >= need
+    }
+
+    pub(crate) fn prepare_brush(&mut self, brush: Brush) {
+        let mut chunks = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
+        let count = touched_chunks(brush, &mut chunks);
+        self.prepare_chunks(&chunks[..count]);
+    }
+
+    fn prepare_chunks(&mut self, chunks: &[(i32, i32)]) {
+        for &chunk in chunks {
+            if self.is_loaded(chunk) {
+                continue;
+            }
+            let Some(index) = self.slot_for(chunk, chunks) else {
+                continue;
+            };
+            self.chunk_loads = self.chunk_loads.saturating_add(1);
+            let base = self.base;
+            let slot = &mut self.slots[index];
+            slot.loaded = true;
+            rebuild_slot(&base, slot);
+        }
+    }
+
+    fn slot_for(&mut self, chunk: (i32, i32), keep: &[(i32, i32)]) -> Option<usize> {
         if let Some(index) = self
             .slots
             .iter()
             .position(|slot| slot.used && slot.coord == chunk)
         {
-            return &mut self.slots[index];
+            return Some(index);
         }
-        let index = self.slots.iter().position(|slot| !slot.used).unwrap_or(0);
+        let index = self.slots.iter().position(|slot| !slot.used).or_else(|| {
+            self.slots
+                .iter()
+                .position(|slot| slot.used && !keep.contains(&slot.coord) && !column_edited(slot))
+        })?;
         self.slots[index] = ChunkSlot::empty();
         self.slots[index].used = true;
         self.slots[index].coord = chunk;
-        &mut self.slots[index]
+        Some(index)
     }
 
     fn find(&self, chunk: (i32, i32)) -> Option<&ChunkSlot> {
@@ -382,6 +484,211 @@ impl Terrain {
             self.remesh_len += 1;
         }
     }
+
+    pub(crate) fn write_saved(&self, out: &mut Vec<u8>) {
+        let used = self.slots.iter().filter(|slot| slot.used).count() as u8;
+        out.push(used);
+        for slot in self.slots.iter() {
+            if !slot.used {
+                continue;
+            }
+            out.extend_from_slice(&slot.coord.0.to_le_bytes());
+            out.extend_from_slice(&slot.coord.1.to_le_bytes());
+            out.push(u8::from(slot.loaded));
+            out.push(slot.brush_len);
+            for brush in slot.brushes.iter().take(slot.brush_len as usize) {
+                write_brush(out, *brush);
+            }
+            out.extend_from_slice(&slot.occ.height_len.to_le_bytes());
+            for cell in slot.occ.height.iter().take(slot.occ.height_len as usize) {
+                out.extend_from_slice(&cell.x.to_le_bytes());
+                out.extend_from_slice(&cell.z.to_le_bytes());
+                out.extend_from_slice(&cell.delta.to_le_bytes());
+            }
+            out.extend_from_slice(&slot.occ.density_len.to_le_bytes());
+            for cell in slot.occ.density.iter().take(slot.occ.density_len as usize) {
+                out.extend_from_slice(&cell.x.to_le_bytes());
+                out.extend_from_slice(&cell.y.to_le_bytes());
+                out.extend_from_slice(&cell.z.to_le_bytes());
+                out.extend_from_slice(&cell.density.to_le_bytes());
+            }
+        }
+        out.push(self.remesh_len as u8);
+        for index in 0..self.remesh_len {
+            out.extend_from_slice(&self.remesh[index].0.to_le_bytes());
+            out.extend_from_slice(&self.remesh[index].1.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn read_saved<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], CommandError> {
+        for slot in self.slots.iter_mut() {
+            *slot = ChunkSlot::empty();
+        }
+        self.remesh_len = 0;
+        self.chunk_loads = 0;
+        let (used, mut bytes) = take_u8(bytes)?;
+        if used as usize > MAX_CHUNKS {
+            return Err(CommandError::BadSnapshot);
+        }
+        let mut seen = [(0i32, 0i32); MAX_CHUNKS];
+        for (seen_len, index) in (0..used as usize).enumerate() {
+            let (x, rest) = take_i32(bytes)?;
+            let (z, rest) = take_i32(rest)?;
+            if x.checked_mul(CHUNK).is_none() || z.checked_mul(CHUNK).is_none() {
+                return Err(CommandError::BadSnapshot);
+            }
+            if seen[..seen_len].contains(&(x, z)) {
+                return Err(CommandError::BadSnapshot);
+            }
+            seen[seen_len] = (x, z);
+            let (loaded, rest) = take_u8(rest)?;
+            let (brush_len, rest) = take_u8(rest)?;
+            if brush_len as usize > MAX_BRUSHES {
+                return Err(CommandError::BadSnapshot);
+            }
+            let mut brushes = [Brush {
+                shape: BrushShape::Sphere,
+                op: BrushOp::Subtract,
+                origin: [0, 0, 0],
+                radius: 1,
+                half_extents: [1, 1, 1],
+                strength: 1,
+            }; MAX_BRUSHES];
+            let mut rest = rest;
+            for brush in brushes.iter_mut().take(brush_len as usize) {
+                let (decoded, next) = read_brush(rest)?;
+                *brush = decoded;
+                rest = next;
+            }
+            let (height_len, rest) = take_u16(rest)?;
+            if height_len as usize > MAX_HEIGHT {
+                return Err(CommandError::BadSnapshot);
+            }
+            let mut height = [HeightCell {
+                x: 0,
+                z: 0,
+                delta: 0,
+            }; MAX_HEIGHT];
+            let mut rest = rest;
+            for cell in height.iter_mut().take(height_len as usize) {
+                let (cx, next) = take_i32(rest)?;
+                let (cz, next) = take_i32(next)?;
+                let (delta, next) = take_i32(next)?;
+                *cell = HeightCell {
+                    x: cx,
+                    z: cz,
+                    delta,
+                };
+                rest = next;
+            }
+            let (density_len, rest) = take_u16(rest)?;
+            if density_len as usize > MAX_DENSITY {
+                return Err(CommandError::BadSnapshot);
+            }
+            let mut density = [DensityCell {
+                x: 0,
+                y: 0,
+                z: 0,
+                density: 0,
+            }; MAX_DENSITY];
+            let mut rest = rest;
+            for cell in density.iter_mut().take(density_len as usize) {
+                let (cx, next) = take_i32(rest)?;
+                let (cy, next) = take_i32(next)?;
+                let (cz, next) = take_i32(next)?;
+                let (value, next) = take_i8(next)?;
+                *cell = DensityCell {
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                    density: value,
+                };
+                rest = next;
+            }
+            let slot = &mut self.slots[index];
+            slot.coord = (x, z);
+            slot.used = true;
+            slot.loaded = loaded != 0;
+            slot.brushes = brushes;
+            slot.brush_len = brush_len;
+            slot.occ.height = height;
+            slot.occ.height_len = height_len;
+            slot.occ.density = density;
+            slot.occ.density_len = density_len;
+            bytes = rest;
+        }
+        for index in 0..used as usize {
+            if self.slots[index].loaded {
+                rebuild_dag(&self.base, &mut self.slots[index]);
+            }
+        }
+        let (remesh_len, mut bytes) = take_u8(bytes)?;
+        if remesh_len as usize > self.remesh.len() {
+            return Err(CommandError::BadSnapshot);
+        }
+        self.remesh_len = remesh_len as usize;
+        for index in 0..self.remesh_len {
+            let (x, rest) = take_i32(bytes)?;
+            let (z, rest) = take_i32(rest)?;
+            self.remesh[index] = (x, z);
+            bytes = rest;
+        }
+        Ok(bytes)
+    }
+}
+
+fn write_brush(out: &mut Vec<u8>, brush: Brush) {
+    out.push(match brush.shape {
+        BrushShape::Sphere => 1,
+        BrushShape::Box => 2,
+        BrushShape::Capsule => 3,
+    });
+    out.push(match brush.op {
+        BrushOp::Subtract => 1,
+        BrushOp::Add => 2,
+        BrushOp::Smooth => 3,
+    });
+    for value in brush.origin {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&brush.radius.to_le_bytes());
+    for value in brush.half_extents {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&brush.strength.to_le_bytes());
+}
+
+fn read_brush(bytes: &[u8]) -> Result<(Brush, &[u8]), CommandError> {
+    let (shape, bytes) = take_u8(bytes)?;
+    let (op, bytes) = take_u8(bytes)?;
+    let (x, bytes) = take_i32(bytes)?;
+    let (y, bytes) = take_i32(bytes)?;
+    let (z, bytes) = take_i32(bytes)?;
+    let (radius, bytes) = take_u16(bytes)?;
+    let (hx, bytes) = take_u16(bytes)?;
+    let (hy, bytes) = take_u16(bytes)?;
+    let (hz, bytes) = take_u16(bytes)?;
+    let (strength, bytes) = take_i16(bytes)?;
+    let brush = Brush {
+        shape: match shape {
+            1 => BrushShape::Sphere,
+            2 => BrushShape::Box,
+            3 => BrushShape::Capsule,
+            _ => return Err(CommandError::BadSnapshot),
+        },
+        op: match op {
+            1 => BrushOp::Subtract,
+            2 => BrushOp::Add,
+            3 => BrushOp::Smooth,
+            _ => return Err(CommandError::BadSnapshot),
+        },
+        origin: [x, y, z],
+        radius,
+        half_extents: [hx, hy, hz],
+        strength,
+    };
+    validate_brush(brush).map_err(|_| CommandError::BadSnapshot)?;
+    Ok((brush, bytes))
 }
 
 fn write_occupancy(slot: &ChunkSlot, out: &mut Vec<u8>) {
@@ -412,8 +719,16 @@ fn rebuild_slot(base: &FlatColumnBase, slot: &mut ChunkSlot) {
     rebuild_dag(base, slot);
 }
 
+fn chunk_origin(coord: (i32, i32)) -> Option<[i32; 3]> {
+    let x = coord.0.checked_mul(CHUNK)?;
+    let z = coord.1.checked_mul(CHUNK)?;
+    Some([x, 0, z])
+}
+
 fn rebuild_dag(base: &FlatColumnBase, slot: &mut ChunkSlot) {
-    let origin = [slot.coord.0 * CHUNK, 0, slot.coord.1 * CHUNK];
+    let Some(origin) = chunk_origin(slot.coord) else {
+        return;
+    };
     let occ_height = slot.occ.height_len;
     let occ_density = slot.occ.density_len;
     // Split borrows: sample through indices copied into the dag callback via raw reads.
@@ -543,24 +858,187 @@ fn chunk_of(x: i32, z: i32) -> (i32, i32) {
     (x.div_euclid(CHUNK), z.div_euclid(CHUNK))
 }
 
-fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
-    let radius = i32::from(brush.radius.max(brush.half_extents[0]));
-    let min_x = brush.origin[0] - radius;
-    let max_x = brush.origin[0] + radius;
-    let min_z = brush.origin[2] - radius;
-    let max_z = brush.origin[2] + radius;
-    let mut count = 0usize;
-    let mut x = min_x;
-    while x <= max_x {
-        let mut z = min_z;
-        while z <= max_z {
-            push_unique(out, &mut count, chunk_of(x, z));
-            z += CHUNK;
-        }
-        push_unique(out, &mut count, chunk_of(x, max_z));
-        x += CHUNK;
+#[derive(Clone, Copy)]
+pub(crate) struct SlotMark {
+    pub used: bool,
+    pub coord: (i32, i32),
+    pub edited: bool,
+}
+
+pub(crate) fn chunk_buf(brush: Brush) -> ([(i32, i32); MAX_TOUCHED_CHUNKS], usize) {
+    let mut buf = [(0, 0); MAX_TOUCHED_CHUNKS];
+    let count = touched_chunks(brush, &mut buf);
+    (buf, count)
+}
+
+/// Assign every chunk when `all` is set. A partial claim keeps the chunks that fit.
+/// A failed `all` claim leaves `marks` unchanged. Claimed chunks are marked edited.
+pub(crate) fn claim_chunks(marks: &mut [SlotMark], chunks: &[(i32, i32)], all: bool) -> bool {
+    let mut trial = [SlotMark {
+        used: false,
+        coord: (0, 0),
+        edited: false,
+    }; MAX_CHUNKS];
+    if marks.len() != trial.len() {
+        return false;
     }
-    push_unique(out, &mut count, chunk_of(max_x, max_z));
+    trial.copy_from_slice(marks);
+    for &chunk in chunks {
+        if trial.iter().any(|slot| slot.used && slot.coord == chunk) {
+            continue;
+        }
+        let index = trial.iter().position(|slot| !slot.used).or_else(|| {
+            trial
+                .iter()
+                .position(|slot| slot.used && !chunks.contains(&slot.coord) && !slot.edited)
+        });
+        let Some(index) = index else {
+            if all {
+                return false;
+            }
+            continue;
+        };
+        trial[index] = SlotMark {
+            used: true,
+            coord: chunk,
+            edited: false,
+        };
+    }
+    for slot in &mut trial {
+        if slot.used && chunks.contains(&slot.coord) {
+            slot.edited = true;
+        }
+    }
+    marks.copy_from_slice(&trial);
+    true
+}
+
+pub fn touched_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let Some((min_x, max_x, min_z, max_z)) = xz_footprint(brush) else {
+        return 0;
+    };
+    if !footprint_fits_slots(min_x, max_x, min_z, max_z) {
+        return 0;
+    }
+    match brush.shape {
+        BrushShape::Sphere => sphere_chunks(brush, out),
+        BrushShape::Box => rect_chunks(min_x, max_x, min_z, max_z, out),
+        BrushShape::Capsule => capsule_chunks(brush, out),
+    }
+}
+
+/// Chunks that contain a cell `apply_one` writes for a capsule: the sphere
+/// disk of `radius`, plus the box of `half_extents`. The swept rim is not carved.
+fn capsule_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
+    let mut count = 0usize;
+    let radius = i32::from(brush.radius);
+    if radius > 0 {
+        let limit = i64::from(radius) * i64::from(radius);
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let dist = i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz);
+                if dist > limit {
+                    continue;
+                }
+                let Some(x) = brush.origin[0].checked_add(dx) else {
+                    return 0;
+                };
+                let Some(z) = brush.origin[2].checked_add(dz) else {
+                    return 0;
+                };
+                push_unique(out, &mut count, chunk_of(x, z));
+                if count >= out.len() {
+                    return count;
+                }
+            }
+        }
+    }
+    let hx = i32::from(brush.half_extents[0]);
+    let hz = i32::from(brush.half_extents[2]);
+    for dz in -hz..=hz {
+        for dx in -hx..=hx {
+            let Some(x) = brush.origin[0].checked_add(dx) else {
+                return 0;
+            };
+            let Some(z) = brush.origin[2].checked_add(dz) else {
+                return 0;
+            };
+            push_unique(out, &mut count, chunk_of(x, z));
+            if count >= out.len() {
+                return count;
+            }
+        }
+    }
+    count
+}
+
+fn column_edited(slot: &ChunkSlot) -> bool {
+    slot.brush_len > 0 || slot.occ.height_len > 0 || slot.occ.density_len > 0
+}
+
+fn sphere_chunks(brush: Brush, out: &mut [(i32, i32)]) -> usize {
+    if radius_cells(brush.radius) > MAX_BRUSH_CELLS || xz_footprint(brush).is_none() {
+        return 0;
+    }
+    let radius = i32::from(brush.radius);
+    let limit = i64::from(radius) * i64::from(radius);
+    let mut count = 0usize;
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            let dist = i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz);
+            if dist > limit {
+                continue;
+            }
+            let Some(x) = brush.origin[0].checked_add(dx) else {
+                return 0;
+            };
+            let Some(z) = brush.origin[2].checked_add(dz) else {
+                return 0;
+            };
+            push_unique(out, &mut count, chunk_of(x, z));
+            if count >= out.len() {
+                return count;
+            }
+        }
+    }
+    count
+}
+
+fn rect_chunks(min_x: i32, max_x: i32, min_z: i32, max_z: i32, out: &mut [(i32, i32)]) -> usize {
+    let mut cx = min_x.div_euclid(CHUNK);
+    let cx_end = max_x.div_euclid(CHUNK);
+    let cz_start = min_z.div_euclid(CHUNK);
+    let cz_end = max_z.div_euclid(CHUNK);
+    if cx_end < cx || cz_end < cz_start {
+        return 0;
+    }
+    let mut count = 0usize;
+    loop {
+        let mut cz = cz_start;
+        loop {
+            push_unique(out, &mut count, (cx, cz));
+            if count >= out.len() {
+                return count;
+            }
+            if cz == cz_end {
+                break;
+            }
+            cz = match cz.checked_add(1) {
+                Some(next) => next,
+                None => return count,
+            };
+        }
+        if cx == cx_end {
+            break;
+        }
+        cx = match cx.checked_add(1) {
+            Some(next) => next,
+            None => return count,
+        };
+    }
     count
 }
 
@@ -644,5 +1122,190 @@ mod tests {
         terrain.load((0, 0));
         assert_eq!(terrain.occupancy_bytes((0, 0)), before);
         assert_eq!(terrain.surface_y(0, 0), top(0, 0));
+    }
+
+    #[test]
+    fn snapshot_rejects_a_duplicate_chunk_coord() {
+        let mut bytes = Vec::new();
+        bytes.push(2);
+        for _ in 0..2 {
+            bytes.extend_from_slice(&1i32.to_le_bytes());
+            bytes.extend_from_slice(&2i32.to_le_bytes());
+            bytes.push(0);
+            bytes.push(0);
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        bytes.push(0);
+        let mut terrain = Terrain::new(0);
+        assert_eq!(
+            terrain.read_saved(&bytes).unwrap_err(),
+            CommandError::BadSnapshot
+        );
+        let mut one = Vec::new();
+        one.push(1);
+        one.extend_from_slice(&1i32.to_le_bytes());
+        one.extend_from_slice(&2i32.to_le_bytes());
+        one.push(0);
+        one.push(0);
+        one.extend_from_slice(&0u16.to_le_bytes());
+        one.extend_from_slice(&0u16.to_le_bytes());
+        one.push(0);
+        terrain.read_saved(&one).expect("one slot");
+    }
+
+    fn one_slot(x: i32, z: i32, loaded: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.push(1);
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.extend_from_slice(&z.to_le_bytes());
+        bytes.push(loaded);
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.push(0);
+        bytes
+    }
+
+    #[test]
+    fn snapshot_rejects_a_chunk_coord_that_does_not_fit() {
+        let mut terrain = Terrain::new(0);
+        for loaded in [0u8, 1] {
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(67_108_864, 0, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(-67_108_865, 0, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            terrain
+                .read_saved(&one_slot(67_108_863, 0, loaded))
+                .expect("coord fits");
+            terrain
+                .read_saved(&one_slot(-67_108_864, 0, loaded))
+                .expect("coord fits");
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(0, 67_108_864, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            assert_eq!(
+                terrain
+                    .read_saved(&one_slot(0, -67_108_865, loaded))
+                    .unwrap_err(),
+                CommandError::BadSnapshot
+            );
+            terrain
+                .read_saved(&one_slot(0, 67_108_863, loaded))
+                .expect("coord fits");
+            terrain
+                .read_saved(&one_slot(0, -67_108_864, loaded))
+                .expect("coord fits");
+        }
+    }
+
+    fn collect_chunks(brush: Brush) -> Vec<(i32, i32)> {
+        let mut buf = [(0i32, 0i32); MAX_TOUCHED_CHUNKS];
+        let count = touched_chunks(brush, &mut buf);
+        buf[..count].to_vec()
+    }
+
+    fn brush_at(shape: BrushShape, origin: [i32; 3], radius: u16, half: [u16; 3]) -> Brush {
+        Brush {
+            shape,
+            op: BrushOp::Subtract,
+            origin,
+            radius,
+            half_extents: half,
+            strength: 1,
+        }
+    }
+
+    #[test]
+    fn sphere_on_a_chunk_corner_covers_cell_chunk() {
+        let brush = brush_at(BrushShape::Sphere, [31, 2, 31], 7, [1, 1, 1]);
+        let chunks = collect_chunks(brush);
+        let cell_x = 33i32;
+        let cell_z = 25i32;
+        let dx = cell_x - 31;
+        let dz = cell_z - 31;
+        assert!(dx * dx + dz * dz <= 49);
+        assert_eq!((cell_x.div_euclid(CHUNK), cell_z.div_euclid(CHUNK)), (1, 0));
+        assert!(chunks.contains(&(1, 0)));
+        assert!(chunks.contains(&(0, 0)));
+        assert!(chunks.contains(&(0, 1)));
+        assert!(chunks.contains(&(1, 1)));
+        assert_eq!(chunks.len(), 4);
+        let corner = collect_chunks(brush_at(BrushShape::Sphere, [4, 2, 4], 7, [1, 1, 1]));
+        assert!(!corner.contains(&(-1, -1)));
+        assert!(corner.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn box_chunks_follow_half_extents() {
+        let wide = brush_at(BrushShape::Box, [0, 0, 0], 1, [100, 1, 1]);
+        assert!(validate_brush(wide).is_err());
+        assert!(collect_chunks(wide).is_empty());
+        let long = collect_chunks(brush_at(BrushShape::Box, [0, 0, 20], 1, [1, 1, 20]));
+        assert!(long.contains(&(0, 1)));
+        assert!(long.contains(&(0, 0)));
+        assert!(long.contains(&(-1, 0)));
+        assert!(long.contains(&(-1, 1)));
+        assert_eq!(long.len(), 4);
+    }
+
+    #[test]
+    fn capsule_chunks_follow_the_carved_cells() {
+        let wide = brush_at(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 16]);
+        assert!(validate_brush(wide).is_err());
+        assert!(collect_chunks(wide).is_empty());
+        let chunks = collect_chunks(brush_at(BrushShape::Capsule, [0, 0, 16], 1, [0, 0, 15]));
+        assert!(chunks.contains(&(0, 0)));
+        assert!(chunks.contains(&(-1, 0)));
+        assert!(!chunks.contains(&(0, 1)));
+        assert!(
+            !collect_chunks(brush_at(BrushShape::Box, [0, 0, 16], 1, [0, 0, 15])).contains(&(0, 1))
+        );
+        let corner = brush_at(BrushShape::Capsule, [31, 2, 31], 7, [0, 0, 0]);
+        assert_eq!(
+            collect_chunks(corner),
+            collect_chunks(brush_at(BrushShape::Sphere, [31, 2, 31], 7, [1, 1, 1]))
+        );
+    }
+
+    #[test]
+    fn validated_brush_covers_at_most_four_chunks() {
+        assert_eq!(MAX_TOUCHED_CHUNKS, 4);
+        let fitting = collect_chunks(brush_at(BrushShape::Box, [0, 0, 16], 1, [1, 1, 16]));
+        assert!(fitting.len() <= MAX_TOUCHED_CHUNKS);
+        assert!(fitting.contains(&(0, 1)));
+        let wide = collect_chunks(brush_at(BrushShape::Box, [0, 0, 1], 1, [0, 0, 2047]));
+        assert!(wide.is_empty());
+    }
+
+    #[test]
+    fn extreme_origin_does_not_overflow_touched_chunks() {
+        for origin in [
+            [i32::MAX, 0, 0],
+            [i32::MIN, 0, 0],
+            [0, 0, i32::MAX],
+            [0, 0, i32::MIN],
+        ] {
+            let chunks = collect_chunks(brush_at(BrushShape::Sphere, origin, 1, [1, 1, 1]));
+            assert!(chunks.is_empty());
+        }
+        let fit = collect_chunks(brush_at(
+            BrushShape::Sphere,
+            [i32::MAX - 1, 0, i32::MIN + 1],
+            1,
+            [1, 1, 1],
+        ));
+        assert_eq!(fit.len(), 1);
     }
 }

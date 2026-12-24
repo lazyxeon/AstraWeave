@@ -3,7 +3,8 @@
 use astraweave_math::Fixed64;
 use serde::{Deserialize, Serialize};
 
-use crate::budget::MAX_BRUSH_CELLS;
+use crate::budget::{MAX_BRUSH_CELLS, MAX_CHUNKS_PER_AXIS};
+use crate::octree::CHUNK_EXTENT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestructionCommand {
@@ -106,6 +107,74 @@ pub enum CommandError {
     ZeroExtent,
     BrushTooLarge,
     LogFull,
+    /// A log with no state section asks for more replay ticks than
+    /// [`crate::budget::MAX_REPLAY_TICKS`].
+    TickTooLarge,
+    /// The saved state does not fit the world, or it does not match the header.
+    BadSnapshot,
+    /// The next node, bond, or command seq does not fit.
+    CounterExhausted,
+    /// A chunk the brush writes has no slot.
+    NoChunkSlot,
+}
+
+pub(crate) fn take_bytes(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), CommandError> {
+    if bytes.len() < len {
+        return Err(CommandError::BadSnapshot);
+    }
+    Ok(bytes.split_at(len))
+}
+
+pub(crate) fn take_u64(bytes: &[u8]) -> Result<(u64, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 8)?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(head);
+    Ok((u64::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 4)?;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(head);
+    Ok((u32::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_u16(bytes: &[u8]) -> Result<(u16, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 2)?;
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(head);
+    Ok((u16::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_u8(bytes: &[u8]) -> Result<(u8, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 1)?;
+    Ok((head[0], rest))
+}
+
+pub(crate) fn take_i64(bytes: &[u8]) -> Result<(i64, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 8)?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(head);
+    Ok((i64::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_i32(bytes: &[u8]) -> Result<(i32, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 4)?;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(head);
+    Ok((i32::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_i16(bytes: &[u8]) -> Result<(i16, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 2)?;
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(head);
+    Ok((i16::from_le_bytes(buf), rest))
+}
+
+pub(crate) fn take_i8(bytes: &[u8]) -> Result<(i8, &[u8]), CommandError> {
+    let (head, rest) = take_bytes(bytes, 1)?;
+    Ok((i8::from_le_bytes([head[0]]), rest))
 }
 
 pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {
@@ -114,16 +183,127 @@ pub fn validate(cmd: &DestructionCommand) -> Result<(), CommandError> {
         CommandKind::Explosion(explosion) if explosion.radius.raw() <= 0 => {
             Err(CommandError::ZeroExtent)
         }
-        CommandKind::Weave(weave) if weave.radius == 0 => Err(CommandError::ZeroExtent),
+        CommandKind::Weave(weave) => validate_weave(weave),
         _ => Ok(()),
     }
 }
 
-fn validate_brush(brush: Brush) -> Result<(), CommandError> {
+pub(crate) fn radius_cells(radius: u16) -> u32 {
+    let d = u32::from(radius).saturating_mul(2).saturating_add(1);
+    d.saturating_mul(d).saturating_mul(d)
+}
+
+fn fits_extent(origin: i32, extent: i32) -> bool {
+    origin.checked_add(extent).is_some() && origin.checked_sub(extent).is_some()
+}
+
+/// Extent walked on each axis: sphere radius, box half extents, capsule swept.
+pub(crate) fn walk_extents(brush: Brush) -> Option<[i32; 3]> {
+    match brush.shape {
+        BrushShape::Sphere => {
+            let radius = i32::from(brush.radius);
+            Some([radius, radius, radius])
+        }
+        BrushShape::Box => Some([
+            i32::from(brush.half_extents[0]),
+            i32::from(brush.half_extents[1]),
+            i32::from(brush.half_extents[2]),
+        ]),
+        BrushShape::Capsule => {
+            let radius = i32::from(brush.radius);
+            let axis = |half: u16| i32::from(half).checked_add(radius);
+            Some([
+                axis(brush.half_extents[0])?,
+                axis(brush.half_extents[1])?,
+                axis(brush.half_extents[2])?,
+            ])
+        }
+    }
+}
+
+/// Inclusive XZ cell footprint. Sphere uses `radius`, box uses `half_extents`,
+/// capsule uses half plus radius. `None` when an endpoint does not fit in `i32`.
+pub fn xz_footprint(brush: Brush) -> Option<(i32, i32, i32, i32)> {
+    let extents = walk_extents(brush)?;
+    if !fits_extent(brush.origin[1], extents[1]) {
+        return None;
+    }
+    Some((
+        brush.origin[0].checked_sub(extents[0])?,
+        brush.origin[0].checked_add(extents[0])?,
+        brush.origin[2].checked_sub(extents[2])?,
+        brush.origin[2].checked_add(extents[2])?,
+    ))
+}
+
+/// Geometry-notice extent on each axis: `max(radius, half_extents[axis])`.
+pub(crate) fn notice_extents(brush: Brush) -> [i32; 3] {
+    let radius = i32::from(brush.radius);
+    [
+        radius.max(i32::from(brush.half_extents[0])),
+        radius.max(i32::from(brush.half_extents[1])),
+        radius.max(i32::from(brush.half_extents[2])),
+    ]
+}
+
+/// Inclusive XZ cell footprint of a weave. The radius is the sphere footprint.
+pub fn weave_xz_footprint(weave: Weave) -> Option<(i32, i32, i32, i32)> {
+    xz_footprint(Brush {
+        shape: BrushShape::Sphere,
+        op: BrushOp::Subtract,
+        origin: weave.origin,
+        radius: weave.radius,
+        half_extents: [0, 0, 0],
+        strength: 1,
+    })
+}
+
+/// How many chunks `[min, max]` covers. `None` when the chunk indices do not fit.
+pub fn chunks_on_axis(min: i32, max: i32) -> Option<i32> {
+    let lo = min.div_euclid(CHUNK_EXTENT);
+    let hi = max.div_euclid(CHUNK_EXTENT);
+    hi.checked_sub(lo)?.checked_add(1)
+}
+
+/// True when each axis covers at most [`MAX_CHUNKS_PER_AXIS`] chunks.
+pub fn footprint_fits_slots(min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
+    matches!(
+        (chunks_on_axis(min_x, max_x), chunks_on_axis(min_z, max_z)),
+        (Some(x), Some(z)) if (1..=MAX_CHUNKS_PER_AXIS as i32).contains(&x)
+            && (1..=MAX_CHUNKS_PER_AXIS as i32).contains(&z)
+    )
+}
+
+fn validate_weave(weave: Weave) -> Result<(), CommandError> {
+    if weave.radius == 0 {
+        return Err(CommandError::ZeroExtent);
+    }
+    if radius_cells(weave.radius) > MAX_BRUSH_CELLS {
+        return Err(CommandError::BrushTooLarge);
+    }
+    let Some((min_x, max_x, min_z, max_z)) = weave_xz_footprint(weave) else {
+        return Err(CommandError::BrushTooLarge);
+    };
+    if !footprint_fits_slots(min_x, max_x, min_z, max_z) {
+        return Err(CommandError::BrushTooLarge);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     let cells = match brush.shape {
-        BrushShape::Sphere | BrushShape::Capsule => {
-            let d = u32::from(brush.radius).saturating_mul(2).saturating_add(1);
-            d.saturating_mul(d).saturating_mul(d)
+        BrushShape::Sphere => radius_cells(brush.radius),
+        BrushShape::Capsule => {
+            let radius = u32::from(brush.radius);
+            let axis = |half: u16| {
+                u32::from(half)
+                    .saturating_add(radius)
+                    .saturating_mul(2)
+                    .saturating_add(1)
+            };
+            axis(brush.half_extents[0])
+                .saturating_mul(axis(brush.half_extents[1]))
+                .saturating_mul(axis(brush.half_extents[2]))
         }
         BrushShape::Box => {
             let x = u32::from(brush.half_extents[0])
@@ -145,6 +325,17 @@ fn validate_brush(brush: Brush) -> Result<(), CommandError> {
     }
     if cells > MAX_BRUSH_CELLS {
         return Err(CommandError::BrushTooLarge);
+    }
+    let Some((min_x, max_x, min_z, max_z)) = xz_footprint(brush) else {
+        return Err(CommandError::BrushTooLarge);
+    };
+    if !footprint_fits_slots(min_x, max_x, min_z, max_z) {
+        return Err(CommandError::BrushTooLarge);
+    }
+    for (origin, extent) in brush.origin.into_iter().zip(notice_extents(brush)) {
+        if !fits_extent(origin, extent) {
+            return Err(CommandError::BrushTooLarge);
+        }
     }
     Ok(())
 }

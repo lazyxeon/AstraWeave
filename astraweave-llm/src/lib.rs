@@ -3049,7 +3049,7 @@ mod tests {
     /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
     /// compared with `unraw()`. Whitespace and comments between the keyword
     /// and the name still count, including a newline, a line comment, a
-    /// nested block comment, U+0085, U+2028, and U+2029. Zero of either item
+    /// nested block comment, U+0085, U+2028, U+2029, U+200E, and U+200F. Zero of either item
     /// fails, and so does a second one. The attribute directly above the item
     /// is its last outer
     /// attribute, and that attribute has to parse as `cfg(feature = "ollama")`
@@ -3588,6 +3588,116 @@ mod tests {
         assert_second_struct(&read_wait_fixture(
             "struct /* between\n/* nested */\n*/ ReadWait {}\n",
         ));
+    }
+
+    /// U+200E between the keyword and the name is Rust token whitespace.
+    #[test]
+    fn ollama_gate_counts_a_left_to_right_mark() {
+        assert_second_struct(&read_wait_fixture("struct\u{200e}ReadWait {}\n"));
+    }
+
+    /// U+200F between the keyword and the name is Rust token whitespace.
+    #[test]
+    fn ollama_gate_counts_a_right_to_left_mark() {
+        assert_second_struct(&read_wait_fixture("struct\u{200f}ReadWait {}\n"));
+    }
+
+    /// A gate that sits only inside a block comment is not the item's attribute.
+    #[test]
+    fn ollama_gate_rejects_a_gate_inside_a_block_comment() {
+        let src = "/*\n#[cfg(feature = \"ollama\")]\n*/ struct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n";
+        assert_missing_gate(src, "struct ReadWait");
+    }
+
+    /// The attribute on the line above binds to the earlier item, so the
+    /// struct on that line is ungated.
+    #[test]
+    fn ollama_gate_rejects_an_earlier_item_on_the_struct_line() {
+        for tail in [
+            "#[cfg(feature = \"ollama\")]\nconst _: () = (); pub struct ReadWait {}\n",
+            "#[cfg(feature = \"ollama\")]\nconst C: char = ';'; pub struct ReadWait {}\n",
+        ] {
+            let src = format!("{tail}#[cfg(feature = \"ollama\")]\nfn next_read_wait() {{}}\n");
+            assert_missing_gate(&src, "struct ReadWait");
+        }
+    }
+
+    /// The gate may share the keyword's line. `pub` may sit between them.
+    /// U+200E between the attribute and the keyword is Rust whitespace.
+    #[test]
+    fn ollama_gate_accepts_a_gate_on_the_items_line() {
+        let src = "#[cfg(feature = \"ollama\")] pub struct ReadWait {}\n#[cfg(feature = \"ollama\")] pub fn next_read_wait() {}\n";
+        assert_eq!(ollama_gate_error(src, "struct ReadWait"), None);
+        assert_eq!(ollama_gate_error(src, "fn next_read_wait"), None);
+        let marked = "#[cfg(feature = \"ollama\")]\u{200e}struct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n";
+        assert_eq!(ollama_gate_error(marked, "struct ReadWait"), None);
+    }
+
+    /// Gate text inside a string is not the item's attribute.
+    #[test]
+    fn ollama_gate_rejects_a_gate_inside_a_string() {
+        for tail in [
+            "const S: &str = r#\"\n#[cfg(feature = \"ollama\")]\n\"#; pub struct ReadWait {}\n",
+            "const S: &str = r##\"\n#[cfg(feature = \"ollama\")]\n\"##; pub struct ReadWait {}\n",
+            "const S: &[u8] = br#\"\n#[cfg(feature = \"ollama\")]\n\"#; pub struct ReadWait {}\n",
+            "const S: &str = r\"\nollama\n\"; pub struct ReadWait {}\n",
+            "const S: &str = \"\n#[cfg(feature = \\\"ollama\\\")]\n\"; pub struct ReadWait {}\n",
+            "const S: &[u8] = b\"\n#[cfg(feature = \\\"ollama\\\")]\n\"; pub struct ReadWait {}\n",
+        ] {
+            let src = format!("{tail}#[cfg(feature = \"ollama\")]\nfn next_read_wait() {{}}\n");
+            assert_missing_gate(&src, "struct ReadWait");
+        }
+    }
+
+    /// `#[cfg(test)]` on an earlier item does not skip the following `mod tests`.
+    #[test]
+    fn ollama_gate_keeps_a_struct_when_cfg_test_does_not_apply() {
+        let item = "#[cfg(test)]\nstruct Foo;\nmod tests {\npub struct ReadWait {}\n}\n";
+        assert_second_struct(&read_wait_fixture(item));
+    }
+
+    /// A stacked outer attribute does not cancel `#[cfg(test)]` on `mod tests`.
+    #[test]
+    fn ollama_gate_skips_a_stacked_test_attribute() {
+        let src = read_wait_fixture(
+            "#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\npub struct ReadWait {}\n}\n",
+        );
+        assert_eq!(ollama_gate_error(&src, "struct ReadWait"), None);
+    }
+
+    /// Visibility and U+200E do not stop the skip of `#[cfg(test)] mod tests`.
+    /// `#[cfg(all(test))]` and `mod r#tests` are not that skip.
+    #[test]
+    fn ollama_gate_skips_a_visible_test_module() {
+        let forms = [
+            "#[cfg(test)]\npub mod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(test)]\npub(crate) mod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(test)]\npub(super) mod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(test)]\npub(self) mod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(test)]\npub(in crate) mod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(test)]\npub(\nin\ncrate\n) mod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(test)]\u{200e}mod\u{200e}tests {\npub struct ReadWait {}\n}\n",
+        ];
+        for form in forms {
+            let src = read_wait_fixture(form);
+            assert_eq!(
+                ollama_gate_error(&src, "struct ReadWait"),
+                None,
+                "test module was scanned: {form:?}"
+            );
+        }
+    }
+
+    /// `#[cfg(all(test))] mod tests` is not the skipped module. The struct
+    /// inside it counts.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_cfg_all_test_mod() {
+        for form in [
+            "#[cfg(all(test))]\nmod tests {\npub struct ReadWait {}\n}\n",
+            "#[cfg(all(\n test\n))]\nmod tests {\npub struct ReadWait {}\n}\n",
+        ] {
+            assert_second_struct(&read_wait_fixture(form));
+        }
     }
 
     /// A `struct ReadWait` written in a `macro_rules!` body is an ungated item.

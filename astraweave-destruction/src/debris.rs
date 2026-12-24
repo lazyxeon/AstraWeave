@@ -3,6 +3,7 @@
 use astraweave_math::Fixed64;
 
 use crate::budget::{MAX_SIM_DEBRIS, SLEEP_TICKS, TICK_HZ};
+use crate::command::{take_i64, take_u16, take_u64, take_u8, CommandError};
 use crate::graph::{dist2, SupportNode};
 use crate::terrain::Terrain;
 
@@ -77,9 +78,12 @@ impl DebrisPool {
         {
             return;
         }
+        let Some(next) = self.next_id.checked_add(1) else {
+            return;
+        };
         let index = self.free_index().unwrap_or_else(|| self.evict());
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = next;
         self.slots[index] = DebrisSlot {
             occupied: true,
             id,
@@ -144,6 +148,111 @@ impl DebrisPool {
 
     fn free_index(&self) -> Option<usize> {
         self.slots.iter().position(|slot| !slot.occupied)
+    }
+
+    pub(crate) fn write_saved(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.next_id.to_le_bytes());
+        for slot in &self.slots {
+            out.push(u8::from(slot.occupied));
+            out.extend_from_slice(&slot.id.to_le_bytes());
+            out.extend_from_slice(&slot.source_node.to_le_bytes());
+            out.extend_from_slice(&slot.born_tick.to_le_bytes());
+            for axis in slot.pos {
+                out.extend_from_slice(&axis.raw().to_le_bytes());
+            }
+            for axis in slot.vel {
+                out.extend_from_slice(&axis.raw().to_le_bytes());
+            }
+            for axis in slot.ang {
+                out.extend_from_slice(&axis.raw().to_le_bytes());
+            }
+            for axis in slot.half {
+                out.extend_from_slice(&axis.raw().to_le_bytes());
+            }
+            out.extend_from_slice(&slot.sleep_held.to_le_bytes());
+            out.extend_from_slice(&slot.age.to_le_bytes());
+            out.push(slot.lod as u8);
+        }
+    }
+
+    pub(crate) fn read_saved<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], CommandError> {
+        let (next_id, mut bytes) = take_u64(bytes)?;
+        let mut slots = [DebrisSlot::empty(); MAX_SIM_DEBRIS];
+        for slot in &mut slots {
+            let (occupied, rest) = take_u8(bytes)?;
+            let (id, rest) = take_u64(rest)?;
+            let (source_node, rest) = take_u64(rest)?;
+            let (born_tick, rest) = take_u64(rest)?;
+            let (px, rest) = take_i64(rest)?;
+            let (py, rest) = take_i64(rest)?;
+            let (pz, rest) = take_i64(rest)?;
+            let (vx, rest) = take_i64(rest)?;
+            let (vy, rest) = take_i64(rest)?;
+            let (vz, rest) = take_i64(rest)?;
+            let (ax, rest) = take_i64(rest)?;
+            let (ay, rest) = take_i64(rest)?;
+            let (az, rest) = take_i64(rest)?;
+            let (hx, rest) = take_i64(rest)?;
+            let (hy, rest) = take_i64(rest)?;
+            let (hz, rest) = take_i64(rest)?;
+            let (sleep_held, rest) = take_u16(rest)?;
+            let (age, rest) = take_u16(rest)?;
+            let (lod, rest) = take_u8(rest)?;
+            slot.occupied = occupied != 0;
+            slot.id = id;
+            slot.source_node = source_node;
+            slot.born_tick = born_tick;
+            slot.pos = [
+                Fixed64::from_raw(px),
+                Fixed64::from_raw(py),
+                Fixed64::from_raw(pz),
+            ];
+            slot.vel = [
+                Fixed64::from_raw(vx),
+                Fixed64::from_raw(vy),
+                Fixed64::from_raw(vz),
+            ];
+            slot.ang = [
+                Fixed64::from_raw(ax),
+                Fixed64::from_raw(ay),
+                Fixed64::from_raw(az),
+            ];
+            slot.half = [
+                Fixed64::from_raw(hx),
+                Fixed64::from_raw(hy),
+                Fixed64::from_raw(hz),
+            ];
+            slot.sleep_held = sleep_held;
+            slot.age = age;
+            slot.lod = match lod {
+                1 => DebrisLod::Rigid,
+                2 => DebrisLod::Proxy,
+                3 => DebrisLod::Merged,
+                _ => return Err(CommandError::BadSnapshot),
+            };
+            bytes = rest;
+        }
+        let mut max_id = None;
+        for (index, slot) in slots.iter().enumerate() {
+            if !slot.occupied {
+                continue;
+            }
+            if slots[..index]
+                .iter()
+                .any(|prev| prev.occupied && prev.id == slot.id)
+            {
+                return Err(CommandError::BadSnapshot);
+            }
+            max_id = Some(max_id.map_or(slot.id, |max: u64| max.max(slot.id)));
+        }
+        if let Some(max_id) = max_id {
+            if next_id <= max_id {
+                return Err(CommandError::BadSnapshot);
+            }
+        }
+        self.slots = slots;
+        self.next_id = next_id;
+        Ok(bytes)
     }
 
     fn evict(&mut self) -> usize {
