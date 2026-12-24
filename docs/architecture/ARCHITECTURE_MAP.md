@@ -969,7 +969,7 @@ These are decisional questions that cross subsystem boundaries or affect the bro
 ## Revision History
 
 ### v0.8.15 (2026-10-29)
-`miri.yml` lists ecs `--lib`, ecs `--tests`, sdk `--lib --tests`, core, physics (non-blocking until #558), and ai. `miri-ecs-hotpath` runs on pull requests that touch BlobVec, SparseSet, or Archetype. Nightly is `.github/rust-nightly-channel` (#560).
+`miri.yml` lists ecs `--lib`, ecs `--tests`, sdk `--lib --tests`, core, physics (non-blocking until #558), and ai. `miri-ecs-hotpath` runs on pull requests that touch BlobVec, SparseSet, Archetype, ComponentMeta, or `tests/archetype_blob_soundness.rs`. Nightly is `.github/rust-nightly-channel` (#560).
 
 ### v0.8.14 (2026-10-17)
 Rebased onto `cbb314b9`. #353 vendors `third_party/candle-core` 0.8.4 pinned to `zip` 9.0.3. No audit ignore for the three zip advisories. #324 is closed. The fix is #353.
