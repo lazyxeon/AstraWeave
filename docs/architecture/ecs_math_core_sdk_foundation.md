@@ -8,8 +8,8 @@ domain: core
 lifecycle_status: active
 integration_status: wired
 owns: [astraweave-alloc, astraweave-core, astraweave-ecs, astraweave-math, astraweave-sdk]
-doc_version: "1.21"
-last_verified_commit: bf0bd882c3bd65e3d6d1d658968fbf558aaa0188
+doc_version: "1.22"
+last_verified_commit: 547abacb24c7a1ebecb0cfb36c4731d166bd548d
 ---
 
 # Architecture Trace: ECS Substrate + Math / Core / SDK Primitives
@@ -20,12 +20,14 @@ last_verified_commit: bf0bd882c3bd65e3d6d1d658968fbf558aaa0188
 |---|---|
 | **System name** | ECS substrate + Math / Core / SDK primitives (foundation layer) |
 | **Primary crates** | `astraweave-ecs`, `astraweave-math`, `astraweave-core`, `astraweave-sdk` |
-| **Document version** | 1.21 |
-| **Last verified against commit** | `bf0bd882c3bd65e3d6d1d658968fbf558aaa0188` |
+| **Document version** | 1.22 |
+| **Last verified against commit** | `547abacb24c7a1ebecb0cfb36c4731d166bd548d` |
 | **Last verified date** | 2026-12-24 |
 | **Status** | Active foundation. `astraweave-ecs` and `astraweave-math` are canonical; `astraweave-core` contains a canonical schema **plus** a transitional legacy `World` that bridges to ECS; `astraweave-sdk` is a stable C ABI surface with a single in-tree consumer (`examples/sdk_c_harness`) and an otherwise out-of-tree audience. |
 | **Owner notes** | This trace covers four related-but-distinct foundation crates as one document, per Andrew's request. Note: the doc is a foundation **layer**, not a single tightly-coupled system. Per-crate roles are kept distinct throughout. Deep investigation pass 2026-05-10 resolved the `lib_new.rs` status, corrected the SDK-consumer claim (one in-tree example exists), added the loom-tests + `simd`-feature-no-op findings, and refined Invariant 8 against the actual JSON-serializer code paths.<br><br>**R-series M1 trace-honesty (2026-06-30) — per-crate verified verdicts (the group `active/wired` front-matter syncs to the primary crate `astraweave-core` only):** `astraweave-core`, `astraweave-ecs`, `astraweave-sdk` are **VERIFIED-PRODUCTION** (`sdk` via the R3 island-by-design FFI boundary carve-out). **`astraweave-math` is a production dependency** of `astraweave-destruction`, `astraweave-combat`, and `aravath_runtime`, and `examples/physics_demo3d` imports `Fixed64`. `astraweave-core` declares it as a dev-dependency for `tests/replay_hash.rs`. `examples/profiling_demo` declares it and does not import it. `astraweave-alloc` is **WIRED-BUT-UNTESTED** (0 tests). |
 
+> **Revision notice — 2026-12-24 (v1.22).** Rechecked against `547abacb`. Section 7 says production `World` creates Box archetypes and does not create BlobVec archetypes. SDK cites name `aw_world_tick` at `astraweave-sdk/src/lib.rs:178-243` and the reusable buffers at `141-143`. Gameplay, physics, render, and the editor depend on `glam`, not `astraweave-math`. The editor row lists `astraweave-core::World` and does not list `WorldSnapshot` or ECS `Entity`.
+>
 > **Revision notice — 2026-12-24 (v1.21).** Rechecked against `bf0bd882`. `lib_new.rs` is 16 lines. `World::insert` still builds Box archetypes; `World` does not create BlobVec archetypes in production. `astraweave-core/tests/` has 14 `.rs` files. Workspace consumers of `astraweave-math` include `astraweave-destruction`, `astraweave-combat`, `aravath_runtime`, and `examples/physics_demo3d`. The weekly Miri row is `ARCHITECTURE_MAP.md:828`.
 >
 > **Revision notice — 2026-12-23 (v1.20).** `Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage is not registered; it does not silent-drop. Pull-request Miri also runs when `system_param.rs` changes, and the hot-path job includes `system_param::`. The Miri path and filter landed in `3ec15d38b`.
@@ -133,7 +135,7 @@ There are several distinct flows through this layer. The first is the canonical 
     │
     │ aw_world_tick(handle, dt) advances world.tick(dt),
     │   computes SimpleSnapshot + SimpleDelta, invokes registered callbacks
-    │   file: astraweave-sdk/src/lib.rs:175-241
+    │   file: astraweave-sdk/src/lib.rs:178-243
     ▼
 [Host receives NUL-terminated UTF-8 JSON via callback]
     or polls aw_world_snapshot_json(handle, buf, len)
@@ -264,12 +266,12 @@ There are several distinct flows through this layer. The first is the canonical 
 |---|---|---|---|
 | `astraweave-ai` | `App`, `World`, `EntityBridge`, `WorldSnapshot`, `PlanIntent`, `ToolRegistry` | AI orchestrators read snapshots, emit plan intents | `astraweave-ai/src/ai_arbiter.rs` (consumer); `build_app_with_ai` is the canonical entry point per `ARCHITECTURE_MAP.md:219` |
 | `astraweave-behavior` | `World`, `Entity` from ECS | Behavior tree execution context | `astraweave-behavior/src/ecs.rs` |
-| `astraweave-gameplay` | `World`, `Entity`, `EntityBridge`, combat math from `astraweave-math` | Combat physics, weaving, items | `astraweave-gameplay/src/ecs.rs`, `astraweave-gameplay/src/veilweaver_tutorial.rs` |
+| `astraweave-gameplay` | `World`, `Entity`, `EntityBridge`, `glam` math | Combat physics, weaving, items | `astraweave-gameplay/src/ecs.rs`, `astraweave-gameplay/src/veilweaver_tutorial.rs`. `Cargo.toml` depends on `glam` and does not depend on `astraweave-math`. |
 | `astraweave-scene` | `World`, `Entity`, `Transform` (in scene), components | Scene streaming, partitioning | `astraweave-scene/src/lib.rs` |
 | `astraweave-persistence-ecs` | `World`, `Entity` from ECS, all `ecs_components` | Save/load entire ECS state | `astraweave-persistence-ecs/src/lib.rs` |
 | `astraweave-net-ecs` | `World`, `Entity` from ECS, change ticks | Snapshot/delta network replication | `astraweave-net-ecs/src/lib.rs` |
-| `astraweave-physics` | `astraweave-math` SIMD ops (vec/mat); `Entity` from ECS via `astraweave-gameplay::ecs` | Rapier3D bridge, character controllers | Physics does not depend on core's legacy World directly |
-| `astraweave-render` | `astraweave-math` SIMD ops; `Entity` from ECS via scene/gameplay | Math for transforms, camera, lighting | Render is independent of `astraweave-core` schema |
+| `astraweave-physics` | `glam` math; ECS `World` and `Entity` when the `ecs` feature is on | Rapier3D bridge, character controllers | Physics does not depend on core's legacy World directly. `Cargo.toml` depends on `glam` and does not depend on `astraweave-math`. The optional `ecs` feature depends on `astraweave-ecs` (`astraweave-physics/src/ecs.rs`). |
+| `astraweave-render` | `glam` math; `astraweave-ecs` | Math for transforms, camera, lighting | Render is independent of `astraweave-core` schema. `Cargo.toml` depends on `glam` and `astraweave-ecs`, and does not depend on `astraweave-math`. |
 | `astraweave-llm` (feature-gated) | `WorldSnapshot`, `PlanIntent`, `CompanionState` | LLM prompt construction and tool-call output | `WorldSnapshot` field names hard-coded in prompts |
 | `astraweave-director` | `WorldSnapshot`, `PlanIntent` | Director-mode planning | `astraweave-director/src/lib.rs` |
 | `astraweave-ipc` | `WorldSnapshot`, `PlanIntent` | IPC bridge for external orchestrators | `astraweave-ipc/src/lib.rs` |
@@ -277,7 +279,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | `astraweave-observability` | `World`, `Entity` from ECS | Telemetry hooks | `astraweave-observability/src/lib.rs` |
 | `astraweave-security` | `World`, `Entity` from ECS | Capability checks | `astraweave-security/src/lib.rs` |
 | `astraweave-stress-test` | `World`, `Entity` from ECS | Stress harness | `astraweave-stress-test/src/lib.rs` |
-| `tools/aw_editor` | `astraweave-core::World`, `WorldSnapshot`, ECS `Entity`, `astraweave-math` SIMD | Editor runtime, scene state, command system | `tools/aw_editor/src/runtime.rs`, `tools/aw_editor/src/scene_state.rs`, `tools/aw_editor/src/command.rs` |
+| `tools/aw_editor` | `astraweave-core::World`, `astraweave-core::Entity`, `astraweave_ecs::App`, `glam` | Editor runtime, scene state, command system | `tools/aw_editor/src/runtime.rs`, `tools/aw_editor/src/scene_state.rs`, `tools/aw_editor/src/command.rs`. The editor tree does not mention `WorldSnapshot` or `astraweave_ecs::Entity`. `Cargo.toml` depends on `glam` and does not depend on `astraweave-math`. |
 | Examples (`hello_companion`, `ecs_ai_showcase`, `profiling_demo`, `weaving_playground`, etc.) | `App`, `build_app`, `WorldSnapshot`, math primitives | Flagship demos | Example crates under `examples/` |
 | External hosts (C, C++, C#, …) | `aw_world_create/destroy/tick/snapshot_json/submit_intent_json` C ABI | Embedded engine instance | `astraweave-sdk` is the engine-exposure path for non-Rust callers. Workspace-wide audit (2026-05-10): exactly one in-tree consumer — `examples/sdk_c_harness/Cargo.toml:9` depends on `astraweave-sdk` and `examples/sdk_c_harness/src/main.rs:4-8` links the FFI surface via `#[link(name = "astraweave_sdk", kind = "static")]` and `extern "C"` declarations for `aw_version` and `aw_version_string`. No other Rust crate `use`s the SDK |
 
@@ -415,7 +417,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Date:** Date of original decision not recovered. BlobVec capacity-check refinement landed in commit `d8e2df210` ("fix: optimize archetype component lookup and adjust BlobVec capacity check"). Property/fuzz hardening landed in `18dc462d3`.
 - **Status:** Accepted (in active code)
 - **Context:** Stated goals are documented in two places: (1) `astraweave-ecs/src/lib.rs:1-32` module header cites "Archetype-based storage for cache-friendly iteration (like Bevy/Flecs)" and "Deterministic execution via fixed schedules and ordered iteration"; (2) `docs/src/architecture/ecs.md:1-3, 87-131` documents archetype semantics and per-archetype dual storage. BlobVec is explicitly framed there as "Components stored in contiguous byte arrays. Requires component registration but provides 2-10× faster iteration" (`docs/src/architecture/ecs.md:117`).
-- **Decision:** Components live in archetype columns keyed by sorted `Vec<TypeId>`. Each archetype provides two storage modes: `Vec<Box<dyn Any>>` (always available) and contiguous `BlobVec` (after `register_component::<T: Clone>` is called).
+- **Decision:** Components live in archetype columns keyed by sorted `Vec<TypeId>`. `Archetype` supports `Vec<Box<dyn Any>>` and contiguous `BlobVec`. Production `World` creates Box archetypes through `get_or_create_archetype` and does not create BlobVec archetypes. `World::register_component::<T: Clone>()` records metadata and does not switch `World` onto BlobVec. BlobVec archetypes are created by `get_or_create_archetype_with_blob` in tests.
 - **Alternatives considered:** Bevy and Flecs are cited as inspirations in `astraweave-ecs/src/lib.rs:1-4`; no detailed alternative-architecture record (e.g. sparse-set-only à la EnTT) is present in available sources.
 - **Consequences:** Cache-friendly iteration; structural changes (insert/remove) require moving the entity to a different archetype, which is implemented in `move_entity_to_new_archetype` (`astraweave-ecs/src/lib.rs:315-387`). BlobVec adds substantial `unsafe` (manual `Layout`, drop function pointers, raw pointer arithmetic) — mitigated by Kani proofs in `astraweave-ecs/src/blob_vec_kani.rs`. Lazy-init `Option<HashMap<TypeId, BlobVec>>` was retained after a measured +388% spawn/despawn regression (`astraweave-ecs/src/archetype.rs:60-66`).
 
@@ -481,7 +483,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Context:** `astraweave-sdk` exposes the engine to non-Rust hosts (C, C++, C#, Python, …) through a `cbindgen`-compatible interface. The audience and supported FFI languages are stated in the module header at `astraweave-sdk/src/lib.rs:1-32`. Deeper rationale for choosing C ABI over gRPC, WebAssembly, or raw shared-library Rust exports is not recorded in available sources.
 - **Decision:** A small set of opaque-handle functions (`aw_world_create/destroy/tick/snapshot_json/submit_intent_json` plus version/callback helpers) carrying state as UTF-8 NUL-terminated JSON.
 - **Alternatives considered:** The `GameAdapter` trait at `astraweave-sdk/src/lib.rs:65-68` carries a comment "future: hooks for feeding snapshots, receiving intents via IPC (gRPC/WebSocket)" — indicating gRPC and WebSocket are tracked as future expansions, not abandoned alternatives. No explicit pros/cons record was found.
-- **Consequences:** Stable cross-language surface, JSON serialisation overhead per tick, every entry point is `unsafe` from the Rust side. Reusable per-tick `json_buf`/`changed_buf`/`removed_buf` (`astraweave-sdk/src/lib.rs:138-141`) avoid per-tick allocation.
+- **Consequences:** Stable cross-language surface, JSON serialisation overhead per tick, every entry point is `unsafe` from the Rust side. Reusable per-tick `json_buf`/`changed_buf`/`removed_buf` (`astraweave-sdk/src/lib.rs:141-143`) avoid per-tick allocation.
 
 ---
 
@@ -525,7 +527,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **`World::spawn` / `World::despawn`**: Amortized O(1) via free list; involves archetype lookup and SparseSet update. The cached `empty_archetype_id` at `astraweave-ecs/src/lib.rs:129-130, 204-212` avoids per-spawn signature creation and HashMap lookup.
 - **Structural changes (insert/remove)**: O(component_count) for the new signature plus the cost of moving the entity to a new archetype. CommandBuffer batches these.
 - **`Schedule::run`**: One traversal of stages × systems per tick. Cost is dominated by the systems themselves.
-- **SDK `aw_world_tick`**: Includes legacy `World::tick` plus optional JSON snapshot serialization and delta computation. Reusable buffers (`astraweave-sdk/src/lib.rs:138-141`) avoid per-tick allocation; JSON serialization to `json_buf` via `serde_json::to_writer` (`lib.rs:190, 228`).
+- **SDK `aw_world_tick`**: Includes legacy `World::tick` plus optional JSON snapshot serialization and delta computation. Reusable buffers (`astraweave-sdk/src/lib.rs:141-143`) avoid per-tick allocation; JSON serialization to `json_buf` via `serde_json::to_writer` (`lib.rs:190, 228`).
 
 ### Resource ownership
 - **`astraweave_ecs::World`**: One per `App` (`astraweave-ecs/src/lib.rs:815-816`). Lifetime = App lifetime.
@@ -591,6 +593,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Version | Date | Change |
 |---|---|---|
+| 1.22 | 2026-12-24 | Section 7 records that production `World` creates Box archetypes and does not create BlobVec archetypes. SDK cites name `178-243` and `141-143`. Gameplay, physics, render, and the editor consume `glam`, not `astraweave-math`. The editor row drops `WorldSnapshot` and ECS `Entity`. Stamp names parent `547abacb`. |
 | 1.21 | 2026-12-24 | Rechecked `lib_new.rs` (16 lines), `World` Box storage, core test count, math consumers, and `ARCHITECTURE_MAP.md` line cites. Stamp names parent `bf0bd882`. |
 | 1.20 | 2026-12-23 | `Schedule::add_system` returns `Err(UnknownStage)` in every profile. Pull-request Miri covers `system_param.rs` / `system_param::`. The Miri path change is `3ec15d38b`. |
 | 1.19 | 2026-12-20 | `Query2Mut::new` panics unless `A` and `B` are distinct. Matching archetypes capture disjoint column pointers once. `Query2Mut` writes `A` without `stamp_change_tick`. Stamp names parent `8464bd9f`. |

@@ -877,7 +877,7 @@ Frame Start
 | **Trace toolkit prompts** | `docs/architecture/_meta/` (5 templates) |
 | AI orchestration | `astraweave-ai/src/{orchestrator,tool_sandbox,core_loop,ai_arbiter,llm_executor}.rs` |
 | WorldSnapshot definition | `astraweave-core/src/schema.rs:270` (`pub struct WorldSnapshot`) |
-| ECS internals | `astraweave-ecs/src/{archetype,blob_vec,entity_allocator,events,parallel}.rs` |
+| ECS internals | `astraweave-ecs/src/{archetype,blob_vec,entity_allocator,events}.rs` |
 | Rendering pipeline (engine) | `astraweave-render/src/{renderer,frame_graph,graph,hdr_pipeline,clustered,shadow_csm}.rs` |
 | Engine renderer public API | `astraweave-render/src/lib.rs` (re-exports section) — but check `lib.rs:251-253` for explicit non-re-export of `material_library::Material` |
 | Physics engine | `astraweave-physics/src/{lib (PhysicsWorld + CharacterController),character_controller,spatial_hash (DORMANT)}.rs` |
