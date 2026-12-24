@@ -11,7 +11,7 @@ runtime_edges:
   - to: astraweave-water
     note: "buoyancy (apply_buoyancy_forces, lib.rs:1467) consumes WaterQuery/AnalyticWater"
 owns: [astraweave-physics]
-doc_version: "1.17"
+doc_version: "1.18"
 last_verified_commit: d0539b08
 ---
 
@@ -23,7 +23,7 @@ last_verified_commit: d0539b08
 |---|---|
 | **System name** | Physics (Rigid Body Simulation + Subsystems) |
 | **Primary crates** | `astraweave-physics` (12 source files / 26,624 LoC, counted at `d0539b08`, excluding `mutation_tests.rs`), wraps `rapier3d 0.22` |
-| **Document version** | 1.17 |
+| **Document version** | 1.18 |
 | **Last verified against commit** | `d0539b08` |
 | **Last verified date** | 2026-10-21 |
 | **Status** | **Active core** (`PhysicsWorld` + `CharacterController` + Rapier broadphase) **with feature-gated and dormant subsystems** (async-physics, ECS plugin, in-house SpatialHash). The core rigid-body / character / raycast surface is production-wired through `astraweave-gameplay` and `astraweave-npc`. 1.14: `destruction.rs`, `DestructionManager`, and `benches/destruction.rs` are removed. `process_destructible_hits` was an empty `PhysicsWorld` method in `lib.rs` and is deleted. `PhysicsWorld` does not write `DestructionCommand`. `break_destructible` only removes the Rapier body. Fracture lives in `astraweave-destruction` and is not called from `PhysicsWorld`. 1.3: `PhysicsWorld::remove_body` is the shared removal path; `break_destructible` delegates to it. `aravath_runtime` uses it to replace chunk trimeshes. Several subsystems (projectile, ragdoll, vehicle, environment, cloth) are independent managers with rich APIs but limited production wiring. The `SpatialHash` module is **dormant** despite being advertised in the crate doc-comment. |
@@ -458,6 +458,7 @@ Public modules, in `lib.rs` declaration order: `deformed`, `traversal`, `async_s
 | 20 | Crate uses `#![forbid(unsafe_code)]`; no unsafe blocks in any of the source files | Yes (compile-time + grep) | `lib.rs:1` |
 | 21 | Rapier is built with `enhanced-determinism`, and the character jump impulse and slope angle use `libm` | Yes (Cargo.toml + `detmath.rs`) | Root `Cargo.toml` `rapier3d` features include `enhanced-determinism` (`simba/libm_force`, `parry3d/enhanced-determinism`). `jump` calls `detmath::sqrt`. The ground snap calls `detmath::acos`. `build.rs` rejects `target-cpu=native` and `fma`. |
 | 22 | `PhysicsWorld::step` and `step_internal` do not read `GravityManager` | Yes | `gravity.rs` is removed (#330). `step` reads the Rapier vector on `PhysicsWorld`. There is no zone `HashMap` in this crate. |
+| 23 | `apply_radial_impulse` writes only a finite linear impulse. A zero or non-finite biased direction falls back to `Vec3::Y` via `normalize_or`. A non-finite impulse is skipped | Yes (code + tests) | `lib.rs` `apply_radial_impulse`. Regression tests cover a body below the center with `upward_bias == 0.5`, a coincident center, non-finite inputs, and repeatable velocity/transform. |
 
 ---
 
@@ -544,6 +545,8 @@ Per inline `lib.rs:1071-1075`: "Allocation-measurement instrumentation (audit 20
 ---
 
 ## 12. Maintenance Notes
+
+**Revision 1.18 (2026-12-24):** Invariant 23: `apply_radial_impulse` falls back to `Vec3::Y` when the biased direction is zero or non-finite, and it skips a non-finite impulse so a Rapier body cannot take a NaN velocity from that call.
 
 **Revision 1.17 (2026-10-21):** §1 line counts are the `d0539b08` `wc -l` (12 sources, 26,624 lines, excluding `mutation_tests.rs`). `lib.rs` is 5,708. `environment.rs` is 2,263. `apply_buoyancy_forces` is line 1467. `remove_body` is line 1652. §1 no longer lists `process_destructible_hits` as a symbol of `destruction.rs`.
 
