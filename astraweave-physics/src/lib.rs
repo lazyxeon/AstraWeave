@@ -3475,7 +3475,7 @@ mod tests {
             Layers::DEFAULT,
         );
 
-        // NaN center/radius never collect the body (`distance < radius` is false).
+        // Non-finite center/radius return before collection.
         assert_radial_impulse_skipped(
             &mut pw,
             id,
@@ -3486,7 +3486,7 @@ mod tests {
             "NaN center",
         );
         assert_radial_impulse_skipped(&mut pw, id, Vec3::ZERO, f32::NAN, 100.0, 0.0, "NaN radius");
-        // Non-finite force or bias skips apply even though the body is in range.
+        // Non-finite force or bias also return before collection.
         assert_radial_impulse_skipped(&mut pw, id, Vec3::ZERO, 10.0, f32::NAN, 0.0, "NaN force");
         assert_radial_impulse_skipped(
             &mut pw,

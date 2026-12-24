@@ -240,11 +240,11 @@ Note: This path requires `astraweave-physics/features = ["ecs"]` to be enabled b
 | Source system | Interface | Data | Notes |
 |---|---|---|---|
 | Game loop tick | `physics_world.step()` (`lib.rs:1039`) | None (uses internal state) | Caller-driven; one tick per `step()` call |
-| Game logic | `physics_world.apply_force(id, force)`, `apply_impulse(id, impulse)`, `set_velocity(id, vel)`, `set_body_position(id, pos)` (`lib.rs:1133-1146`) | `BodyId`, `Vec3` | Mutate body state before next step |
+| Game logic | `physics_world.apply_force(id, force)`, `apply_impulse(id, impulse)`, `set_velocity(id, vel)`, `set_body_position(id, pos)` (`lib.rs:1133, :1141, :1156, :1705`) | `BodyId`, `Vec3` | Mutate body state before next step |
 | Game logic | `physics_world.control_character(id, desired_move, dt, climb)` (`lib.rs:1247`) | `BodyId`, `Vec3`, `f32`, `bool` | Kinematic character path, called once per tick per character |
 | Game logic | `physics_world.jump(id, height)` (`lib.rs:1239`) | `BodyId`, `f32` | Queues a jump via `jump_buffer_timer` + `pending_jump_velocity`; consumed on next `control_character` |
 | Construction | `PhysicsWorld::new(Vec3)` or `PhysicsWorld::from_config(PhysicsConfig)` (`lib.rs:931, :967`) | `Vec3` gravity or full `PhysicsConfig` | Single owner; one `PhysicsWorld` per simulation domain |
-| Construction | `add_dynamic_box(pos, half, mass, groups)`, `add_static_trimesh(verts, indices, groups)`, `add_character(pos, half)`, `create_ground_plane(half, friction)`, `add_destructible_box(pos, half, mass, health, break_impulse)` (`lib.rs:1220, :1154, :1199, :1139, :1669`) | Vec3 transforms, geometry, `Layers` | Returns `BodyId`; tags body kind |
+| Construction | `add_dynamic_box(pos, half, mass, groups)`, `add_static_trimesh(verts, indices, groups)`, `add_character(pos, half)`, `create_ground_plane(half, friction)`, `add_destructible_box(pos, half, mass, health, break_impulse)` (`lib.rs:1220, :1199, :1244, :1184, :1669`) | Vec3 transforms, geometry, `Layers` | Returns `BodyId`; tags body kind |
 | Construction | `add_joint(body1, body2, joint_type)` (`lib.rs:1810`) | `BodyId × BodyId × JointType` | Returns `JointId(0)` on failure |
 | Construction | `add_buoyancy(body, volume, drag)` (`lib.rs:1413`) | `BodyId`, `f32`, `f32` | Caller must ensure body has positive mass |
 
