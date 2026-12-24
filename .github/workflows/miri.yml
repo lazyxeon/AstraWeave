@@ -47,6 +47,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   miri-ecs:
     name: Miri - astraweave-ecs
@@ -54,7 +57,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -62,7 +67,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -94,7 +99,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -102,7 +109,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -126,7 +133,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -134,7 +143,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -172,7 +181,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -183,7 +194,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -207,7 +218,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -218,7 +231,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -242,7 +255,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -250,7 +265,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -280,7 +295,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust nightly with Miri
         uses: ./.github/actions/rust-nightly
@@ -288,7 +305,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -317,18 +334,32 @@ jobs:
     if: always()
     steps:
       - name: Check Miri Results
+        env:
+          ECS_LIB_RESULT: ${{ needs.miri-ecs.result }}
+          ECS_TESTS_RESULT: ${{ needs.miri-ecs-tests.result }}
+          ECS_HOTPATH_RESULT: ${{ needs.miri-ecs-hotpath.result }}
+          SDK_RESULT: ${{ needs.miri-sdk.result }}
+          CORE_RESULT: ${{ needs.miri-core.result }}
+          AI_RESULT: ${{ needs.miri-ai.result }}
         run: |
+          miri_status() {
+            case "$1" in
+              success) printf '%s' '✅ Pass' ;;
+              skipped) printf '%s' 'skipped' ;;
+              *) printf '%s' '❌ Fail' ;;
+            esac
+          }
           echo "## Miri UB Detection Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Crate | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| astraweave-ecs --lib | ${{ needs.miri-ecs.result == 'success' && '✅ Pass' || needs.miri-ecs.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| astraweave-ecs --tests | ${{ needs.miri-ecs-tests.result == 'success' && '✅ Pass' || needs.miri-ecs-tests.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| ecs blob_vec/sparse_set/archetype/component_meta | ${{ needs.miri-ecs-hotpath.result == 'success' && '✅ Pass' || needs.miri-ecs-hotpath.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| astraweave-sdk --lib --tests | ${{ needs.miri-sdk.result == 'success' && '✅ Pass' || needs.miri-sdk.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| astraweave-core | ${{ needs.miri-core.result == 'success' && '✅ Pass' || needs.miri-core.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| astraweave-ecs --lib | $(miri_status "$ECS_LIB_RESULT") |" >> $GITHUB_STEP_SUMMARY
+          echo "| astraweave-ecs --tests | $(miri_status "$ECS_TESTS_RESULT") |" >> $GITHUB_STEP_SUMMARY
+          echo "| ecs blob_vec/sparse_set/archetype/component_meta | $(miri_status "$ECS_HOTPATH_RESULT") |" >> $GITHUB_STEP_SUMMARY
+          echo "| astraweave-sdk --lib --tests | $(miri_status "$SDK_RESULT") |" >> $GITHUB_STEP_SUMMARY
+          echo "| astraweave-core | $(miri_status "$CORE_RESULT") |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-physics | non-blocking until #558 |" >> $GITHUB_STEP_SUMMARY
-          echo "| astraweave-ai | ${{ needs.miri-ai.result == 'success' && '✅ Pass' || needs.miri-ai.result == 'skipped' && 'skipped' || '❌ Fail' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| astraweave-ai | $(miri_status "$AI_RESULT") |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Nightly pin: read from .github/rust-nightly-channel." >> $GITHUB_STEP_SUMMARY
           echo "Run completed at: $(date -u)" >> $GITHUB_STEP_SUMMARY
