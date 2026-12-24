@@ -8,8 +8,8 @@ domain: core
 lifecycle_status: active
 integration_status: wired
 owns: [astraweave-alloc, astraweave-core, astraweave-ecs, astraweave-math, astraweave-sdk]
-doc_version: "1.22"
-last_verified_commit: 547abacb24c7a1ebecb0cfb36c4731d166bd548d
+doc_version: "1.23"
+last_verified_commit: da301b3e5c29106461116a997822fb80def69680
 ---
 
 # Architecture Trace: ECS Substrate + Math / Core / SDK Primitives
@@ -20,12 +20,14 @@ last_verified_commit: 547abacb24c7a1ebecb0cfb36c4731d166bd548d
 |---|---|
 | **System name** | ECS substrate + Math / Core / SDK primitives (foundation layer) |
 | **Primary crates** | `astraweave-ecs`, `astraweave-math`, `astraweave-core`, `astraweave-sdk` |
-| **Document version** | 1.22 |
-| **Last verified against commit** | `547abacb24c7a1ebecb0cfb36c4731d166bd548d` |
+| **Document version** | 1.23 |
+| **Last verified against commit** | `da301b3e5c29106461116a997822fb80def69680` |
 | **Last verified date** | 2026-12-24 |
 | **Status** | Active foundation. `astraweave-ecs` and `astraweave-math` are canonical; `astraweave-core` contains a canonical schema **plus** a transitional legacy `World` that bridges to ECS; `astraweave-sdk` is a stable C ABI surface with a single in-tree consumer (`examples/sdk_c_harness`) and an otherwise out-of-tree audience. |
 | **Owner notes** | This trace covers four related-but-distinct foundation crates as one document, per Andrew's request. Note: the doc is a foundation **layer**, not a single tightly-coupled system. Per-crate roles are kept distinct throughout. Deep investigation pass 2026-05-10 resolved the `lib_new.rs` status, corrected the SDK-consumer claim (one in-tree example exists), added the loom-tests + `simd`-feature-no-op findings, and refined Invariant 8 against the actual JSON-serializer code paths.<br><br>**R-series M1 trace-honesty (2026-06-30) — per-crate verified verdicts (the group `active/wired` front-matter syncs to the primary crate `astraweave-core` only):** `astraweave-core`, `astraweave-ecs`, `astraweave-sdk` are **VERIFIED-PRODUCTION** (`sdk` via the R3 island-by-design FFI boundary carve-out). **`astraweave-math` is a production dependency** of `astraweave-destruction`, `astraweave-combat`, and `aravath_runtime`, and `examples/physics_demo3d` imports `Fixed64`. `astraweave-core` declares it as a dev-dependency for `tests/replay_hash.rs`. `examples/profiling_demo` declares it and does not import it. `astraweave-alloc` is **WIRED-BUT-UNTESTED** (0 tests). |
 
+> **Revision notice — 2026-12-24 (v1.23).** Rechecked against `da301b3e`. Render production dependencies include `glam` and `astraweave-core`; `astraweave-ecs` is a render dev-dependency. Invariant 6 cites `each_mut` at `astraweave-ecs/src/lib.rs:528` and the stamp at `545`. The SDK cold-path note cites `serde_json::to_writer` at `lib.rs:192` and `230`.
+>
 > **Revision notice — 2026-12-24 (v1.22).** Rechecked against `547abacb`. Section 7 says production `World` creates Box archetypes and does not create BlobVec archetypes. SDK cites name `aw_world_tick` at `astraweave-sdk/src/lib.rs:178-243` and the reusable buffers at `141-143`. Gameplay, physics, render, and the editor depend on `glam`, not `astraweave-math`. The editor row lists `astraweave-core::World` and does not list `WorldSnapshot` or ECS `Entity`.
 >
 > **Revision notice — 2026-12-24 (v1.21).** Rechecked against `bf0bd882`. `lib_new.rs` is 16 lines. `World::insert` still builds Box archetypes; `World` does not create BlobVec archetypes in production. `astraweave-core/tests/` has 14 `.rs` files. Workspace consumers of `astraweave-math` include `astraweave-destruction`, `astraweave-combat`, `aravath_runtime`, and `examples/physics_demo3d`. The weekly Miri row is `ARCHITECTURE_MAP.md:828`.
@@ -271,7 +273,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | `astraweave-persistence-ecs` | `World`, `Entity` from ECS, all `ecs_components` | Save/load entire ECS state | `astraweave-persistence-ecs/src/lib.rs` |
 | `astraweave-net-ecs` | `World`, `Entity` from ECS, change ticks | Snapshot/delta network replication | `astraweave-net-ecs/src/lib.rs` |
 | `astraweave-physics` | `glam` math; ECS `World` and `Entity` when the `ecs` feature is on | Rapier3D bridge, character controllers | Physics does not depend on core's legacy World directly. `Cargo.toml` depends on `glam` and does not depend on `astraweave-math`. The optional `ecs` feature depends on `astraweave-ecs` (`astraweave-physics/src/ecs.rs`). |
-| `astraweave-render` | `glam` math; `astraweave-ecs` | Math for transforms, camera, lighting | Render is independent of `astraweave-core` schema. `Cargo.toml` depends on `glam` and `astraweave-ecs`, and does not depend on `astraweave-math`. |
+| `astraweave-render` | `glam` math | Math for transforms, camera, lighting | Production `[dependencies]` include `glam` and `astraweave-core`. `astraweave-ecs` is a `[dev-dependencies]` entry. Render sources under `src/` do not import `astraweave_ecs`. `Cargo.toml` does not depend on `astraweave-math`. |
 | `astraweave-llm` (feature-gated) | `WorldSnapshot`, `PlanIntent`, `CompanionState` | LLM prompt construction and tool-call output | `WorldSnapshot` field names hard-coded in prompts |
 | `astraweave-director` | `WorldSnapshot`, `PlanIntent` | Director-mode planning | `astraweave-director/src/lib.rs` |
 | `astraweave-ipc` | `WorldSnapshot`, `PlanIntent` | IPC bridge for external orchestrators | `astraweave-ipc/src/lib.rs` |
@@ -497,7 +499,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | 3b | Sim draws that use `astraweave_core::SimRng` are keyed by `(world_seed, tick, system_id)` via `mix_sim_seed`. The mix of `(1, 2, 3)` is `0x5991_344E_4904_5002` | Yes | `astraweave-core/src/sim.rs` test `mix_sim_seed_locked` |
 | 4 | The ECS tick is deterministic single-threaded — same inputs produce same outputs across runs and platforms | Yes | Single-threaded scheduler (`Schedule::run`). RNG is seeded (`astraweave-ecs/src/rng.rs`). Determinism tests in `astraweave-ecs/src/determinism_tests.rs` and `astraweave-core/tests/full_system_determinism.rs` |
 | 5 | `ArchetypeSignature` is sorted and deduplicated | Yes | `ArchetypeSignature::new` calls `sort_unstable` and `dedup` (`astraweave-ecs/src/archetype.rs:26-29`). Two signatures with the same component set hash and compare equal |
-| 6 | Mutation of a component stamps the current change tick on that entity's row, except `Query2Mut` | Partially | `insert` and `each_mut` route through `add_entity_with_tick` / `stamp_change_tick::<T>` (`astraweave-ecs/src/lib.rs:308-310, 526-527`). `get_mut` also stamps (conservative Bevy-style change detection, `astraweave-ecs/src/lib.rs:446-447`). `Query2Mut` yields `&mut A` and does not call `stamp_change_tick` |
+| 6 | Mutation of a component stamps the current change tick on that entity's row, except `Query2Mut` | Partially | `insert` and `each_mut` route through `add_entity_with_tick` / `stamp_change_tick::<T>` (`astraweave-ecs/src/lib.rs:308-310, 528, 545`). `get_mut` also stamps (conservative Bevy-style change detection, `astraweave-ecs/src/lib.rs:446-447`). `Query2Mut` yields `&mut A` and does not call `stamp_change_tick` |
 | 7 | `EntityBridge::insert_pair` preserves bidirectional consistency: every entry in the forward map has a matching entry in the reverse map (and vice-versa) | Yes | `ecs_bridge.rs:17-34` removes any conflicting old forward/reverse mappings before insertion. Tested in `astraweave-core/tests/ecs_integration_tests.rs` |
 | 8 | LLM-facing JSON keys produced from `WorldSnapshot` remain stable. Top-level keys (`t`, `player`, `me`, `enemies`, `pois`, `obstacles`, `objective`) are emitted 1:1 with Rust field names; sub-level keys are **translated** by some serializers (e.g. `prompts.rs:212` emits `"position"` for `snapshot.player.pos`; `prompts.rs:229` emits `"points_of_interest"` for `snapshot.pois`; `prompts.rs:213` emits `"health"` for `snapshot.player.hp`) and preserved by others (`compression.rs:152` emits `"pois"`; `prompt_template.rs:227-251` uses `pos`/`hp` directly in few-shot example strings) | Partially | Rust-side compilation enforces struct shape and catches access-site renames. Cross-LLM-prompt alignment between Rust fields, the three serializers (`astraweave-llm/src/prompts.rs:209-238`, `astraweave-llm/src/compression.rs:139-300`, `astraweave-llm/src/prompt_template.rs:227-251`), and the LLM training corpus is doc-only — no build script, lint, or test compares serializer output keys to schema field names. Kani proof in `astraweave-core/src/schema_kani.rs` covers `IVec2` numerical properties and `WorldSnapshot` helper correctness (`schema_kani.rs:1-60+`), not field-name stability |
 | 9 | All `unsafe` in this layer has a corresponding Kani proof or Miri test | Partially | Miri CI weekly (`miri.yml`, `docs/architecture/ARCHITECTURE_MAP.md:828`): `ecs` (120m), `core` (90m). Kani CI weekly (`kani.yml`): `ecs` (120m), `math` (60m), `sdk` (60m), `core` (90m). 1,059 tests, 0 UB per `CLAIMS_REGISTRY.md` (the dated `MIRI_VALIDATION_REPORT.md` records the earlier 977) |
@@ -527,7 +529,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **`World::spawn` / `World::despawn`**: Amortized O(1) via free list; involves archetype lookup and SparseSet update. The cached `empty_archetype_id` at `astraweave-ecs/src/lib.rs:129-130, 204-212` avoids per-spawn signature creation and HashMap lookup.
 - **Structural changes (insert/remove)**: O(component_count) for the new signature plus the cost of moving the entity to a new archetype. CommandBuffer batches these.
 - **`Schedule::run`**: One traversal of stages × systems per tick. Cost is dominated by the systems themselves.
-- **SDK `aw_world_tick`**: Includes legacy `World::tick` plus optional JSON snapshot serialization and delta computation. Reusable buffers (`astraweave-sdk/src/lib.rs:141-143`) avoid per-tick allocation; JSON serialization to `json_buf` via `serde_json::to_writer` (`lib.rs:190, 228`).
+- **SDK `aw_world_tick`**: Includes legacy `World::tick` plus optional JSON snapshot serialization and delta computation. Reusable buffers (`astraweave-sdk/src/lib.rs:141-143`) avoid per-tick allocation; JSON serialization to `json_buf` via `serde_json::to_writer` (`lib.rs:192, 230`).
 
 ### Resource ownership
 - **`astraweave_ecs::World`**: One per `App` (`astraweave-ecs/src/lib.rs:815-816`). Lifetime = App lifetime.
@@ -593,6 +595,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Version | Date | Change |
 |---|---|---|
+| 1.23 | 2026-12-24 | Render row names `glam` and the production `astraweave-core` dependency; `astraweave-ecs` is a render dev-dependency. Invariant 6 cites `each_mut` at `528` and `545`. SDK `to_writer` cites are `192` and `230`. Stamp names parent `da301b3e`. |
 | 1.22 | 2026-12-24 | Section 7 records that production `World` creates Box archetypes and does not create BlobVec archetypes. SDK cites name `178-243` and `141-143`. Gameplay, physics, render, and the editor consume `glam`, not `astraweave-math`. The editor row drops `WorldSnapshot` and ECS `Entity`. Stamp names parent `547abacb`. |
 | 1.21 | 2026-12-24 | Rechecked `lib_new.rs` (16 lines), `World` Box storage, core test count, math consumers, and `ARCHITECTURE_MAP.md` line cites. Stamp names parent `bf0bd882`. |
 | 1.20 | 2026-12-23 | `Schedule::add_system` returns `Err(UnknownStage)` in every profile. Pull-request Miri covers `system_param.rs` / `system_param::`. The Miri path change is `3ec15d38b`. |
