@@ -186,7 +186,7 @@ There are no dependency cycles in the workspace graph as of 2026-05-13. The "rev
 - Stages: `PRE_SIMULATION`, `PERCEPTION`, `SIMULATION`, `SYNC`, `AI_PLANNING`, `PHYSICS`, `POST_SIMULATION`, `PRESENTATION` — executed **deterministically on a single thread per tick**.
 - Modules: archetype, blob_vec, command_buffer, component_meta, entity_allocator, events, rng, sparse_set, type_registry
 - **Note**: `ParallelSchedule` was removed 2026-04-18 (commit `617c14de8`). See `docs/audits/parallel_schedule_removal_2026-04-18.md` and the trace at `ecs_math_core_sdk_foundation.md` §7 (Decision: Deterministic single-threaded ECS).
-- **Note (v0.7.0)**: An orphan source file `astraweave-ecs/src/lib_new.rs` (17 lines) is present but not declared in any `pub mod` list. See `ecs_math_core_sdk_foundation.md` §11.
+- **Note (v0.7.0)**: An orphan source file `astraweave-ecs/src/lib_new.rs` (16 lines) is present but not declared in any `pub mod` list. See `ecs_math_core_sdk_foundation.md` §11.
 
 **astraweave-math**
 - SIMD batch ops: Vec3/Vec4 dot/cross/normalize, Mat4 multiply/transpose, Quat multiply/normalize/slerp (1.7-2.5× over scalar glam per Week 5-6 measurements)
@@ -417,7 +417,7 @@ Reconciled from per-subsystem trace §11 / §13 sections. Each entry: subsystem,
 | `archive/temp_files/temp/temp_lib.rs` (third copy of net-ecs lib.rs surface) | `net_ecs.md` §6 |
 | `astraweave-ai/src/rag/` (second `RagPipeline` struct never declared as module) | `ai_pipeline.md` §11 (parallel-implementation drift) |
 | `astraweave-ai/src/persona/` (orphan persona manager files) | `ai_pipeline.md` §11 |
-| `astraweave-ecs/src/lib_new.rs` (17-line stub never wired) | `ecs_math_core_sdk_foundation.md` §6, §11 |
+| `astraweave-ecs/src/lib_new.rs` (16-line stub never wired) | `ecs_math_core_sdk_foundation.md` §6, §11 |
 
 ### 5.4 Declared-but-unused Cargo deps (listed in Cargo.toml, zero `use` statements)
 
@@ -782,7 +782,7 @@ Frame Start
 
 | Crate | Primary Unsafe Locations | Purpose |
 |-------|------------------------|---------|
-| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, parallel.rs (residual), system_param.rs, command_buffer.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
+| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, command_buffer.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
 | `astraweave-math` | simd_vec.rs, simd_mat.rs, simd_quat.rs | SIMD intrinsics (`#[target_feature]`-gated; release fallthrough to glam scalar) |
 | `astraweave-core` | ecs_bridge.rs, ecs_events.rs | Entity mapping, event bridging |
 | `astraweave-sdk` | lib.rs (C ABI functions) | FFI boundary: null checks, buffer overflow protection, every entry `unsafe extern "C"` or `extern "C"` |
@@ -898,7 +898,7 @@ Frame Start
 | Camera→engine conversion | `tools/aw_editor/src/viewport/camera.rs:567` — `to_engine_camera()` |
 | TerrainVertex format | `tools/aw_editor/src/viewport/types.rs:17-63` |
 | Shared viewport types | `tools/aw_editor/src/viewport/types.rs` — `SceneLight`, `GltfSkeleton`, `GltfAnimationClip`, `WeatherKind`, material constants |
-| HDR tonemap shader | `tools/aw_editor/src/viewport/shaders/tonemap.wgsl` |
+| HDR tonemap shader | deleted 2026-05-17; editor tonemaps through the engine ACES `post_pipeline` (see the deleted-file row above) |
 | Grid shader | `tools/aw_editor/src/viewport/shaders/grid.wgsl` |
 | Gizmo shader | `tools/aw_editor/src/viewport/shaders/gizmo.wgsl` |
 | Build config | `.cargo/config.toml`, root `Cargo.toml` |

@@ -78,7 +78,7 @@ The current jobs do not implement this gate:
 
 `Schedule::run` walks stages in vector order and systems in registration order. It does not spawn threads (`astraweave-ecs/src/lib.rs`). `ParallelSchedule` was removed on 2026-04-18. `App::new` registers eight stages: `pre_simulation`, `perception`, `simulation`, `sync`, `ai_planning`, `physics`, `post_simulation`, `presentation`. `App::run_fixed(steps)` runs that schedule `steps` times with no clock.
 
-Release builds still silent-drop a system whose stage name was never registered (`Schedule::add_system`). Debug builds print the miss. That is a correctness hazard for any workstream that adds a system: register the stage, and add a test that the system ran.
+`Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage name was never registered, and it does not insert the system. A workstream that adds a system still registers the stage and adds a test that the system ran.
 
 ### 1.2 Perception and planning
 
@@ -303,7 +303,7 @@ Later scheduled workflows on this same unmoving `main` succeeded (Integration Te
 
 Workspace policy forbids `.unwrap()` on production fallible I/O and GPU calls (`CLAUDE.md`). `build_snapshot` uses `expect` on missing player/companion components (`astraweave-core/src/perception.rs`): a missing component aborts the tick. That is a stated precondition, and it is still a panic on the AI path. WS-AI-1 replaces those with a recorded planning-failure event (the plugin already has `AiPlanningFailedEvent`) so a bad entity cannot abort the process.
 
-`Schedule::add_system` silent-drop in release is the other structural panic-adjacent bug: the system vanishes and the tick continues. WS-STAB makes a missing stage a `Result` in all builds.
+`Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage is missing. The earlier release silent-drop is no longer the behaviour. WS-STAB recorded that `Result` change.
 
 ### 6.3 Local test run (this audit)
 
