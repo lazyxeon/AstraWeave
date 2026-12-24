@@ -1541,11 +1541,11 @@ impl PhysicsWorld {
     /// * `falloff` - Falloff curve type
     /// * `upward_bias` - Upward impulse bias (0.0 = radial, 1.0 = fully upward)
     ///
-    /// A zero or non-finite biased direction falls back to `Vec3::Y`. A
-    /// non-finite impulse is not applied.
+    /// A zero biased direction falls back to `Vec3::Y`. Non-finite `force` or
+    /// `upward_bias`, and any non-finite impulse, are not applied.
     ///
     /// # Returns
-    /// Number of bodies affected
+    /// Number of bodies that received a finite impulse
     pub fn apply_radial_impulse(
         &mut self,
         center: Vec3,
@@ -1573,9 +1573,13 @@ impl PhysicsWorld {
             }
         }
 
-        // Apply impulses
-        let count = affected.len();
+        // Apply impulses. Count only bodies that receive a finite impulse.
+        let mut count = 0;
         for (handle, _body_pos, distance, to_body) in affected {
+            if !force.is_finite() || !upward_bias.is_finite() {
+                continue;
+            }
+
             let falloff_mult = falloff.calculate(distance, radius);
             let force_mag = force * falloff_mult;
 
@@ -1599,6 +1603,7 @@ impl PhysicsWorld {
 
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.apply_impulse(vector![impulse.x, impulse.y, impulse.z], true);
+                count += 1;
             }
         }
 
@@ -3430,6 +3435,27 @@ mod tests {
         assert_body_state_finite(&pw, id, "coincident center after step");
     }
 
+    fn assert_radial_impulse_skipped(
+        pw: &mut PhysicsWorld,
+        id: BodyId,
+        center: Vec3,
+        radius: f32,
+        force: f32,
+        upward_bias: f32,
+        label: &str,
+    ) {
+        let vel_before = pw.get_velocity(id).expect("velocity");
+        let count =
+            pw.apply_radial_impulse(center, radius, force, FalloffCurve::Linear, upward_bias);
+        assert_eq!(count, 0, "{label}: skipped call must report 0 bodies");
+        let vel_after = pw.get_velocity(id).expect("velocity");
+        assert_eq!(
+            vel_after, vel_before,
+            "{label}: skipped call must leave velocity unchanged, before={vel_before:?} after={vel_after:?}"
+        );
+        assert_body_state_finite(pw, id, label);
+    }
+
     #[test]
     fn radial_impulse_non_finite_inputs_do_not_poison_body() {
         let mut pw = PhysicsWorld::new(Vec3::ZERO);
@@ -3440,29 +3466,54 @@ mod tests {
             Layers::DEFAULT,
         );
 
-        pw.apply_radial_impulse(
+        // NaN center/radius never collect the body (`distance < radius` is false).
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
             Vec3::new(f32::NAN, 0.0, 0.0),
             10.0,
             100.0,
-            FalloffCurve::Linear,
             0.0,
+            "NaN center",
         );
-        assert_body_state_finite(&pw, id, "NaN center");
-
-        pw.apply_radial_impulse(Vec3::ZERO, f32::NAN, 100.0, FalloffCurve::Linear, 0.0);
-        assert_body_state_finite(&pw, id, "NaN radius");
-
-        pw.apply_radial_impulse(Vec3::ZERO, 10.0, f32::NAN, FalloffCurve::Linear, 0.0);
-        assert_body_state_finite(&pw, id, "NaN force");
-
-        pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, f32::NAN);
-        assert_body_state_finite(&pw, id, "NaN upward_bias");
-
-        pw.apply_radial_impulse(Vec3::ZERO, 10.0, f32::INFINITY, FalloffCurve::Linear, 0.0);
-        assert_body_state_finite(&pw, id, "Inf force");
+        assert_radial_impulse_skipped(&mut pw, id, Vec3::ZERO, f32::NAN, 100.0, 0.0, "NaN radius");
+        // Non-finite force or bias skips apply even though the body is in range.
+        assert_radial_impulse_skipped(&mut pw, id, Vec3::ZERO, 10.0, f32::NAN, 0.0, "NaN force");
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            10.0,
+            100.0,
+            f32::NAN,
+            "NaN upward_bias",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            10.0,
+            f32::INFINITY,
+            0.0,
+            "Inf force",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            10.0,
+            100.0,
+            f32::INFINITY,
+            "Inf upward_bias",
+        );
 
         pw.step();
         assert_body_state_finite(&pw, id, "non-finite inputs after step");
+        assert_eq!(
+            pw.get_velocity(id).unwrap(),
+            Vec3::ZERO,
+            "skipped non-finite calls must not create motion"
+        );
     }
 
     // --- raycast: hit position calculation ---

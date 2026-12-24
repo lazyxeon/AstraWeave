@@ -40,7 +40,7 @@ Provides 3D rigid-body simulation, kinematic character control, and optional phy
 Game-side code needs to manage rigid bodies, ground-aware character movement, raycasts, and joint constraints without exposing Rapier's lifetime-heavy raw handles or doing direct nalgebra↔glam conversions at every call site. `PhysicsWorld` is the single mutable state owner and `BodyId` is the stable identifier consumers store.
 
 **Where it primarily lives:**
-- `astraweave-physics/src/lib.rs` (5,708 LoC) — `PhysicsWorld` (struct + Rapier wrappers), `CharacterController`, `PhysicsConfig`, `ActorKind`, `Layers`, `JointType`, `BodyId`, `DebugLine`, `raycast`, `step`, `apply_force`/`impulse`, `control_character`, `add_dynamic_box`/`add_character`/`add_static_trimesh`, `add_joint`, `add_buoyancy`. `apply_buoyancy_forces` is line 1467. `remove_body` is line 1652.
+- `astraweave-physics/src/lib.rs` (5,708 LoC) — `PhysicsWorld` (struct + Rapier wrappers), `CharacterController`, `PhysicsConfig`, `ActorKind`, `Layers`, `JointType`, `BodyId`, `DebugLine`, `raycast`, `step`, `apply_force`/`impulse`, `control_character`, `add_dynamic_box`/`add_character`/`add_static_trimesh`, `add_joint`, `add_buoyancy`. `apply_buoyancy_forces` is line 1467. `remove_body` is line 1674.
 - `astraweave-physics/src/spatial_hash.rs` (1,038 LoC) — independent `SpatialHash<T>` + `AABB` (dormant — see §5/§6)
 - `astraweave-physics/src/async_scheduler.rs` (979 LoC) — `AsyncPhysicsScheduler` + `PhysicsStepProfile` (feature `async-physics`, dormant outside benches)
 - `astraweave-physics/src/ecs.rs` (84 LoC) — `PhysicsPlugin` + `PhysicsBodyComponent` (feature `ecs`, dormant)
@@ -245,7 +245,7 @@ Note: This path requires `astraweave-physics/features = ["ecs"]` to be enabled b
 | Game logic | `physics_world.jump(id, height)` (`lib.rs:1239`) | `BodyId`, `f32` | Queues a jump via `jump_buffer_timer` + `pending_jump_velocity`; consumed on next `control_character` |
 | Construction | `PhysicsWorld::new(Vec3)` or `PhysicsWorld::from_config(PhysicsConfig)` (`lib.rs:931, :967`) | `Vec3` gravity or full `PhysicsConfig` | Single owner; one `PhysicsWorld` per simulation domain |
 | Construction | `add_dynamic_box(pos, half, mass, groups)`, `add_static_trimesh(verts, indices, groups)`, `add_character(pos, half)`, `create_ground_plane(half, friction)`, `add_destructible_box(pos, half, mass, health, break_impulse)` (`lib.rs:1175, :1154, :1199, :1139, :1556`) | Vec3 transforms, geometry, `Layers` | Returns `BodyId`; tags body kind |
-| Construction | `add_joint(body1, body2, joint_type)` (`lib.rs:1605`) | `BodyId × BodyId × JointType` | Returns `JointId(0)` on failure |
+| Construction | `add_joint(body1, body2, joint_type)` (`lib.rs:1801`) | `BodyId × BodyId × JointType` | Returns `JointId(0)` on failure |
 | Construction | `add_buoyancy(body, volume, drag)` (`lib.rs:1413`) | `BodyId`, `f32`, `f32` | Caller must ensure body has positive mass |
 
 ### Downstream (what consumes this system's output)
@@ -350,7 +350,7 @@ Public modules, in `lib.rs` declaration order: `deformed`, `traversal`, `async_s
   **What's actually true**: `step_internal` updates the query pipeline at `lib.rs:1105` (`self.query_pipeline.update(&self.colliders)`) AFTER Rapier's step. Raycasts before `step()` see geometry from the previous frame's post-step state. This was the bug fixed in "Week 2 Day 3" per the inline comment at `:1102-1104`.
 
 - **Trap**: Treating `PhysicsWorld::break_destructible(id)` as just a "mark for destruction" hook.
-  **What's actually true**: It calls `remove_body` (`lib.rs:1652`), which removes the Rapier body and clears `body_ids`, `body_kinds`, `char_map`, `buoyancy_bodies`, and `climb_flags`. A later `handle_of(id)` returns `None`.
+  **What's actually true**: It calls `remove_body` (`lib.rs:1674`), which removes the Rapier body and clears `body_ids`, `body_kinds`, `char_map`, `buoyancy_bodies`, and `climb_flags`. A later `handle_of(id)` returns `None`.
 
 - **Trap**: Enabling the `ecs` feature on `astraweave-physics` and expecting it to wire automatically with `astraweave-ecs`.
   **What's actually true**: The `ecs` feature exists in `Cargo.toml:13` (`ecs = ["astraweave-ecs", "astraweave-scene"]`) and provides `PhysicsPlugin` (`ecs.rs:11-23`), but no production crate enables it. Production consumers (`astraweave-gameplay`, `astraweave-npc`) take `&mut PhysicsWorld` directly and call `step()` themselves.
@@ -436,12 +436,12 @@ Public modules, in `lib.rs` declaration order: `deformed`, `traversal`, `async_s
 | # | Invariant | Checkable? | Enforced by |
 |---|---|---|---|
 | 1 | `BodyId(0)` is never returned from `add_*` methods (allocator starts at 1) | Yes (code) | `lib.rs:954, 996`: `next_body_id: 1` initial; `:1033-1037` allocator increments after issue |
-| 2 | `JointId(0)` is returned on `add_joint` failure (missing body) | Yes (code) | `lib.rs:1606-1611`: `Some(handle) else { return JointId(0); }` for both bodies |
+| 2 | `JointId(0)` is returned on `add_joint` failure (missing body) | Yes (code) | `lib.rs:1802-1807`: `Some(handle) else { return JointId(0); }` for both bodies |
 | 3 | `step_internal` always calls `query_pipeline.update` AFTER `pipeline.step` | Yes (code) | `lib.rs:1086-1105`: explicit ordering with inline comment |
 | 4 | `apply_buoyancy_forces` runs BEFORE `pipeline.step` | Yes (code) | `lib.rs:1084` precedes `:1086` |
 | 5 | `add_character` always creates a `RigidBodyType::KinematicPositionBased` body, NOT dynamic | Yes (code) | `lib.rs:1206`: `RigidBodyBuilder::kinematic_position_based()` |
 | 6 | `add_character` always inserts a `CharacterController` entry into `char_map` keyed by the new `BodyId` | Yes (code) | `lib.rs:1218-1235`: `self.char_map.insert(id, CharacterController { ... })` |
-| 7 | `break_destructible(id)` calls `remove_body`, which removes the Rapier body and clears five maps: `body_ids`, `body_kinds`, `char_map`, `buoyancy_bodies`, and `climb_flags` | Yes (code) | `lib.rs:1670` calls `remove_body` at `lib.rs:1652` |
+| 7 | `break_destructible(id)` calls `remove_body`, which removes the Rapier body and clears five maps: `body_ids`, `body_kinds`, `char_map`, `buoyancy_bodies`, and `climb_flags` | Yes (code) | `lib.rs:1692` calls `remove_body` at `lib.rs:1674` |
 | 8 | `PhysicsConfig::default()` time_step = `1.0/60.0` (60 Hz target) | Yes (code) | `lib.rs:618` |
 | 8b | `traversal::step` advances exactly one `TICK_DT` and does not read `Instant` | Yes (code) | `traversal.rs` `TICK_DT`; replay test `traversal_replay` |
 | 9 | `PhysicsConfig::default()` gravity = `(0.0, -9.81, 0.0)` (Earth-like) | Yes (code) | `lib.rs:615` |
@@ -458,7 +458,7 @@ Public modules, in `lib.rs` declaration order: `deformed`, `traversal`, `async_s
 | 20 | Crate uses `#![forbid(unsafe_code)]`; no unsafe blocks in any of the source files | Yes (compile-time + grep) | `lib.rs:1` |
 | 21 | Rapier is built with `enhanced-determinism`, and the character jump impulse and slope angle use `libm` | Yes (Cargo.toml + `detmath.rs`) | Root `Cargo.toml` `rapier3d` features include `enhanced-determinism` (`simba/libm_force`, `parry3d/enhanced-determinism`). `jump` calls `detmath::sqrt`. The ground snap calls `detmath::acos`. `build.rs` rejects `target-cpu=native` and `fma`. |
 | 22 | `PhysicsWorld::step` and `step_internal` do not read `GravityManager` | Yes | `gravity.rs` is removed (#330). `step` reads the Rapier vector on `PhysicsWorld`. There is no zone `HashMap` in this crate. |
-| 23 | `apply_radial_impulse` writes only a finite linear impulse. A zero or non-finite biased direction falls back to `Vec3::Y` via `normalize_or`. A non-finite impulse is skipped | Yes (code + tests) | `lib.rs` `apply_radial_impulse`. Regression tests cover a body below the center with `upward_bias == 0.5`, a coincident center, non-finite inputs, and repeatable velocity/transform. |
+| 23 | `apply_radial_impulse` writes only a finite linear impulse and returns the number of bodies that received one. A zero biased direction falls back to `Vec3::Y` via `normalize_or`. Non-finite `force` or `upward_bias`, and any non-finite impulse, are skipped | Yes (code + tests) | `lib.rs` `apply_radial_impulse`. Regression tests lock the below-center `upward_bias == 0.5` `+Y` fallback, coincident center, skipped non-finite inputs with unchanged velocity, and repeatable velocity/transform. |
 
 ---
 
@@ -546,7 +546,7 @@ Per inline `lib.rs:1071-1075`: "Allocation-measurement instrumentation (audit 20
 
 ## 12. Maintenance Notes
 
-**Revision 1.18 (2026-12-24):** Invariant 23: `apply_radial_impulse` falls back to `Vec3::Y` when the biased direction is zero or non-finite, and it skips a non-finite impulse so a Rapier body cannot take a NaN velocity from that call.
+**Revision 1.18 (2026-12-24):** Invariant 23: `apply_radial_impulse` falls back to `Vec3::Y` when the biased direction is zero, skips non-finite `force`/`upward_bias` and non-finite impulses, and returns the count of bodies that received a finite impulse.
 
 **Revision 1.17 (2026-10-21):** §1 line counts are the `d0539b08` `wc -l` (12 sources, 26,624 lines, excluding `mutation_tests.rs`). `lib.rs` is 5,708. `environment.rs` is 2,263. `apply_buoyancy_forces` is line 1467. `remove_body` is line 1652. §1 no longer lists `process_destructible_hits` as a symbol of `destruction.rs`.
 
