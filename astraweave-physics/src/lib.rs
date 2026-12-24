@@ -1541,8 +1541,9 @@ impl PhysicsWorld {
     /// * `falloff` - Falloff curve type
     /// * `upward_bias` - Upward impulse bias (0.0 = radial, 1.0 = fully upward)
     ///
-    /// A zero biased direction falls back to `Vec3::Y`. Non-finite `force` or
-    /// `upward_bias`, and any non-finite impulse, are not applied.
+    /// A zero biased direction falls back to `Vec3::Y`. Non-finite `center`,
+    /// `radius`, `force`, or `upward_bias`, and any non-finite impulse, are
+    /// not applied.
     ///
     /// # Returns
     /// Number of bodies that received a finite impulse
@@ -1554,6 +1555,14 @@ impl PhysicsWorld {
         falloff: projectile::FalloffCurve,
         upward_bias: f32,
     ) -> usize {
+        if !center.is_finite()
+            || !radius.is_finite()
+            || !force.is_finite()
+            || !upward_bias.is_finite()
+        {
+            return 0;
+        }
+
         // Collect body positions and IDs
         let mut affected = Vec::new();
 
@@ -3505,6 +3514,24 @@ mod tests {
             100.0,
             f32::INFINITY,
             "Inf upward_bias",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            f32::INFINITY,
+            100.0,
+            0.0,
+            "Inf radius",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            10.0,
+            100.0,
+            0.0,
+            "Inf center",
         );
 
         pw.step();
