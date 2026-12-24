@@ -807,3 +807,103 @@ fn public_remove_entity_components_keeps_survivor_change_tick_aligned() {
     assert_eq!(archetype.get_change_tick::<Health>(second), Some(20));
     assert_eq!(archetype.get_change_tick::<Health>(third), Some(30));
 }
+
+fn blob_health_storage() -> (ArchetypeStorage, astraweave_ecs::archetype::ArchetypeId) {
+    let mut metas = HashMap::new();
+    metas.insert(TypeId::of::<Health>(), ComponentMeta::of::<Health>());
+    let mut storage = ArchetypeStorage::new();
+    let id = storage
+        .get_or_create_archetype_with_blob(
+            ArchetypeSignature::new(vec![TypeId::of::<Health>()]),
+            metas,
+        )
+        .expect("matching metas construct");
+    (storage, id)
+}
+
+fn boxed_health_panic_leftover(
+    archetype: &mut astraweave_ecs::archetype::Archetype,
+    entity: Entity,
+) {
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        archetype.add_entity_with_tick(entity, boxed_health(1), 10);
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(archetype.len(), 1);
+}
+
+#[test]
+fn public_empty_add_entity_leftover_remove_skips_short_blob_column() {
+    let mut world = World::new();
+    let entity = world.spawn();
+    let (mut storage, id) = blob_health_storage();
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    archetype.add_entity(entity, HashMap::new());
+    assert_eq!(archetype.len(), 1);
+    assert_eq!(archetype.remove_entity(entity), Some(0));
+    assert_eq!(archetype.len(), 0);
+}
+
+#[test]
+fn public_empty_add_entity_leftover_remove_components_skips_short_blob_column() {
+    let mut world = World::new();
+    let entity = world.spawn();
+    let (mut storage, id) = blob_health_storage();
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    archetype.add_entity(entity, HashMap::new());
+    assert_eq!(archetype.len(), 1);
+    let removed = archetype.remove_entity_components(entity);
+    assert!(removed.is_empty());
+    assert_eq!(archetype.len(), 0);
+}
+
+#[test]
+fn public_boxed_add_panic_leftover_remove_skips_short_tick_column() {
+    let mut world = World::new();
+    let entity = world.spawn();
+    let (mut storage, id) = blob_health_storage();
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    boxed_health_panic_leftover(archetype, entity);
+    assert_eq!(archetype.remove_entity(entity), Some(0));
+    assert_eq!(archetype.len(), 0);
+}
+
+#[test]
+fn public_boxed_add_panic_leftover_remove_components_skips_short_tick_column() {
+    let mut world = World::new();
+    let entity = world.spawn();
+    let (mut storage, id) = blob_health_storage();
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    boxed_health_panic_leftover(archetype, entity);
+    let removed = archetype.remove_entity_components(entity);
+    assert!(removed.is_empty());
+    assert_eq!(archetype.len(), 0);
+}
+
+#[test]
+fn public_box_empty_add_entity_leftover_remove_skips_short_box_column() {
+    let mut world = World::new();
+    let entity = world.spawn();
+    let mut storage = ArchetypeStorage::new();
+    let id = storage.get_or_create_archetype(ArchetypeSignature::new(vec![TypeId::of::<Health>()]));
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    archetype.add_entity(entity, HashMap::new());
+    assert_eq!(archetype.len(), 1);
+    assert_eq!(archetype.remove_entity(entity), Some(0));
+    assert_eq!(archetype.len(), 0);
+}
