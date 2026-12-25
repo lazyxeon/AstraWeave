@@ -164,7 +164,7 @@ There are several distinct flows through this layer. The first is the canonical 
 **Outputs:** Components are placed in the archetype matching the entity's current signature; structural changes move the entity between archetypes (`astraweave-ecs/src/lib.rs:259-312` insert, `astraweave-ecs/src/lib.rs:315-387` `move_entity_to_new_archetype`).
 **Notes:**
 - Two storage modes coexist in each archetype: legacy `Vec<Box<dyn Any>>` (always available) and `BlobVec` (zero-indirection, requires `world.register_component::<T>()` and `T: Clone`). Mode is selected per archetype via the `uses_blob` flag (`astraweave-ecs/src/archetype.rs:66-99`).
-- Stale entity handles are detected via the generation field; `insert`, `get`, `get_mut`, `remove`, `despawn` all check `entity_allocator.is_alive(entity)` and return / no-op on stale handles (`astraweave-ecs/src/lib.rs:261, 409, 437, 603, 641`).
+- Stale entity handles are detected via the generation field; `insert`, `get`, `get_mut`, `remove`, `despawn` all check `entity_allocator.is_alive(entity)` and return / no-op on stale handles (`astraweave-ecs/src/lib.rs:261, 409, 437, 622, 660`).
 - A monotonic `change_tick: u32` is stamped on every mutation and queried by `each_changed::<T>(since_tick, …)` (`astraweave-ecs/src/lib.rs:131-172, 592-605`).
 - `CommandBuffer` allows deferred structural changes during iteration (`astraweave-ecs/src/command_buffer.rs`).
 
@@ -484,7 +484,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | # | Invariant | Checkable? | Enforced by |
 |---|---|---|---|
 | 1 | An `Entity` handle returned by `World::spawn` is unique for the lifetime of the allocator: even after `despawn` and slot reuse, the `(id, generation)` pair never repeats | Yes | `entity_allocator.rs`: generation is incremented on every reuse (`despawn` increments, `spawn` returns the new generation). Kani proof in `entity_allocator_kani.rs` |
-| 2 | Stale entity handles never read or write live data | Yes | Every accessor on `World` checks `entity_allocator.is_alive(entity)` first (`astraweave-ecs/src/lib.rs:261, 409, 437, 603, 641`). Stale handles return `None` / no-op / `false` |
+| 2 | Stale entity handles never read or write live data | Yes | Every accessor on `World` checks `entity_allocator.is_alive(entity)` first (`astraweave-ecs/src/lib.rs:261, 409, 437, 622, 660`). Stale handles return `None` / no-op / `false` |
 | 3 | `Schedule::run` executes stages in registration order; systems within a stage execute in registration order. `Schedule::add_system` returns `Err(UnknownStage)` in every profile when the stage was not registered; it does not silent-drop. `add_system_known_stage` calls `add_stage` first, then `add_system`, and aborts only if the stage is still missing | Yes | `astraweave-ecs/src/lib.rs`. Tests `test_add_system_with_unknown_stage_is_still_dropped` and `schedule_add_system_to_nonexistent_stage_is_noop` |
 | 3b | Sim draws that use `astraweave_core::SimRng` are keyed by `(world_seed, tick, system_id)` via `mix_sim_seed`. The mix of `(1, 2, 3)` is `0x5991_344E_4904_5002` | Yes | `astraweave-core/src/sim.rs` test `mix_sim_seed_locked` |
 | 4 | The ECS tick is deterministic single-threaded — same inputs produce same outputs across runs and platforms | Yes | Single-threaded scheduler (`Schedule::run`). RNG is seeded (`astraweave-ecs/src/rng.rs`). Determinism tests in `astraweave-ecs/src/determinism_tests.rs` and `astraweave-core/tests/full_system_determinism.rs` |
@@ -521,7 +521,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - **SDK `aw_world_tick`**: Includes legacy `World::tick` plus optional JSON snapshot serialization and delta computation. Reusable buffers (`astraweave-sdk/src/lib.rs:138-141`) avoid per-tick allocation; JSON serialization to `json_buf` via `serde_json::to_writer` (`lib.rs:190, 228`).
 
 ### Resource ownership
-- **`astraweave_ecs::World`**: One per `App` (`astraweave-ecs/src/lib.rs:759-761`). Lifetime = App lifetime.
+- **`astraweave_ecs::World`**: One per `App` (`astraweave-ecs/src/lib.rs:815-818`). Lifetime = App lifetime.
 - **`astraweave_ecs::EntityAllocator`**: Owned by World. Lifetime = World lifetime.
 - **`astraweave_ecs::ArchetypeStorage`**: Owned by World. Lifetime = World lifetime.
 - **Resources (singletons)**: Owned by World's `HashMap<TypeId, Box<dyn Any>>` (`astraweave-ecs/src/lib.rs:124`). Type-erased; cannot be queried in `Query`.
