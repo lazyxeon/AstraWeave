@@ -368,7 +368,7 @@ These four paths do not call each other.
 ### Bidirectional / Coupled
 
 - **`AIArbiter` ↔ tokio runtime**: The arbiter holds a `tokio::runtime::Handle` (via `LlmExecutor`) for background LLM inference. Drops on `AsyncTask` abort the underlying task (`async_task.rs:54` comment). The arbiter is **not `Send`/`Sync`** (`ai_arbiter.rs:194-195`) — designed for single-threaded game-loop usage; cross-thread sharing requires external synchronization.
-- **`FallbackOrchestrator` ↔ `CircuitBreakerManager`**: The circuit breaker can short-circuit Tier-1 calls when failure rate exceeds threshold, forcing immediate fallback to Tier-2. The breaker is also consulted by `ProductionHardeningLayer`. See `fallback_system.rs:16-17` (`circuit_breaker_execute` macro).
+- **`FallbackOrchestrator` ↔ `CircuitBreakerManager`**: The circuit breaker can short-circuit Tier-1 calls when failure rate exceeds threshold, forcing immediate fallback to Tier-2. The breaker is also consulted by `ProductionHardeningLayer`. See `fallback_system.rs` (`circuit_breaker_execute`).
 - **`PromptCache` (global) ↔ all LLM call sites**: When `llm_cache` feature is enabled (default), the global static `GLOBAL_CACHE` (`lib.rs:50-67`) is consulted by any code path that goes through cached prompt resolution. `clear_global_cache()` is provided for tests (`lib.rs:71-73`).
 - **`AIArbiter::update` ↔ `metrics` (astraweave-core)**: Every update emits `ai.arbiter.update_latency` histogram and tracks `mode_transitions`, `llm_requests`, `llm_successes`, `llm_failures`, `goap_actions`, `llm_steps_executed` (`ai_arbiter.rs:236-251, 486-489`).
 - **`EpisodeRecorder` (memory) ↔ AI orchestrators**: Recorder captures (observation, action, outcome) tuples. These feed pattern detection and preference profiling, which in turn can adjust `AdaptiveWeightManager` for behavior trees. **Verified 2026-05-12 (§13.1.5): the feedback loop is NOT wired into the runtime**. `astraweave-ai` and `astraweave-behavior` have zero imports of `astraweave_memory`. The chain exists structurally inside the memory crate but no production caller invokes it. See §13.1 for the full subsystem trace.
@@ -435,7 +435,7 @@ This section enumerates the load-bearing files. Per-file enumeration of all 112 
 | `astraweave-llm/src/scheduler.rs` | Request scheduler | Active | |
 | `astraweave-llm/src/batch_executor.rs` | `BatchInferenceExecutor`, `AgentId` | Active | Multi-agent batched inference |
 | `astraweave-llm/src/rate_limiter.rs` | `RateLimiter`, `RateLimiterConfig`, `RateLimitContext`, `RequestPriority` | Active | |
-| `astraweave-llm/src/circuit_breaker.rs` | `CircuitBreakerManager`, `CircuitBreakerConfig` + `circuit_breaker_execute!` macro | Active | |
+| `astraweave-llm/src/circuit_breaker.rs` | `CircuitBreakerManager`, `CircuitBreakerConfig` + `circuit_breaker_execute` | Active | The gate unit test parses `lib.rs` and each out-of-line module under `astraweave-llm/src`. |
 | `astraweave-llm/src/backpressure.rs` | `BackpressureManager`, `BackpressureConfig`, `Priority`, `RequestMetadata` | Active | |
 | `astraweave-llm/src/ab_testing.rs` | `ABTestFramework`, `ABTestConfig` | Active | Experiment routing |
 | `astraweave-llm/src/retry.rs` | Retry policies | Active | |
@@ -2286,7 +2286,7 @@ HardeningResult<T> ::= Success(T) | RateLimited{...} | CircuitOpen{...}
 |---|---|---|---|
 | `astraweave-llm/src/production_hardening.rs` | 2249 | `ProductionHardeningLayer` composite + `HardeningConfig` + `HealthChecker` + `process_request` | **No** — only consumer is `examples/llm_production_hardening_demo.rs` |
 | `astraweave-llm/src/rate_limiter.rs` | 752 | `RateLimiter` + `RateLimiterConfig` + `RateLimitContext` + `ModelRateLimit` + per-user/per-model/global tracking via tokio `Semaphore` | **No** — only consumer is the (dormant) `ProductionHardeningLayer` |
-| `astraweave-llm/src/circuit_breaker.rs` | 969 | `CircuitBreakerManager` + per-model `CircuitBreaker` + `CircuitState{Closed,Open,HalfOpen}` + `circuit_breaker_execute!` macro | **No** — only consumer is the (dormant) `ProductionHardeningLayer` and `FallbackOrchestrator`'s embedded breaker |
+| `astraweave-llm/src/circuit_breaker.rs` | 969 | `CircuitBreakerManager` + per-model `CircuitBreaker` + `CircuitState{Closed,Open,HalfOpen}` + `circuit_breaker_execute` | **No** — only consumer is the (dormant) `ProductionHardeningLayer` and `FallbackOrchestrator`'s embedded breaker |
 | `astraweave-llm/src/backpressure.rs` | 1426 | `BackpressureManager` + 5-priority queue + tokio Semaphore concurrency + processor task | **No** — only consumer is the (dormant) `ProductionHardeningLayer` |
 | `astraweave-llm/src/ab_testing.rs` | 1533 | `ABTestFramework` + `Experiment` + `Variant` + `ModelConfig` + `SuccessCriteria` + `AssignmentStrategy` + `ExperimentResults` | **No** — only consumer is the (dormant) `ProductionHardeningLayer` |
 | `astraweave-llm/src/telemetry.rs` | 352 | `LlmTelemetry` — 12 AtomicU64 counters (zero-overhead) | **No** — consumers: `ProductionHardeningLayer` + `FallbackOrchestrator` (both dormant from a runtime perspective) |

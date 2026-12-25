@@ -3014,19 +3014,25 @@ mod tests {
         assert!(msg.contains("64 KiB"), "{msg}");
     }
 
-    /// This check reads `lib.rs` only (#876). In that file, code outside
+    /// This check reads `lib.rs` only. In that file, code outside
     /// `#[cfg(test)] mod tests` must not carry the prompt banner, the response
-    /// banner, or `eprintln!`. Other files are not scanned.
+    /// banner, or `eprintln!` as one decoded literal. Other files are not
+    /// scanned by this check. The gate check opens out-of-line modules.
     ///
     /// `syn::parse_file` parses `lib.rs`. A module is skipped only when its
     /// name is `tests` and an outer attribute is `#[cfg(test)]`. An inner
     /// `#![cfg(test)]` does not skip the module. `LitStr`, byte-string, and
     /// C-string values are read after escapes are decoded, including literals
-    /// inside macro and attribute token streams in `lib.rs`. A macro whose
-    /// last path segment contains `eprintln` is `eprintln!`, and so is an
-    /// ident containing `eprintln` followed by `!` in a token stream.
-    /// `my_eprintln!` counts. An unparseable file is an error. A token walk
-    /// that returns an error is an error too.
+    /// inside macro and attribute token streams in `lib.rs`. `concat!` and
+    /// `format!` also join their string-literal pieces, and `stringify!`
+    /// joins its tokens with spaces. A banner that appears only in that join
+    /// is counted once. A banner split across a `format!` placeholder is not
+    /// reconstructed. A non-literal `concat!` argument is not expanded. Two
+    /// adjacent string literals are not valid Rust, so they are not a case.
+    /// A macro whose last path segment contains `eprintln` is `eprintln!`,
+    /// and so is an ident containing `eprintln` followed by `!` in a token
+    /// stream. `my_eprintln!` counts. An unparseable file is an error. A
+    /// token walk that returns an error is an error too.
     #[test]
     fn ollama_client_source_does_not_dump_the_prompt() {
         let src = include_str!("lib.rs");
@@ -3040,11 +3046,14 @@ mod tests {
     /// has to carry the same gate. Without it, clippy of a default build
     /// (`-D warnings`) rejects the struct as dead code.
     ///
-    /// `syn` parses `lib.rs` only. Exactly one `struct ReadWait` and one
-    /// `fn next_read_wait` may be written in this file outside
-    /// `#[cfg(test)] mod tests`. An out-of-line `mod name;` is left in place.
-    /// Its file is not opened. Items in that file are not scanned. That scan
-    /// is tracked in #876. `pub` and `pub(crate)`
+    /// `syn` parses `lib.rs` and each out-of-line module under
+    /// `astraweave-llm/src`. Exactly one `struct ReadWait` and one
+    /// `fn next_read_wait` may be written in those files outside
+    /// `#[cfg(test)] mod tests`. A plain `mod name;` opens `name.rs` or
+    /// `name/mod.rs`. `#[path = "..."]` opens that file when the resolved
+    /// path stays under `src`. A missing file, an unparseable file, or a
+    /// path that leaves `src` is an error. `include!` is still not opened.
+    /// `pub` and `pub(crate)`
     /// count. A function in an impl, a trait, or an extern block counts.
     /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
     /// compared with `unraw()`. Whitespace and comments between the keyword
@@ -3064,20 +3073,21 @@ mod tests {
     /// in a macro invocation's tokens counts as an ungated item, including an
     /// optional `r#` before the name. Any `$` token in a `macro_rules!`
     /// transcriber is an error. The transcriber may be delimited by `{}`,
-    /// `()`, or `[]`, and the `$` may be nested in a group, after `extern`
-    /// and an ABI string, or beside `!` or `=` (`include $b (...)`,
-    /// `#[path $eq ...]`). A `$` that appears only in the matcher is not that
+    /// `()`, or `[]`, and the `$` may be nested in a group, including
+    /// `pub(in $n)` and `pub($n)`, after `extern` and an ABI string, or
+    /// beside `!` or `=` (`include $b (...)`, `#[path $eq ...]`). A `$`
+    /// that appears only in the matcher is not that
     /// error. A `$` inside a string, byte string, or C string is not a token.
     /// The metavar is not bound, and an invocation is not required. The same
     /// tokens inside `#[cfg(test)] mod tests` are skipped with that module.
     /// A `#[cfg(test)]` module with any other name is scanned.
     ///
     /// `include!` and `r#include!` outside that test module are errors,
-    /// including when the macro is only tokens in a macro body. `#[path]`,
-    /// `#[r#path]`, a `cfg_attr` whose tokens contain `path =`, and a `#[path]`
-    /// written in a macro body are errors. The other file is not read. A
-    /// plain `mod name;` is not one of those errors. Its file is not opened.
-    /// Items in that file are not scanned. That scan is tracked in #876.
+    /// including when the macro is only tokens in a macro body. The included
+    /// file is not read. A `#[path]` or `#[r#path]` on a real module opens
+    /// that file when the crate scan has a module directory. A `cfg_attr`
+    /// whose tokens contain `path =`, and a `#[path]` written in a macro
+    /// body, stay errors. The other file is not read from those forms.
     ///
     /// A `mod` is skipped only when its ident is `tests` and it carries outer
     /// `#[cfg(test)]`. `mod r#tests` is not that name. `#[cfg(any())]` on that
@@ -3087,9 +3097,9 @@ mod tests {
     /// error.
     #[test]
     fn read_wait_stays_behind_the_ollama_gate() {
-        let src = include_str!("lib.rs");
-        assert_eq!(ollama_gate_error(src, "struct ReadWait"), None);
-        assert_eq!(ollama_gate_error(src, "fn next_read_wait"), None);
+        let scan = require_crate_scan();
+        assert_eq!(gate_error_from_scan(&scan, "struct ReadWait"), None);
+        assert_eq!(gate_error_from_scan(&scan, "fn next_read_wait"), None);
     }
 
     /// A definition inside a comment, a raw string, an ordinary string, or a
@@ -3099,9 +3109,10 @@ mod tests {
     /// is. A `mod tests` written in a string or a comment does not hide a
     /// later struct. `mod r#tests` is scanned. Whitespace or a comment between
     /// the keyword and the name still counts. Any `$` in a `macro_rules!`
-    /// transcriber is an error. `include!`, `r#include!`, `#[path]`,
-    /// `#[r#path]`, and a `cfg_attr` that contains `path =` are errors. A
-    /// plain `mod name;` is not. Items in that file are not scanned (#876).
+    /// transcriber is an error, including `$` inside `pub(...)`. `include!`
+    /// and `r#include!` are errors. A string scan has no module directory, so
+    /// `#[path]`, `#[r#path]`, a `cfg_attr` that contains `path =`, and a
+    /// plain `mod name;` are errors there. The crate scan opens those files.
     #[test]
     fn ollama_gate_skips_decoys_and_counts_a_visible_definition() {
         let gated = concat!(
@@ -3894,6 +3905,17 @@ mod tests {
         }
     }
 
+    /// `pub(in $n)` and `pub($n)` in a `{}` transcriber are the same error.
+    #[test]
+    fn ollama_gate_rejects_a_dollar_in_a_pub_visibility() {
+        for tail in [
+            "macro_rules! aw {\n($n:ident) => {\npub(in $n) struct Holder {}\n};\n}\naw!(crate);\n",
+            "macro_rules! aw {\n($n:ident) => {\npub($n) struct Holder {}\n};\n}\naw!(crate);\n",
+        ] {
+            assert_metavar_rejected(&read_wait_fixture(tail));
+        }
+    }
+
     /// Any `$` in a `()`, `[]`, or pasted `()` transcriber is an error.
     /// `$kw $name` in a brace body is a different test.
     #[test]
@@ -3940,8 +3962,9 @@ mod tests {
         assert!(err.contains("include!"), "{err}");
     }
 
-    /// `#[path = "..."]` on a module outside `#[cfg(test)] mod tests` is an
-    /// error. The module file is not read.
+    /// A string scan has no module directory, so `#[path]` stays an error.
+    /// The crate scan opens the file. That case is
+    /// `ollama_gate_counts_a_struct_in_a_path_module`.
     #[test]
     fn ollama_gate_rejects_a_path_module() {
         let src = read_wait_fixture("#[path = \"aw874_read_wait.rs\"]\nmod aw874_read_wait;\n");
@@ -3995,13 +4018,71 @@ mod tests {
         assert!(err.contains("#[path]"), "{err}");
     }
 
-    /// A plain out-of-line `mod name;` is not an error. Its file is not
-    /// opened. Items in that file are not scanned. That scan is tracked in
-    /// #876. `mod $name;` is a different check.
+    /// A string scan has no module directory. An out-of-line `mod name;`
+    /// then fails closed. The crate scan opens the file.
     #[test]
-    fn ollama_gate_accepts_an_out_of_line_module() {
+    fn ollama_gate_rejects_an_out_of_line_module_without_a_directory() {
         let src = read_wait_fixture("mod aw874_read_wait;\n");
-        assert_eq!(ollama_gate_error(&src, "struct ReadWait"), None);
+        let err = require_gate_error(&src, "struct ReadWait", "out-of-line module was accepted");
+        assert!(err.contains("out-of-line"), "{err}");
+    }
+
+    /// An ungated `struct ReadWait` in an out-of-line module is a second hit.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_an_out_of_line_module() {
+        let dir = gate_temp_dir("out-of-line");
+        write_gate_file(
+            &dir.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\nmod hidden;\n",
+        );
+        write_gate_file(&dir.join("hidden.rs"), "pub struct ReadWait {}\n");
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("found 2"), "{err}");
+        remove_gate_dir(&dir);
+    }
+
+    /// `#[path]` opens the named file. An ungated struct there counts.
+    #[test]
+    fn ollama_gate_counts_a_struct_in_a_path_module() {
+        let dir = gate_temp_dir("path-mod");
+        write_gate_file(
+            &dir.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n#[path = \"away.rs\"]\nmod hidden;\n",
+        );
+        write_gate_file(&dir.join("away.rs"), "pub struct ReadWait {}\n");
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("found 2"), "{err}");
+        remove_gate_dir(&dir);
+    }
+
+    /// A `$` in an out-of-line module is the same metavar error.
+    #[test]
+    fn ollama_gate_rejects_a_dollar_in_an_out_of_line_module() {
+        let dir = gate_temp_dir("out-of-line-dollar");
+        write_gate_file(
+            &dir.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\nmod hidden;\n",
+        );
+        write_gate_file(
+            &dir.join("hidden.rs"),
+            "macro_rules! aw {\n($n:ident) => {\npub(in $n) struct Holder {}\n};\n}\n",
+        );
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("metavar"), "{err}");
+        remove_gate_dir(&dir);
+    }
+
+    /// A missing out-of-line module file fails closed.
+    #[test]
+    fn ollama_gate_rejects_a_missing_out_of_line_module() {
+        let dir = gate_temp_dir("missing-mod");
+        write_gate_file(
+            &dir.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\nmod hidden;\n",
+        );
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("out-of-line"), "{err}");
+        remove_gate_dir(&dir);
     }
 
     /// `#[cfg(test)] mod r#tests` is not the skipped test module.
@@ -4156,6 +4237,37 @@ mod tests {
         assert!(scan.prompt_hits > 0, "escaped string banner was hidden");
     }
 
+    /// `concat!` of the banner halves is counted.
+    #[test]
+    fn prompt_dump_counts_a_concat_banner() {
+        let scan =
+            require_scan("fn leak() { let _ = concat!(\"PROMPT SENT TO \", \"LOCAL LLM\"); }\n");
+        assert!(scan.prompt_hits > 0, "concat banner was hidden");
+    }
+
+    /// `format!` of the banner halves is counted.
+    #[test]
+    fn prompt_dump_counts_a_format_banner() {
+        let scan = require_scan(
+            "fn leak() { let _ = format!(\"{}{}\", \"PROMPT SENT TO \", \"LOCAL LLM\"); }\n",
+        );
+        assert!(scan.prompt_hits > 0, "format banner was hidden");
+    }
+
+    /// `stringify!` of the banner tokens is counted.
+    #[test]
+    fn prompt_dump_counts_a_stringify_banner() {
+        let scan = require_scan("fn leak() { let _ = stringify!(PROMPT SENT TO LOCAL LLM); }\n");
+        assert!(scan.prompt_hits > 0, "stringify banner was hidden");
+    }
+
+    /// `concat!` of the response halves is counted.
+    #[test]
+    fn prompt_dump_counts_a_concat_response_banner() {
+        let scan = require_scan("const B: &str = concat!(\"LOCAL LLM RAW \", \"RESPONSE\");\n");
+        assert!(scan.response_hits > 0, "concat response banner was hidden");
+    }
+
     /// A token-walk error is the same failure as an unparseable file.
     #[test]
     fn token_walk_error_fails_closed() {
@@ -4225,6 +4337,10 @@ mod tests {
         fn_metavar: bool,
         item_metavar: bool,
         in_macro_rules: bool,
+        module_dir: Option<std::path::PathBuf>,
+        src_root: Option<std::path::PathBuf>,
+        seen: Vec<std::path::PathBuf>,
+        follow_modules: bool,
     }
 
     impl GateScan {
@@ -4242,6 +4358,10 @@ mod tests {
                 fn_metavar: false,
                 item_metavar: false,
                 in_macro_rules: false,
+                module_dir: None,
+                src_root: None,
+                seen: Vec::new(),
+                follow_modules: false,
             }
         }
 
@@ -4291,6 +4411,94 @@ mod tests {
                 self.eprintln_hits += 1;
             }
             Ok(())
+        }
+
+        fn note_joined_macro(&mut self, node: &syn::Macro) {
+            let joined = if path_last_is(&node.path, "stringify") {
+                stringify_tokens(node.tokens.clone())
+            } else if path_last_is(&node.path, "concat") || path_last_is(&node.path, "format") {
+                let mut pieces = Vec::new();
+                collect_str_lits(node.tokens.clone(), &mut pieces);
+                if pieces.iter().any(|piece| {
+                    piece.contains(&self.prompt_banner) || piece.contains(&self.response_banner)
+                }) {
+                    return;
+                }
+                pieces.concat()
+            } else {
+                return;
+            };
+            if joined.contains(&self.prompt_banner) || joined.contains(&self.response_banner) {
+                self.note_text(&joined);
+            }
+        }
+
+        fn scan_out_of_line_mod(&mut self, node: &syn::ItemMod) {
+            if node.attrs.iter().any(cfg_attr_has_path) {
+                self.fail_closed("#[path] module is not scanned; the gate cannot see that file");
+                return;
+            }
+            let path_value = path_attr_value(&node.attrs);
+            if path_value.is_some() && self.module_dir.is_none() {
+                self.fail_closed("#[path] module is not scanned; the gate cannot see that file");
+                return;
+            }
+            let Some(dir) = self.module_dir.clone() else {
+                self.fail_closed("out-of-line module file is not available");
+                return;
+            };
+            let name = node.ident.unraw().to_string();
+            let file = match resolve_mod_file(&dir, &name, path_value.as_deref()) {
+                Ok(file) => file,
+                Err(err) => {
+                    self.fail_closed(&err);
+                    return;
+                }
+            };
+            let Some(root) = self.src_root.clone() else {
+                self.fail_closed("out-of-line module file is not available");
+                return;
+            };
+            let canon = match file.canonicalize() {
+                Ok(canon) => canon,
+                Err(err) => {
+                    self.fail_closed(&format!("out-of-line module file is not available: {err}"));
+                    return;
+                }
+            };
+            let root_canon = match root.canonicalize() {
+                Ok(root_canon) => root_canon,
+                Err(err) => {
+                    self.fail_closed(&format!("out-of-line module file is not available: {err}"));
+                    return;
+                }
+            };
+            if !canon.starts_with(&root_canon) {
+                self.fail_closed("out-of-line module path leaves src");
+                return;
+            }
+            if self.seen.iter().any(|seen| seen == &canon) {
+                return;
+            }
+            self.seen.push(canon.clone());
+            let src = match std::fs::read_to_string(&canon) {
+                Ok(src) => src,
+                Err(err) => {
+                    self.fail_closed(&format!("out-of-line module file is not available: {err}"));
+                    return;
+                }
+            };
+            let parsed = match syn::parse_file(&src) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.fail_closed(&format!("parse error: {err}"));
+                    return;
+                }
+            };
+            let child_dir = child_module_dir(&canon);
+            let previous = self.module_dir.replace(child_dir);
+            self.visit_file(&parsed);
+            self.module_dir = previous;
         }
 
         fn note_text(&mut self, text: &str) {
@@ -4433,7 +4641,7 @@ mod tests {
                     if input.peek(syn::token::Paren) {
                         let content;
                         syn::parenthesized!(content in input);
-                        self.scan_group(&content, false, false, false)?;
+                        self.scan_group(&content, in_transcriber, false, in_attr)?;
                     }
                     continue;
                 }
@@ -4493,7 +4701,10 @@ mod tests {
                             "include! is not scanned; the gate cannot see that file".to_string(),
                         );
                     }
-                    if is_named(&ident, "path") && input.peek(syn::Token![=]) {
+                    if is_named(&ident, "path")
+                        && input.peek(syn::Token![=])
+                        && self.module_dir.is_none()
+                    {
                         self.token_error = Some(
                             "#[path] module is not scanned; the gate cannot see that file"
                                 .to_string(),
@@ -4611,7 +4822,16 @@ mod tests {
             if is_skipped_test_module(node) {
                 return;
             }
-            if node.attrs.iter().any(is_path_attr) {
+            if node.content.is_none() {
+                if self.follow_modules {
+                    self.scan_out_of_line_mod(node);
+                }
+                return;
+            }
+            if node.attrs.iter().any(is_path_attr)
+                && self.module_dir.is_none()
+                && self.follow_modules
+            {
                 self.token_error = Some(
                     "#[path] module is not scanned; the gate cannot see that file".to_string(),
                 );
@@ -4661,6 +4881,7 @@ mod tests {
             }
             syn::visit::visit_macro(self, node);
             self.in_macro_rules = prev;
+            self.note_joined_macro(node);
         }
 
         fn visit_token_stream(&mut self, node: &'ast syn::__private::TokenStream2) {
@@ -4732,6 +4953,142 @@ mod tests {
 
     fn is_path_attr(attr: &syn::Attribute) -> bool {
         path_last_is(attr.path(), "path")
+    }
+
+    fn path_attr_value(attrs: &[syn::Attribute]) -> Option<String> {
+        for attr in attrs {
+            if !is_path_attr(attr) {
+                continue;
+            }
+            if let syn::Meta::NameValue(nv) = &attr.meta {
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit),
+                    ..
+                }) = &nv.value
+                {
+                    return Some(lit.value());
+                }
+            }
+        }
+        None
+    }
+
+    fn cfg_attr_has_path(attr: &syn::Attribute) -> bool {
+        if !path_last_is(attr.path(), "cfg_attr") {
+            return false;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        list.tokens
+            .to_string()
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|word| word == "path")
+    }
+
+    fn resolve_mod_file(
+        dir: &std::path::Path,
+        name: &str,
+        path: Option<&str>,
+    ) -> Result<std::path::PathBuf, String> {
+        if let Some(path) = path {
+            return Ok(dir.join(path));
+        }
+        let file = dir.join(format!("{name}.rs"));
+        if file.is_file() {
+            return Ok(file);
+        }
+        let nested = dir.join(name).join("mod.rs");
+        if nested.is_file() {
+            return Ok(nested);
+        }
+        Err(format!("out-of-line module file is not available: {name}"))
+    }
+
+    fn child_module_dir(file: &std::path::Path) -> std::path::PathBuf {
+        let parent = match file.parent() {
+            Some(parent) => parent,
+            None => file,
+        };
+        let name = file.file_name().and_then(|name| name.to_str());
+        if name == Some("lib.rs") || name == Some("mod.rs") {
+            return parent.to_path_buf();
+        }
+        match file.file_stem() {
+            Some(stem) => parent.join(stem),
+            None => parent.to_path_buf(),
+        }
+    }
+
+    fn collect_str_lits(tokens: syn::__private::TokenStream2, out: &mut Vec<String>) {
+        let parsed = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream| {
+                collect_str_lits_from(input, out)?;
+                Ok(())
+            },
+            tokens,
+        );
+        let _ = parsed;
+    }
+
+    fn collect_str_lits_from(
+        input: syn::parse::ParseStream,
+        out: &mut Vec<String>,
+    ) -> syn::Result<()> {
+        while !input.is_empty() {
+            if input.peek(syn::token::Brace) {
+                let content;
+                syn::braced!(content in input);
+                collect_str_lits_from(&content, out)?;
+                continue;
+            }
+            if input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in input);
+                collect_str_lits_from(&content, out)?;
+                continue;
+            }
+            if input.peek(syn::token::Bracket) {
+                let content;
+                syn::bracketed!(content in input);
+                collect_str_lits_from(&content, out)?;
+                continue;
+            }
+            if input.peek(syn::LitStr) {
+                let lit: syn::LitStr = input.parse()?;
+                out.push(lit.value());
+                continue;
+            }
+            input.step(|cursor| match cursor.token_tree() {
+                Some((_, next)) => Ok(((), next)),
+                None => Err(cursor.error("expected a token")),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn stringify_tokens(tokens: syn::__private::TokenStream2) -> String {
+        let mut text = String::new();
+        let parsed = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream| {
+                let mut first = true;
+                while !input.is_empty() {
+                    let piece = input.step(|cursor| match cursor.token_tree() {
+                        Some((tt, next)) => Ok((tt.to_string(), next)),
+                        None => Err(cursor.error("expected a token")),
+                    })?;
+                    if !first {
+                        text.push(' ');
+                    }
+                    first = false;
+                    text.push_str(&piece);
+                }
+                Ok(())
+            },
+            tokens,
+        );
+        let _ = parsed;
+        text
     }
 
     fn path_last_is(path: &syn::Path, name: &str) -> bool {
@@ -4826,11 +5183,94 @@ mod tests {
         reject_token_error(scan)
     }
 
+    /// String gate scan. There is no module directory, so an out-of-line
+    /// `mod` fails closed. The prompt scan uses `scan_source` and reads
+    /// `lib.rs` only.
+    fn scan_gate_source(src: &str) -> Result<GateScan, String> {
+        let file = syn::parse_file(src).map_err(|err| format!("parse error: {err}"))?;
+        let mut scan = GateScan::new();
+        scan.follow_modules = true;
+        scan.visit_file(&file);
+        reject_unbound_metavar(&mut scan);
+        reject_token_error(scan)
+    }
+
+    fn scan_crate_at(root: &std::path::Path) -> Result<GateScan, String> {
+        let lib = root.join("lib.rs");
+        let src = match std::fs::read_to_string(&lib) {
+            Ok(src) => src,
+            Err(err) => return Err(format!("parse error: {err}")),
+        };
+        let file = syn::parse_file(&src).map_err(|err| format!("parse error: {err}"))?;
+        let mut scan = GateScan::new();
+        scan.follow_modules = true;
+        scan.module_dir = Some(root.to_path_buf());
+        scan.src_root = Some(root.to_path_buf());
+        match lib.canonicalize() {
+            Ok(canon) => scan.seen.push(canon),
+            Err(_) => scan.seen.push(lib),
+        }
+        scan.visit_file(&file);
+        reject_unbound_metavar(&mut scan);
+        reject_token_error(scan)
+    }
+
+    fn require_crate_scan() -> GateScan {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        match scan_crate_at(&root) {
+            Ok(scan) => scan,
+            Err(err) => {
+                assert!(err.is_empty(), "parse error: {err}");
+                GateScan::new()
+            }
+        }
+    }
+
+    fn crate_gate_error(root: &std::path::Path, needle: &str) -> String {
+        match scan_crate_at(root) {
+            Ok(scan) => match gate_error_from_scan(&scan, needle) {
+                Some(err) => err,
+                None => {
+                    assert!(needle.is_empty(), "out-of-line violation was hidden");
+                    String::new()
+                }
+            },
+            Err(err) => err,
+        }
+    }
+
+    fn gate_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aw-gate-{}-{}-{label}",
+            std::process::id(),
+            label.len()
+        ));
+        remove_gate_dir(&dir);
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            assert!(dir.is_dir(), "temp dir: {err}");
+        }
+        dir
+    }
+
+    fn write_gate_file(path: &std::path::Path, text: &str) {
+        if let Err(err) = std::fs::write(path, text) {
+            assert!(path.is_file(), "write {}: {err}", path.display());
+        }
+    }
+
+    fn remove_gate_dir(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn ollama_gate_error(src: &str, needle: &str) -> Option<String> {
-        let scan = match scan_source(src) {
+        let scan = match scan_gate_source(src) {
             Ok(scan) => scan,
             Err(err) => return Some(err),
         };
+        gate_error_from_scan(&scan, needle)
+    }
+
+    fn gate_error_from_scan(scan: &GateScan, needle: &str) -> Option<String> {
         let hits: &[bool] = match needle {
             "struct ReadWait" => &scan.structs,
             "fn next_read_wait" => &scan.fns,
