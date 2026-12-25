@@ -3424,8 +3424,9 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     the name, or when the literal contains `$` or a backtick. A bare name
     that is only a word inside a longer quoted literal with no expansion
     is prose and does not fail, and only when the command word is `echo`
-    or `printf`. The same name inside a quoted string passed to another
-    command, including `python3 -c` and `perl -e`, fails.
+    or `printf` and that command is not piped or redirected. The same name
+    inside a quoted string passed to another command, including `python3 -c`
+    and `perl -e`, fails. So does a piped or redirected `echo` or `printf`.
     """
     watched = set(names)
     edges = _ci_assignment_edges(script)
@@ -3486,12 +3487,17 @@ def _ci_quoted_spans(script: str) -> list[tuple[int, int, str]]:
 _CI_PROSE_COMMANDS = frozenset({"echo", "printf"})
 
 
-def _ci_segment_containing(script: str, index: int) -> str:
-    """The command segment that contains `index`, using the same quote rules as `_ci_bare_segments`."""
+def _ci_segment_containing(script: str, index: int) -> tuple[str, bool]:
+    """The command segment that contains `index`, and whether that segment is piped.
+
+    Quote rules match `_ci_bare_segments`. The segment is piped when the
+    separator before it or after it is `|`.
+    """
     state = "bare"
     start = 0
     cursor = 0
     length = len(script)
+    after_pipe = False
     while cursor < length:
         ch = script[cursor]
         if state == "single":
@@ -3520,15 +3526,53 @@ def _ci_segment_containing(script: str, index: int) -> str:
             continue
         if ch in "\n;&|(":
             if start <= index < cursor:
-                return script[start:cursor]
+                return script[start:cursor], after_pipe or ch == "|"
             start = cursor + 1
+            after_pipe = ch == "|"
         cursor += 1
-    return script[start:]
+    return script[start:], after_pipe
+
+
+def _ci_segment_is_redirected(segment: str) -> bool:
+    """True when `<` or `>` appears outside quotes, including `>>`, `>|`, and `>&`."""
+    state = "bare"
+    cursor = 0
+    length = len(segment)
+    while cursor < length:
+        ch = segment[cursor]
+        if state == "single":
+            if ch == "'":
+                state = "bare"
+            cursor += 1
+            continue
+        if state == "double":
+            if ch == "\\" and cursor + 1 < length:
+                cursor += 2
+                continue
+            if ch == '"':
+                state = "bare"
+            cursor += 1
+            continue
+        if ch == "'":
+            state = "single"
+            cursor += 1
+            continue
+        if ch == '"':
+            state = "double"
+            cursor += 1
+            continue
+        if ch == "\\" and cursor + 1 < length:
+            cursor += 2
+            continue
+        if ch in "<>":
+            return True
+        cursor += 1
+    return False
 
 
 def _ci_command_basename_at(script: str, index: int) -> str | None:
     """Basename of the command word for the segment containing `index`."""
-    words = _ci_words(_ci_segment_containing(script, index))
+    words = _ci_words(_ci_segment_containing(script, index)[0])
     command_at = _ci_command_index(words, 0)
     if command_at is None:
         return None
@@ -3551,9 +3595,14 @@ def _ci_bare_name_is_prose(
     `os.environ["WATCHED"]`. A literal with `$` or a backtick is not prose.
     A quoted string passed to any other command is not prose, so
     `python3 -c 'import os; os.system("printenv WATCHED")'` and
-    `perl -e 'system("printenv WATCHED")'` fail.
+    `perl -e 'system("printenv WATCHED")'` fail. The exception also does
+    not apply when that `echo` or `printf` is piped or redirected, so
+    `echo '...' | python3` and `echo '...' > file` fail.
     """
     if _ci_command_basename_at(script, start) not in _CI_PROSE_COMMANDS:
+        return False
+    segment, piped = _ci_segment_containing(script, start)
+    if piped or _ci_segment_is_redirected(segment):
         return False
     covering = [
         (inner_start, inner_end, inner)
@@ -6482,6 +6531,14 @@ class WorkflowPolicyTest(unittest.TestCase):
             'env --split-string "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'python3 -c \'import os; os.system("printenv EVENT_NAME")\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'perl -e \'system("printenv EVENT_NAME")\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo \'import os; os.system("printenv EVENT_NAME")\' | python3\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'printf \'%s\\n\' \'import os; os.system("printenv EVENT_NAME")\' | python3\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo \'system("printenv EVENT_NAME")\' | perl\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "echo 'printenv EVENT_NAME' > /tmp/aw_evt.sh\n          bash /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' > /tmp/aw_evt.sh\n          source /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' > /tmp/aw_evt.sh\n          . /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' >> /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' >| /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
         ]
         for bare in nested:
             unquoted = text.replace(
