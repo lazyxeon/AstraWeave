@@ -1541,8 +1541,12 @@ impl PhysicsWorld {
     /// * `falloff` - Falloff curve type
     /// * `upward_bias` - Upward impulse bias (0.0 = radial, 1.0 = fully upward)
     ///
+    /// A zero biased direction falls back to `Vec3::Y`. Non-finite `center`,
+    /// `radius`, `force`, or `upward_bias`, and any non-finite impulse, are
+    /// not applied.
+    ///
     /// # Returns
-    /// Number of bodies affected
+    /// Number of bodies that received a finite impulse
     pub fn apply_radial_impulse(
         &mut self,
         center: Vec3,
@@ -1551,6 +1555,14 @@ impl PhysicsWorld {
         falloff: projectile::FalloffCurve,
         upward_bias: f32,
     ) -> usize {
+        if !center.is_finite()
+            || !radius.is_finite()
+            || !force.is_finite()
+            || !upward_bias.is_finite()
+        {
+            return 0;
+        }
+
         // Collect body positions and IDs
         let mut affected = Vec::new();
 
@@ -1570,23 +1582,34 @@ impl PhysicsWorld {
             }
         }
 
-        // Apply impulses
-        let count = affected.len();
+        // Apply impulses. Count only bodies that receive a finite impulse.
+        // Non-finite center, radius, force, and upward_bias already returned 0.
+        let mut count = 0;
         for (handle, _body_pos, distance, to_body) in affected {
             let falloff_mult = falloff.calculate(distance, radius);
             let force_mag = force * falloff_mult;
 
             let radial_dir = if distance > 0.001 {
-                to_body.normalize()
+                to_body.normalize_or(Vec3::Y)
             } else {
                 Vec3::Y
             };
 
-            let biased_dir = (radial_dir * (1.0 - upward_bias) + Vec3::Y * upward_bias).normalize();
+            // `normalize()` returns NaN for a zero vector. That happens when a
+            // body sits directly below the center and `upward_bias` cancels
+            // `radial_dir` (for example bias 0.5). Fall back to +Y so the
+            // Rapier impulse stays finite and deterministic.
+            let biased_dir =
+                (radial_dir * (1.0 - upward_bias) + Vec3::Y * upward_bias).normalize_or(Vec3::Y);
             let impulse = biased_dir * force_mag;
+
+            if !impulse.is_finite() {
+                continue;
+            }
 
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.apply_impulse(vector![impulse.x, impulse.y, impulse.z], true);
+                count += 1;
             }
         }
 
@@ -3327,6 +3350,269 @@ mod tests {
         assert_eq!(count, 1, "Only near body should be affected");
         let far_vel = pw.get_velocity(far).unwrap();
         assert_eq!(far_vel.x, 0.0, "Far body should have no velocity");
+    }
+
+    fn assert_body_state_finite(pw: &PhysicsWorld, id: BodyId, label: &str) {
+        let vel = pw.get_velocity(id).expect("velocity");
+        assert!(
+            vel.is_finite(),
+            "{label}: velocity must stay finite, got {vel:?}"
+        );
+        let xform = pw.body_transform(id).expect("transform");
+        assert!(
+            xform.is_finite(),
+            "{label}: transform must stay finite, got {xform:?}"
+        );
+    }
+
+    /// Issue #888: body directly below the center with `upward_bias == 0.5`
+    /// cancels `radial_dir` against `Vec3::Y`. `normalize()` of that zero
+    /// vector used to inject NaN into the Rapier body.
+    #[test]
+    fn radial_impulse_below_center_half_upward_bias_stays_finite() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(Vec3::ZERO, Vec3::splat(0.5), 1.0, Layers::DEFAULT);
+
+        let count = pw.apply_radial_impulse(
+            Vec3::new(0.0, 2.0, 0.0),
+            10.0,
+            100.0,
+            FalloffCurve::Linear,
+            0.5,
+        );
+        assert_eq!(count, 1);
+        assert_body_state_finite(&pw, id, "after cancellation impulse");
+
+        let vel = pw.get_velocity(id).unwrap();
+        assert!(
+            vel.y > 0.0,
+            "zero biased direction must fall back to +Y, got {vel:?}"
+        );
+
+        pw.step();
+        assert_body_state_finite(&pw, id, "after step following cancellation impulse");
+    }
+
+    #[test]
+    fn radial_impulse_cancellation_is_repeatable() {
+        fn run() -> (Vec3, glam::Mat4) {
+            let mut pw = PhysicsWorld::new(Vec3::ZERO);
+            let id = pw.add_dynamic_box(Vec3::ZERO, Vec3::splat(0.5), 1.0, Layers::DEFAULT);
+            pw.apply_radial_impulse(
+                Vec3::new(0.0, 2.0, 0.0),
+                10.0,
+                100.0,
+                FalloffCurve::Linear,
+                0.5,
+            );
+            pw.step();
+            (pw.get_velocity(id).unwrap(), pw.body_transform(id).unwrap())
+        }
+
+        let (vel_a, xform_a) = run();
+        let (vel_b, xform_b) = run();
+        assert_eq!(
+            vel_a, vel_b,
+            "cancellation impulse velocity must match across runs"
+        );
+        assert_eq!(
+            xform_a, xform_b,
+            "cancellation impulse transform must match across runs"
+        );
+        assert!(vel_a.is_finite() && xform_a.is_finite());
+    }
+
+    #[test]
+    fn radial_impulse_coincident_center_stays_finite() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(Vec3::ZERO, Vec3::splat(0.5), 1.0, Layers::DEFAULT);
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.5);
+        assert_eq!(count, 1);
+        assert_body_state_finite(&pw, id, "coincident center");
+
+        let vel = pw.get_velocity(id).unwrap();
+        assert!(
+            vel.y > 0.0,
+            "coincident center uses +Y fallback, got {vel:?}"
+        );
+
+        pw.step();
+        assert_body_state_finite(&pw, id, "coincident center after step");
+    }
+
+    fn assert_radial_impulse_skipped(
+        pw: &mut PhysicsWorld,
+        id: BodyId,
+        center: Vec3,
+        radius: f32,
+        force: f32,
+        upward_bias: f32,
+        label: &str,
+    ) {
+        let vel_before = pw.get_velocity(id).expect("velocity");
+        let count =
+            pw.apply_radial_impulse(center, radius, force, FalloffCurve::Linear, upward_bias);
+        assert_eq!(count, 0, "{label}: skipped call must report 0 bodies");
+        let vel_after = pw.get_velocity(id).expect("velocity");
+        assert_eq!(
+            vel_after, vel_before,
+            "{label}: skipped call must leave velocity unchanged, before={vel_before:?} after={vel_after:?}"
+        );
+        assert_body_state_finite(pw, id, label);
+    }
+
+    #[test]
+    fn radial_impulse_non_finite_inputs_do_not_poison_body() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+
+        // Non-finite center/radius return before collection.
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            10.0,
+            100.0,
+            0.0,
+            "NaN center",
+        );
+        assert_radial_impulse_skipped(&mut pw, id, Vec3::ZERO, f32::NAN, 100.0, 0.0, "NaN radius");
+        // Non-finite force or bias also return before collection.
+        assert_radial_impulse_skipped(&mut pw, id, Vec3::ZERO, 10.0, f32::NAN, 0.0, "NaN force");
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            10.0,
+            100.0,
+            f32::NAN,
+            "NaN upward_bias",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            10.0,
+            f32::INFINITY,
+            0.0,
+            "Inf force",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            10.0,
+            100.0,
+            f32::INFINITY,
+            "Inf upward_bias",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::ZERO,
+            f32::INFINITY,
+            100.0,
+            0.0,
+            "Inf radius",
+        );
+        assert_radial_impulse_skipped(
+            &mut pw,
+            id,
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            10.0,
+            100.0,
+            0.0,
+            "Inf center",
+        );
+
+        pw.step();
+        assert_body_state_finite(&pw, id, "non-finite inputs after step");
+        assert_eq!(
+            pw.get_velocity(id).unwrap(),
+            Vec3::ZERO,
+            "skipped non-finite calls must not create motion"
+        );
+    }
+
+    /// `distance > 0.001` is a strict threshold. A body at exactly 0.001
+    /// must take the `+Y` fallback; `>=` would normalize and push along `+X`.
+    #[test]
+    fn radial_impulse_distance_equal_to_threshold_uses_y_fallback() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(0.001, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.0);
+        assert_eq!(count, 1);
+        let vel = pw.get_velocity(id).expect("velocity");
+        assert!(
+            vel.y > 0.0,
+            "distance == 0.001 must use the +Y fallback, got {vel:?}"
+        );
+        assert_eq!(
+            vel.x, 0.0,
+            "distance == 0.001 must not take the radial +X path, got {vel:?}"
+        );
+        assert_body_state_finite(&pw, id, "distance == 0.001");
+    }
+
+    /// `distance < radius` is a strict cutoff. A body at exactly `radius`
+    /// must stay out; `<=` would collect it and count a zero impulse.
+    #[test]
+    fn radial_impulse_distance_equal_to_radius_is_excluded() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+        let vel_before = pw.get_velocity(id).expect("velocity");
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.0);
+        assert_eq!(count, 0, "distance == radius must not be affected");
+        assert_eq!(
+            pw.get_velocity(id).expect("velocity"),
+            vel_before,
+            "distance == radius must leave velocity unchanged"
+        );
+    }
+
+    /// Linear falloff at half radius is 0.5, so force 100 must scale to 50.
+    /// Replacing `force * falloff_mult` with `force + falloff_mult` yields 100.5.
+    #[test]
+    fn radial_impulse_scales_force_by_linear_falloff() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.0);
+        assert_eq!(count, 1);
+        let vel = pw.get_velocity(id).expect("velocity");
+        assert!(
+            (vel.x - 50.0).abs() < 1.0,
+            "half-radius linear falloff must scale force 100 to about 50, got {vel:?}"
+        );
+        assert!(
+            vel.x < 80.0,
+            "force + falloff would land near 100.5, got {vel:?}"
+        );
+        assert_eq!(vel.y, 0.0);
+        assert_body_state_finite(&pw, id, "linear falloff scale");
     }
 
     // --- raycast: hit position calculation ---
