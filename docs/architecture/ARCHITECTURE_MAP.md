@@ -218,7 +218,7 @@ There are no dependency cycles in the workspace graph as of 2026-05-13. The "rev
 - Trait: `Orchestrator` (sync) + `OrchestratorAsync` (async)
 - Function: `build_app_with_ai()`
 - Modules: core_loop (defines `PlannerMode` enum: Rule/BehaviorTree/GOAP), orchestrator, tool_sandbox, ai_arbiter, llm_executor, goap (advanced — feature-gated `planner_advanced`, 22 files / 16.7K LoC)
-- **Reconciliation note (v0.7.0)**: `astraweave-ai` lacks `#![forbid(unsafe_code)]` at lib.rs:1 (unlike its 7 sibling AI crates), but workspace grep verified zero unsafe blocks in the crate. See `ai_pipeline.md` §11 (decisional question).
+- **Reconciliation note (v0.7.0, corrected 2026-12-25)**: `astraweave-ai` lacks `#![forbid(unsafe_code)]` at lib.rs:1, unlike its 7 sibling AI crates. The crate is not unsafe-free: `async_task.rs:176-192` builds a `RawWaker` and calls `Waker::from_raw`, and `htn.rs:374` dereferences a raw trace pointer under `decision-trace`. See `ai_pipeline.md` §11.
 - **Reconciliation note (v0.7.0)**: Per `ai_pipeline.md` §6, runtime LLM model default is **`phi3:medium`** (`orchestrator.rs:488-490`) despite doc-comments at `ai_arbiter.rs:1` referring to "GOAP+Qwen3 Hybrid Control System". CLAUDE.md's "GOAP+Qwen3 Hybrid" reflects target state, not the runtime default. Set `OLLAMA_MODEL=qwen3:8b` to get documented behavior.
 
 **astraweave-behavior**
@@ -798,7 +798,7 @@ Frame Start
 
 | Crate | Unsafe Locations | Notes |
 |---|---|---|
-| `astraweave-ai` | `async_task.rs` — custom RawWaker VTable | Crate-level `forbid(unsafe_code)` is NOT declared (`ai_pipeline.md` §8 Invariant 15; §11). |
+| `astraweave-ai` | `async_task.rs:176-192` — `RawWaker` vtable and `Waker::from_raw`. `htn.rs:374` — raw trace pointer deref under `decision-trace` | Crate-level `forbid(unsafe_code)` is NOT declared (`ai_pipeline.md` §8 Invariant 15; §11). `decision_trace.rs:7` forbids unsafe code in that module only. |
 | `astraweave-fluids` | `debug_viz.rs:479-480` — 2× `unsafe impl bytemuck::{Pod,Zeroable}` for `DebugVertex` | No `unsafe {…}` blocks. No `forbid(unsafe_code)`. |
 | `astraweave-physics`, `astraweave-input`, `astraweave-net`, `astraweave-audio`, `astraweave-llm`, `astraweave-behavior`, `astraweave-memory`, `astraweave-director`, `astraweave-coordination`, `astraweave-npc`, `astraweave-dialogue`, `astraweave-persistence-ecs`, `aw-save`, `astraweave-net-ecs`, `aw-net-proto`, `astraweave-scene` | _(none)_ — `#![forbid(unsafe_code)]` declared at crate root | Unsafe lives in deps (Rapier3D, wgpu, rodio, tokio-rustls, etc.) |
 | `astraweave-render` | `#![deny(unsafe_code)]` at `lib.rs:1` — crate is **unsafe-free** | Any wgpu unsafe lives inside wgpu |
@@ -1047,7 +1047,7 @@ Reconciliation pass against the 13 per-subsystem architecture traces under `docs
 - Added new anomalies to §2.3: declared-but-unused-dep patterns surfaced by traces (`stress-test`'s net-ecs+persistence-ecs deps, `persistence-ecs`'s memory dep, `gameplay`/`ui`'s input dep).
 - Updated §3 public-API surface with trace-cited corrections: `astraweave-physics` has **5 features** not 3 (`physics.md` §1); `astraweave-fluids` is **dormant** outside `examples/fluids_demo` (`fluids.md` §1); `AudioEngine` has **5 buses** not 4 (`audio.md` §1); `astraweave-net-ecs` ECS Plugin layer is **dormant** (`net_ecs.md` §1); LLM runtime default is `phi3:medium` despite Qwen3 doc-comments (`ai_pipeline.md` §6); editor's `astraweave-render` dep is **required, non-optional** post-Fix-27.
 - Updated §6 Integration Seams with risk levels reflecting trace §6 conflict maps: `Renderer::draw_into` signature change (Real-Fix.A) added as HIGH-risk seam; four-parallel-Skeleton-type-families flagged as HIGH; `EntityState` collision between `net` and `net-ecs` flagged.
-- Updated §10 Unsafe Code Inventory: `astraweave-ai` lacks `forbid(unsafe_code)` but has zero unsafe blocks; `astraweave-fluids` has 2 bytemuck `unsafe impl` lines but no `unsafe {}` blocks; sibling AI crates and most physics-and-below crates declare `forbid`.
+- Updated §10 Unsafe Code Inventory: `astraweave-ai` lacks crate-level `forbid(unsafe_code)` and has unsafe sites at `async_task.rs:176-192` and `htn.rs:374`; `astraweave-fluids` has 2 bytemuck `unsafe impl` lines but no `unsafe {}` blocks; sibling AI crates and most physics-and-below crates declare `forbid`.
 - Preserved §1, §8, §9, §11, §12, §13 content from v0.6.0 where still accurate. Edited surgically rather than wholesale reorganizing.
 - **Authoritative inputs**: `terrain_materials.md` v1.1 (2026-05-10), `render_pipeline_material_system_shader_infrastructure.md` v1.0 (2026-05-10), `physics.md` v1.2 (2026-05-12), `persistence_ecs.md` v1.2 (2026-05-12), `net.md` v1.2 (2026-05-12), `net_ecs.md` v1.2 (2026-05-12), `input.md` v1.2 (2026-05-12), `fluids.md` v1.2 (2026-05-12), `ecs_math_core_sdk_foundation.md` v1.2 (2026-05-10), `audio.md` v1.2 (2026-05-12), `animation.md` v1.0 (2026-05-10), `ai_pipeline.md` v1.11 (2026-05-12), `aw_editor.md` v1.2 (2026-05-12).
 

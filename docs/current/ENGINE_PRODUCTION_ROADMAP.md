@@ -59,7 +59,7 @@ New workflow `.github/workflows/determinism-replay.yml`, on pull requests and on
 | Case | What it runs | Required when |
 |---|---|---|
 | `planner_pure` | Hand-built `WorldSnapshot` → `RuleOrchestrator::propose_plan` and `GoapOrchestrator::propose_plan`, full `PlanIntent` bytes | WS-D0 merges (this case is already pure; see `astraweave-ai/tests/a2_wired_path_determinism.rs`) |
-| `perception_world` | Legacy `World` built through `spawn`, then `enemies_of` + `build_snapshot` + `propose_plan`, 100 fixed ticks | WS-D1 merges. Until then the case is reported and the compare job records the mismatch. It is not a silent skip. |
+| `perception_world` | Legacy `World` built through `spawn`, then `enemies_of` + `build_snapshot` + `propose_plan`, 100 fixed ticks | Required. WS-D1 merged, and `determinism-replay.yml` lists this case in the required set. |
 | `physics_bodies` | `PhysicsWorld::step` for a seeded fixture, body translations as `to_bits` | WS-D3 merges |
 | `gameplay_rng` | harvesting + crafting through the seeded APIs only | WS-D2 merges |
 
@@ -94,9 +94,9 @@ snap = build_snapshot(...)
 plan = orch.propose_plan(&snap)
 ```
 
-`World::all_of_team` and `World::enemies_of` iterate `team: HashMap<Entity, Team>` (`astraweave-core/src/world.rs`). `World::entities` iterates `poses: HashMap`. `build_snapshot` copies `obstacles: HashSet` into the snapshot in iteration order (`perception.rs`). `RuleOrchestrator` acts on `enemies.first()`. The same spawns can yield a different first enemy, a different player, and a different obstacle list. The A2 test never calls `enemies_of`, so it stays green while the plugin path is unordered.
+`World::all_of_team`, `World::enemies_of`, and `World::entities` return ids sorted by entity id (`astraweave-core/src/world.rs:324-355`, `sorted_entities` at `407-411`). `build_snapshot` copies `w.sorted_obstacles()`, which sorts obstacle cells by `(x, y)` (`astraweave-core/src/perception.rs:154`, `world.rs:396-403`). `RuleOrchestrator` acts on `enemies.first()` of that sorted list. `World::iter_entities` still walks `HashMap` order and is not the snapshot path.
 
-`astraweave-behavior::GoapPlanner` stores facts in a `BTreeMap`. A* orders nodes with `f32` `partial_cmp` (`astraweave-ai/src/goap/planner.rs` and the nav heap in `astraweave-nav`). Equal costs have no stable tie-break. `core_loop` behavior-tree dispatch is a TODO that bails (`astraweave-ai/src/core_loop.rs`). `BehaviorPlugin::behavior_tick_system` has no production registration.
+`astraweave-behavior::GoapPlanner` stores facts in a `BTreeMap`. Advanced GOAP in `astraweave-ai/src/goap/planner.rs:36-45` orders equal `f_cost` with `total_cmp` and then the action-name path. `NavMesh::find_path` still breaks equal `f` with `partial_cmp` and no node id (`astraweave-nav/src/lib.rs:832-835`). The hashed route is `NavTiles::query_path`. With `ai-bt`, `dispatch_bt` ticks policy `"default"` and returns `BehaviorDispatchError` for any other policy or for a missing policy (`astraweave-ai/src/core_loop.rs:324-340`). Without `ai-bt`, behavior-tree mode returns an error that names the feature. `VeilweaverRuntime::new` calls `add_plugin(BehaviorPlugin)` (`veilweaver_slice_runtime/src/lib.rs:410`), and that plugin registers `behavior_tick_system` (`astraweave-behavior/src/ecs.rs:39-45`).
 
 `AIArbiter` / `LlmExecutor` spawn tokio tasks and apply a plan when the model returns (`astraweave-ai/src/ai_arbiter.rs`, `llm_executor.rs`). There is no recorded plan log. `astraweave-llm` cache writes use `Instant`. `astraweave-llm/src/llm_adapter.rs` (`safe_llm_invoke`) has no production caller.
 
@@ -106,21 +106,21 @@ plan = orch.propose_plan(&snap)
 
 `PhysicsWorld::step` uses `IntegrationParameters.dt` from `PhysicsConfig` (default `1/60`) and Rapier `0.22` with feature `debug-render` only (workspace `Cargo.toml`). No enhanced-determinism / libm flag is enabled. `async-physics` builds a Rayon pool and the in-crate comments state that Rapier may solve islands in parallel. The in-crate `SpatialHash` is not the broadphase `step` uses.
 
-Unseeded sim draws:
+Seeded sim draws:
 
 | Site | What it does |
 |---|---|
-| `astraweave-gameplay/src/crafting.rs` `craft` | `rand::random::<u32>()` item id. `craft_seeded` exists beside it. |
-| `astraweave-gameplay/src/harvesting.rs` `tick` | deprecated; `rand::random` respawn amount. `tick_seeded` exists beside it. |
-| `astraweave-weaving/src/particles/anchor_particle.rs` | `rand::random::<f32>()` for spawn direction and speed |
-| `astraweave-terrain/src/solver.rs` `Solver::new` | `world_time_seed` from `SystemTime::now()`. `with_seed` exists and is opt-in. |
+| `astraweave-gameplay/src/crafting.rs` | `craft_with_seed` and `craft_seeded` are the craft entry points. There is no unseeded `craft`. |
+| `astraweave-gameplay/src/harvesting.rs` | `tick_with_seed` and `tick_seeded` are the harvest entry points. There is no unseeded `tick`. |
+| `astraweave-weaving/src/particles/anchor_particle.rs` | Spawn direction and speed take a `SimRng` (`SIM_SYSTEM_ANCHOR_PARTICLES`). |
+| `astraweave-terrain/src/solver.rs` `TerrainSolver::new` | Requires an explicit `u64` seed. There is no `SystemTime` default. `with_seed` replaces that seed. |
 | `astraweave-render/src/environment.rs` | `rand::random` for weather particles (presentation, unless a later change copies it into sim state) |
 
 `tools/aw_editor/src/runtime.rs` `tick(dt)` accumulates the caller-supplied `dt` and runs an integer number of 60 Hz steps. Replay has to record that integer. `step_frame` already runs exactly one step. `Instant::now` in that file measures frame cost; it does not advance sim time by itself.
 
 `astraweave-scene/src/streaming.rs` uses `tokio::spawn` for cell loads. Completion order can change which cell is resident. `astraweave-terrain/src/meshing.rs` uses `into_par_iter`. The editor's halo-seed comment says chunk seeds are a function of `(world_seed, chunk_id)` and the drain is sorted. That file is on the Aravath branch (§7); leave it to that branch unless a workstream is explicitly rebasing.
 
-`replay_system` in `astraweave-persistence-ecs/src/lib.rs` increments `current_tick` and does not apply events. `auto_save_system` is an empty TODO. `astraweave-core/src/capture_replay.rs` records time, next id, and obstacles.
+`replay_system` in `astraweave-persistence-ecs/src/lib.rs:138-187` applies due events through `apply_replay_event` and orders entities by `Entity::to_raw`. `auto_save_system` (`82-117`) serializes the world and saves on a tick interval. Entity serialization sorts ids by `Entity::to_raw` before encoding (`477-543`). `astraweave-core/src/capture_replay.rs` records time, next id, and obstacles.
 
 ### 1.4 Floats and SIMD
 
@@ -143,7 +143,7 @@ Annotation counts are `#[test]` / `#[tokio::test]` in `src/` plus `tests/`, from
 | Crate | Verdict | Evidence |
 |---|---|---|
 | `astraweave-ecs` | Complete | Single-threaded `Schedule::run`. ~848 test annotations, 2 benches (`ecs_benchmarks`, `storage_benchmarks`). Miri/Kani history in `docs/current/MIRI_VALIDATION_REPORT.md`. |
-| `astraweave-core` | Complete | `World`, `build_snapshot`, `ecs_adapter::build_app` used by the editor runtime and `veilweaver_slice_runtime`. ~974 tests, 2 benches. Determinism hole: `HashMap` entity iteration (§1.2). |
+| `astraweave-core` | Complete | `World`, `build_snapshot`, `ecs_adapter::build_app` used by the editor runtime and `veilweaver_slice_runtime`. ~974 tests, 2 benches. `all_of_team`, `enemies_of`, and `entities` return ids sorted by entity id. `iter_entities` still walks `HashMap` order (§1.2). |
 | `astraweave-math` | Partial | SIMD modules are real (~176 tests, 4 benches) and linked transitively. Few direct sim callers; `update_positions_simd` is not on the tick. |
 | `astraweave-sdk` | Partial | C ABI exists (~81 tests, 2 benches). Callers are tests and the SDK harness, not a shipped game. |
 | `crates/astraweave-alloc` | Partial | `setup_global_allocator!` is used by `tools/aw_editor` and `hello_companion`. **0 tests.** |
@@ -152,10 +152,10 @@ Annotation counts are `#[test]` / `#[tokio::test]` in `src/` plus `tests/`, from
 
 | Crate | Verdict | Evidence |
 |---|---|---|
-| `astraweave-ai` | Partial | Live path: `AiPlanningPlugin` → `RuleOrchestrator` (`ecs_ai_plugin.rs`). ~1367 tests, 9 benches (`ai_core_loop`, `goap_bench`, `arbiter_bench`, `alloc_measure`, …). `AIArbiter` has no production `::new` outside tests/benches. `llm_orchestrator` default off. BT dispatch TODO. Orphan dirs `src/rag/`, `src/persona/` are not modules. |
-| `astraweave-behavior` | Partial | `BehaviorGraph` and `GoapPlanner` are real (~459 tests, benches `goap_planning`, `behavior_tree`). Editor serializes graphs (`tools/aw_editor`). `behavior_tick_system` is only registered from this crate's tests. |
+| `astraweave-ai` | Partial | Live path: `AiPlanningPlugin` → `RuleOrchestrator` (`ecs_ai_plugin.rs`). ~1367 tests, 9 benches (`ai_core_loop`, `goap_bench`, `arbiter_bench`, `alloc_measure`, …). `AIArbiter` has no production `::new` outside tests/benches. `llm_orchestrator` default off. With `ai-bt`, policy `default` ticks a behavior graph and other policies return `BehaviorDispatchError`. Orphan dirs `src/rag/`, `src/persona/` are not modules. |
+| `astraweave-behavior` | Partial | `BehaviorGraph` and `GoapPlanner` are real (~459 tests, benches `goap_planning`, `behavior_tree`). Editor serializes graphs (`tools/aw_editor`). `VeilweaverRuntime::new` registers `BehaviorPlugin`, which adds `behavior_tick_system` (`veilweaver_slice_runtime/src/lib.rs:410`, `astraweave-behavior/src/ecs.rs:39-45`). |
 | `astraweave-director` | Partial | `BossDirector` integer Manhattan scoring is live via `astraweave-gameplay/src/weaving.rs` and the veilweaver slice. `LlmDirector` / `DirectorLlmSystem` have no gameplay registration. ~187 tests, 1 bench. |
-| `astraweave-dialogue` | Partial | `DialogueGraph` / `DialogueRunner` are live in the slice and the editor. ~300 tests, 1 bench. `llm_dialogue.rs` is not declared in `lib.rs` (file on disk, not in the crate). |
+| `astraweave-dialogue` | Partial | `DialogueGraph` / `DialogueRunner` are live in the slice and the editor. ~300 tests, 1 bench. `astraweave-dialogue/src/lib.rs:6` declares `pub mod llm_dialogue`. |
 | `astraweave-llm` | Partial | Parse, cache, fallback, and `plan_from_llm` are implemented and tested (~1026 tests, 3 benches, fuzz targets). Engine tick does not call them. `llm_adapter.rs` is a stub module with no callers. Production caller outside examples: `tools/parse_probe`. |
 | `astraweave-llm-eval` | Partial | CLI harness (~48 tests, 2 benches). No engine caller. |
 | `astraweave-memory` | Partial | `MemoryManager` pipeline is tested (~1022 tests, 1 bench) and consumed as persona types by `astraweave-persona`. No tick records episodes. `persona.rs` sign/save placeholders. 7 `SystemTime::now` sites in `src/`. |
@@ -183,12 +183,12 @@ Annotation counts are `#[test]` / `#[tokio::test]` in `src/` plus `tests/`, from
 | `astraweave-water` | Complete | Narrow on purpose: `AnalyticWater` buoyancy inside `PhysicsWorld`. ~9 tests, 1 bench. Surface rendering is `astraweave-render`, not this crate. |
 | `astraweave-physics` | Partial | Rapier `PhysicsWorld` is real (~1822 tests, 10 benches) and used by demos and combat. Editor uses it for debug lines, not as the play-mode integrator. `process_destructible_hits` is empty. `SpatialHash` is not wired into `step`. Determinism file is feature-gated (§0). |
 | `astraweave-nav` | Partial | `NavMesh::bake` from the editor and from gameplay/scripting. ~497 tests, 1 bench. No mass runtime path in editor play. |
-| `astraweave-terrain` | Complete | Editor voxel/chunk/material path. ~2513 tests, 1 bench (`terrain_generation`). `Solver::new` seeds from the wall clock (§1.3). `meshing.rs` is on the Aravath branch. |
+| `astraweave-terrain` | Complete | Editor voxel/chunk/material path. ~2513 tests, 1 bench (`terrain_generation`). `TerrainSolver::new` requires an explicit seed (§1.3). `meshing.rs` is on the Aravath branch. |
 | `astraweave-fluids` | Partial | Large tested surface (~738 tests, 2 benches). Callers are examples (`fluids_demo`, `weaving_playground`), not the editor loop. The old SPH core was removed; do not treat `PROJECT_STATUS.md`'s January 2026 fluids grade as current (the status doc says so). |
 | `astraweave-pcg` | Stub | WFC / encounters are tests and benches only (~114 tests). No production layout caller. |
-| `astraweave-gameplay` | Partial | Combat, crafting, and the in-crate weave bridge are used by the veilweaver slice and examples (~730 tests, bench `combat_pipeline`). Duplicate quest/dialogue surfaces exist beside the dedicated crates. Unseeded `craft` / `tick` sit next to seeded APIs. |
+| `astraweave-gameplay` | Partial | Combat, crafting, and the in-crate weave bridge are used by the veilweaver slice and examples (~730 tests, bench `combat_pipeline`). Duplicate quest/dialogue surfaces exist beside the dedicated crates. Crafting exposes `craft_with_seed` / `craft_seeded`. Harvesting exposes `tick_with_seed` / `tick_seeded`. |
 | `astraweave-quests` | Partial | Quest graph types are in the editor. `systems` / `terrain_quests` have no non-test callers. ~227 tests. |
-| `astraweave-weaving` | Partial | The crate's level types are example-driven (~796 tests, 2 benches). The slice uses `astraweave-gameplay` weaving. Particle spawn is unseeded (§1.3). |
+| `astraweave-weaving` | Partial | The crate's level types are example-driven (~796 tests, 2 benches). The slice uses `astraweave-gameplay` weaving. Anchor-particle spawn takes a `SimRng` (§1.3). |
 | `astraweave-cinematics` | Partial | `Timeline` / `Sequencer` used by the slice, the renderer, and the editor panel. ~341 tests. |
 | `astraweave-ui` | Partial | HUD/menu implementation is real (~782 tests, 2 benches) and used by UI examples. The editor draws with egui and does not call `draw_ui`. Subtitle/toast/chat TODOs in `hud.rs`. |
 | `astraweave-audio` | Partial | `AudioEngine` is constructed from `tools/aw_editor/src/audio_bridge.rs` (~531 tests, 1 bench). CI debug jobs fail device-backed tests (§6). One `rand::random` in `dialogue_runtime.rs` for a temp id. |
@@ -204,7 +204,7 @@ Annotation counts are `#[test]` / `#[tokio::test]` in `src/` plus `tests/`, from
 | `net/aw-net-server` | Complete | `run_server` verifies signatures before mutation. Integration tests live beside the binary. |
 | `net/aw-net-client` | Partial | Binary client. Server→client frames are unsigned by design (`net/aw-net-client/src/main.rs`). |
 | `persistence/aw-save` | Complete | `SaveManager` library (~44 tests, 1 bench), used by `aw_save_cli` and persistence-ecs. **PR #207 is already hardening this crate, the dep audit, and the Windows build. Do not redo that work.** |
-| `astraweave-persistence-ecs` | Partial | Save helpers are tested (~135 tests, 3 benches). `auto_save_system` and `replay_system` do not persist or apply events (§1.3). Entity blobs built from a `HashSet` have unstable order. Not called from the editor (the editor has its own save path in `polish.rs`). |
+| `astraweave-persistence-ecs` | Partial | Save helpers are tested (~135 tests, 3 benches). `auto_save_system` serializes and saves on a tick interval. `replay_system` applies due events through `apply_replay_event` (§1.3). Entity serialization sorts ids by `Entity::to_raw`. Not called from the editor (the editor has its own save path in `polish.rs`). |
 | `crates/astraweave-persistence-player` | Stub | `PlayerProfile` is tests plus `examples/profile_demo`. ~91 tests. |
 | `astraweave-security` | Partial | `path::safe_under` is used by the editor and tools. `ScriptSandbox`, anticheat, and `parse_*_limited` are tests only (`docs/architecture/security.md` marks the plugin test-only). ~491 tests. |
 | `astraweave-secrets` | Stub | `SecretManager` is the `aw_secrets` binary and tests (~54 tests). No runtime caller. |
@@ -568,4 +568,5 @@ Sequence constraints (still parallel until the join):
 | Version | Date | Notes |
 |---|---|---|
 | 0.1 | 2026-10-14 | Whole-engine audit at `a3fe3ecd`. Determinism gate and replay-hash CI specified. Local suite: 6676 passed, 14 failed (`astraweave-ai` ecs integration), 41 ignored. Physics `tests/determinism.rs` ran 0 tests on default features. |
+| 0.3 | 2026-12-25 | Section 1 and Sections 2.2–2.4 match the tree at `8e10e62c`: perception queries are sorted, behavior-tree dispatch and `BehaviorPlugin` are registered, craft/harvest/particle/solver paths are seeded, `replay_system` applies events, `auto_save_system` saves, and `llm_dialogue` is declared. |
 | 0.2 | 2026-10-14 | WS-D0, WS-D1, and WS-AI-1 implemented. `determinism-replay` hashes `planner_pure` and `perception_world` (both required). Perception queries are ordered. `sys_ai_planning` plans every companion. |
