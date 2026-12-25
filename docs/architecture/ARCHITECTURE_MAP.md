@@ -2,7 +2,7 @@
 
 > **Generated**: 2026-05-07 | **Last reconciled**: 2026-10-29 | **Version**: 0.8.15 | **Rust**: 1.89.0
 > Living document — used by all agents as the primary architectural reference.
-> **0.8.15 update (2026-10-29)**: `miri.yml` weekly jobs are ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), and ai (60m). Pull requests that touch `blob_vec.rs`, `sparse_set.rs`, or `archetype.rs` run `miri-ecs-hotpath` (45m). The nightly channel is `.github/rust-nightly-channel` (#560).
+> **0.8.15 update (2026-10-29)**: `miri.yml` weekly jobs are ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), and ai (60m). Pull requests that touch `blob_vec.rs`, `sparse_set.rs`, `archetype.rs`, `component_meta.rs`, or `tests/archetype_blob_soundness.rs` run `miri-ecs-hotpath` (45m). The nightly channel is `.github/rust-nightly-channel` (#560).
 > **0.8.14 update (2026-10-17)**: Rebased onto `cbb314b9`. #353 vendors `third_party/candle-core` 0.8.4 pinned to `zip` 9.0.3. `zip` 1.1.4 is not in the lockfile. No audit ignore for RUSTSEC-2026-0367, 0368, or 0369. #324 is closed. The fix is #353. Nineteen replay cases stay.
 > **0.8.13 update (2026-10-16)**: Rebased onto `22741c42`. #332 requires nineteen replay cases: `greybox_checkpoint`, `quest_ticks`, and `persist_replay` join the sixteen. The golden stays `b6a9d5a2c5da28a6`.
 > **0.8.12 update (2026-10-16)**: Rebased onto `30afc26d`. #340 closes #273 and #338. The parity harness shares one HDRI bake. #333 removes the terrain and AI rows from `scripts/ci/deferred_pr_tests.txt`. #218 is closed. #254, #242, #314, #304, and #274 stay open. Required cases stay sixteen. The golden stays `b6a9d5a2c5da28a6`.
@@ -485,7 +485,7 @@ Covered in detail in §7 (Documentation Hazards) below. Origin: commit `28bc94f2
 
 ### 6.4 System Stage Registration
 
-All systems register into the 8-stage pipeline via `app.add_system(SystemStage::X, fn)`. **Registering on an unknown stage name silently drops the system in release builds** (debug builds log a warning). See `ecs_math_core_sdk_foundation.md` §6 trap. Cross-crate system registration happens in examples and the editor, where multiple crates' systems are wired into a single `World`.
+All systems register into the 8-stage pipeline via `app.add_system(SystemStage::X, fn)`. **Registering on an unknown stage name returns `Err(UnknownStage)` in every profile and the system is not inserted** (`astraweave-ecs/src/lib.rs:763-770`). See `ecs_math_core_sdk_foundation.md` §6 trap. Cross-crate system registration happens in examples and the editor, where multiple crates' systems are wired into a single `World`.
 
 ### 6.5 Editor↔Engine Rendering Boundary (Fix 27 + Multi-Tool Architecture Sub-phase 3)
 
@@ -782,7 +782,7 @@ Frame Start
 
 | Crate | Primary Unsafe Locations | Purpose |
 |-------|------------------------|---------|
-| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, parallel.rs (residual), system_param.rs, command_buffer.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
+| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, command_buffer.rs, component_meta.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
 | `astraweave-math` | simd_vec.rs, simd_mat.rs, simd_quat.rs | SIMD intrinsics (`#[target_feature]`-gated; release fallthrough to glam scalar) |
 | `astraweave-core` | ecs_bridge.rs, ecs_events.rs | Entity mapping, event bridging |
 | `astraweave-sdk` | lib.rs (C ABI functions) | FFI boundary: null checks, buffer overflow protection, every entry `unsafe extern "C"` or `extern "C"` |
@@ -825,7 +825,7 @@ Frame Start
 
 | Workflow | Schedule | Crates | Timeout |
 |----------|----------|--------|---------|
-| `miri.yml` | Weekly (Sat 2 AM UTC). PR path filter `miri-ecs-hotpath` on `astraweave-ecs/src/{blob_vec,sparse_set,archetype}.rs`. Nightly pin: `.github/rust-nightly-channel` (#560) | ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), ai (60m). PR job: blob_vec/sparse_set/archetype (45m) | Per-crate |
+| `miri.yml` | Weekly (Sat 2 AM UTC). PR path filter `miri-ecs-hotpath` on `astraweave-ecs/src/{blob_vec,sparse_set,archetype,component_meta}.rs` and `astraweave-ecs/tests/archetype_blob_soundness.rs`. Nightly pin: `.github/rust-nightly-channel` (#560) | ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), ai (60m). PR job: blob_vec/sparse_set/archetype/component_meta, plus `--test archetype_blob_soundness` when that file exists (45m) | Per-crate |
 | `kani.yml` | Weekly (Sun 3 AM UTC) | ecs (120m), math (60m), sdk (60m), core (90m) | Per-crate |
 | `net-tests.yml` | Push to main + every PR | `astraweave-net` (`--all-features --verbose`) | Per-crate |
 | `sanitizers.yml` | (per workflow) | P1 array includes `astraweave-net`, `astraweave-asset`, `astraweave-memory`, `astraweave-context` | Per-crate |
@@ -898,7 +898,7 @@ Frame Start
 | Camera→engine conversion | `tools/aw_editor/src/viewport/camera.rs:567` — `to_engine_camera()` |
 | TerrainVertex format | `tools/aw_editor/src/viewport/types.rs:17-63` |
 | Shared viewport types | `tools/aw_editor/src/viewport/types.rs` — `SceneLight`, `GltfSkeleton`, `GltfAnimationClip`, `WeatherKind`, material constants |
-| HDR tonemap shader | `tools/aw_editor/src/viewport/shaders/tonemap.wgsl` |
+| HDR tonemap shader | deleted 2026-05-17; editor tonemaps through the engine ACES `post_pipeline` (see the deleted-file row above) |
 | Grid shader | `tools/aw_editor/src/viewport/shaders/grid.wgsl` |
 | Gizmo shader | `tools/aw_editor/src/viewport/shaders/gizmo.wgsl` |
 | Build config | `.cargo/config.toml`, root `Cargo.toml` |
@@ -969,7 +969,7 @@ These are decisional questions that cross subsystem boundaries or affect the bro
 ## Revision History
 
 ### v0.8.15 (2026-10-29)
-`miri.yml` lists ecs `--lib`, ecs `--tests`, sdk `--lib --tests`, core, physics (non-blocking until #558), and ai. `miri-ecs-hotpath` runs on pull requests that touch BlobVec, SparseSet, or Archetype. Nightly is `.github/rust-nightly-channel` (#560).
+`miri.yml` lists ecs `--lib`, ecs `--tests`, sdk `--lib --tests`, core, physics (non-blocking until #558), and ai. `miri-ecs-hotpath` runs on pull requests that touch BlobVec, SparseSet, Archetype, ComponentMeta, or `tests/archetype_blob_soundness.rs`. Nightly is `.github/rust-nightly-channel` (#560).
 
 ### v0.8.14 (2026-10-17)
 Rebased onto `cbb314b9`. #353 vendors `third_party/candle-core` 0.8.4 pinned to `zip` 9.0.3. No audit ignore for the three zip advisories. #324 is closed. The fix is #353.
