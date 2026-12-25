@@ -158,7 +158,7 @@ There are several distinct flows through this layer. The first is the canonical 
 **Notes:** Stage order is fixed by registration: `pre_simulation → perception → simulation → sync → ai_planning → physics → post_simulation → presentation` (`astraweave-ecs/src/lib.rs:841-849`). `Schedule::add_system` for an unregistered stage returns `Err(UnknownStage)` in every build profile and the system is not inserted (`astraweave-ecs/src/lib.rs:763-770`). The eight canonical stages were registered after the binary-inventory audit (see `docs/audits/parallel_schedule_binary_inventory_2026-04-18.md`).
 
 #### Stage 2: World storage and entity lifecycle
-**File:** `astraweave-ecs/src/lib.rs:106-704` (World), `astraweave-ecs/src/archetype.rs`, `astraweave-ecs/src/entity_allocator.rs`, `astraweave-ecs/src/blob_vec.rs`, `astraweave-ecs/src/sparse_set.rs`
+**File:** `astraweave-ecs/src/lib.rs:106-704, 881-958` (World), `astraweave-ecs/src/archetype.rs`, `astraweave-ecs/src/entity_allocator.rs`, `astraweave-ecs/src/blob_vec.rs`, `astraweave-ecs/src/sparse_set.rs`
 **Role:** Archetype-based storage with generational entity indices.
 **Inputs:** `World::spawn()`, `World::insert::<T>(e, c)`, `World::remove::<T>(e)`, `World::despawn(e)`.
 **Outputs:** Components are placed in the archetype matching the entity's current signature; structural changes move the entity between archetypes (`astraweave-ecs/src/lib.rs:259-312` insert, `astraweave-ecs/src/lib.rs:315-387` `move_entity_to_new_archetype`).
@@ -371,7 +371,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Abstraction | Files | Status | Notes |
 |---|---|---|---|
-| ECS `World` (archetype-based, generational entities) | `astraweave-ecs/src/lib.rs:106-704`, `astraweave-ecs/src/archetype.rs` | Active (canonical) | Substrate for all current ECS work |
+| ECS `World` (archetype-based, generational entities) | `astraweave-ecs/src/lib.rs:106-704, 881-958`, `astraweave-ecs/src/archetype.rs` | Active (canonical) | Substrate for all current ECS work |
 | Legacy `World` (HashMap-per-component, bare `u32` entities) | `astraweave-core/src/world.rs:49-69` | Transitional | Bridged via `build_app`; module header on `ecs_components.rs:1` describes the migration framing |
 | Two `Entity` types | `astraweave-ecs/src/entity_allocator.rs:53-57` (generational struct) vs `astraweave-core/src/schema.rs:62` (`pub type Entity = u32`) | Coexisting — mapped via `EntityBridge` | The two are not interchangeable. Any code holding both must be explicit about which is which |
 | Two `Events` containers | `astraweave-ecs/src/events.rs` (typed event bus, frame-stamped) vs `astraweave-core/src/ecs_events.rs` (legacy bridge events including `MovedEvent`) | Coexisting | `astraweave-core::ecs_events::Events<E>` is a different type from `astraweave_ecs::Events<E>` — both are referenced by name. See §11 |
