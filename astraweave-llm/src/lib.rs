@@ -3025,8 +3025,10 @@ mod tests {
     /// C-string values are read after escapes are decoded, including literals
     /// inside macro and attribute token streams in `lib.rs`. `concat!` and
     /// `format!` also join their string-literal pieces, and `stringify!`
-    /// joins its tokens with spaces. A banner that appears only in that join
-    /// is counted once. A banner split across a `format!` placeholder is not
+    /// joins its tokens with spaces, including when that invocation is tokens
+    /// inside another macro such as `println!` or a `macro_rules!` body. A
+    /// banner that appears only in that join is counted once. A banner split
+    /// across a `format!` placeholder is not
     /// reconstructed. A non-literal `concat!` argument is not expanded. Two
     /// adjacent string literals are not valid Rust, so they are not a case.
     /// A macro whose last path segment contains `eprintln` is `eprintln!`,
@@ -3050,9 +3052,11 @@ mod tests {
     /// `astraweave-llm/src`. Exactly one `struct ReadWait` and one
     /// `fn next_read_wait` may be written in those files outside
     /// `#[cfg(test)] mod tests`. A plain `mod name;` opens `name.rs` or
-    /// `name/mod.rs`. `#[path = "..."]` opens that file when the resolved
-    /// path stays under `src`. A missing file, an unparseable file, or a
-    /// path that leaves `src` is an error. `include!` is still not opened.
+    /// `name/mod.rs`. A child of an inline `mod name { ... }` is resolved in
+    /// `name/`. `#[path = "..."]` on an inline module sets that directory.
+    /// `#[path = "..."]` on an out-of-line module opens that file when the
+    /// resolved path stays under `src`. A missing file, an unparseable file,
+    /// or a path that leaves `src` is an error. `include!` is still not opened.
     /// `pub` and `pub(crate)`
     /// count. A function in an impl, a trait, or an extern block counts.
     /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
@@ -4072,6 +4076,49 @@ mod tests {
         remove_gate_dir(&dir);
     }
 
+    /// A child of an inline module is resolved in that module's directory.
+    /// A decoy file beside `lib.rs` does not hide the real file.
+    #[test]
+    fn ollama_gate_counts_a_struct_under_an_inline_module() {
+        let dir = gate_temp_dir("inline-mod");
+        write_gate_file(
+            &dir.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\nmod outer {\npub mod hidden;\n}\n",
+        );
+        if let Err(err) = std::fs::create_dir_all(dir.join("outer")) {
+            assert!(dir.join("outer").is_dir(), "outer dir: {err}");
+        }
+        write_gate_file(&dir.join("hidden.rs"), "pub struct Other {}\n");
+        write_gate_file(
+            &dir.join("outer").join("hidden.rs"),
+            "pub struct ReadWait {}\n",
+        );
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("found 2"), "{err}");
+        remove_gate_dir(&dir);
+    }
+
+    /// `#[path]` inside an inline module is resolved in that module's directory.
+    #[test]
+    fn ollama_gate_counts_a_path_struct_under_an_inline_module() {
+        let dir = gate_temp_dir("inline-path");
+        write_gate_file(
+            &dir.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\nmod outer {\n#[path = \"away.rs\"]\npub mod hidden;\n}\n",
+        );
+        if let Err(err) = std::fs::create_dir_all(dir.join("outer")) {
+            assert!(dir.join("outer").is_dir(), "outer dir: {err}");
+        }
+        write_gate_file(&dir.join("away.rs"), "pub struct Other {}\n");
+        write_gate_file(
+            &dir.join("outer").join("away.rs"),
+            "pub struct ReadWait {}\n",
+        );
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("found 2"), "{err}");
+        remove_gate_dir(&dir);
+    }
+
     /// A missing out-of-line module file fails closed.
     #[test]
     fn ollama_gate_rejects_a_missing_out_of_line_module() {
@@ -4245,6 +4292,41 @@ mod tests {
         assert!(scan.prompt_hits > 0, "concat banner was hidden");
     }
 
+    /// `concat!` inside `println!` is the same join.
+    #[test]
+    fn prompt_dump_counts_a_nested_concat_banner() {
+        let scan = require_scan(
+            "fn leak() { println!(\"{}\", concat!(\"PROMPT SENT TO \", \"LOCAL LLM\")); }\n",
+        );
+        assert_eq!(scan.prompt_hits, 1, "nested concat banner was hidden");
+    }
+
+    /// `stringify!` inside `println!` is the same join.
+    #[test]
+    fn prompt_dump_counts_a_nested_stringify_banner() {
+        let scan =
+            require_scan("fn leak() { println!(\"{}\", stringify!(PROMPT SENT TO LOCAL LLM)); }\n");
+        assert_eq!(scan.prompt_hits, 1, "nested stringify banner was hidden");
+    }
+
+    /// `concat!` written in a `macro_rules!` body is the same join.
+    #[test]
+    fn prompt_dump_counts_a_concat_banner_in_macro_rules() {
+        let scan = require_scan(
+            "macro_rules! aw { () => { concat!(\"PROMPT SENT TO \", \"LOCAL LLM\") }; }\n",
+        );
+        assert_eq!(scan.prompt_hits, 1, "macro_rules concat banner was hidden");
+    }
+
+    /// `format!` of a nested `concat!` counts the banner once.
+    #[test]
+    fn prompt_dump_counts_a_format_of_concat_once() {
+        let scan = require_scan(
+            "fn leak() { let _ = format!(\"{}\", concat!(\"PROMPT SENT TO \", \"LOCAL LLM\")); }\n",
+        );
+        assert_eq!(scan.prompt_hits, 1, "format of concat was not counted once");
+    }
+
     /// `format!` of the banner halves is counted.
     #[test]
     fn prompt_dump_counts_a_format_banner() {
@@ -4414,11 +4496,19 @@ mod tests {
         }
 
         fn note_joined_macro(&mut self, node: &syn::Macro) {
-            let joined = if path_last_is(&node.path, "stringify") {
-                stringify_tokens(node.tokens.clone())
-            } else if path_last_is(&node.path, "concat") || path_last_is(&node.path, "format") {
+            let name = node.path.segments.last().map(|seg| seg.ident.unraw());
+            let Some(name) = name else {
+                return;
+            };
+            self.note_joined_tokens(&name.to_string(), node.tokens.clone());
+        }
+
+        fn note_joined_tokens(&mut self, name: &str, tokens: syn::__private::TokenStream2) {
+            let joined = if name == "stringify" {
+                stringify_tokens(tokens)
+            } else if name == "concat" || name == "format" {
                 let mut pieces = Vec::new();
-                collect_str_lits(node.tokens.clone(), &mut pieces);
+                collect_str_lits(tokens, &mut pieces);
                 if pieces.iter().any(|piece| {
                     piece.contains(&self.prompt_banner) || piece.contains(&self.response_banner)
                 }) {
@@ -4713,6 +4803,29 @@ mod tests {
                     if ident_has_eprintln(&ident) && input.peek(syn::Token![!]) {
                         self.eprintln_hits += 1;
                     }
+                    if is_join_macro(&ident) && input.peek(syn::Token![!]) {
+                        let _: syn::Token![!] = input.parse()?;
+                        let name = ident.unraw().to_string();
+                        if input.peek(syn::token::Brace) {
+                            let content;
+                            syn::braced!(content in input);
+                            let tokens: syn::__private::TokenStream2 = content.parse()?;
+                            self.note_joined_tokens(&name, tokens.clone());
+                            self.scan_tokens(tokens);
+                        } else if input.peek(syn::token::Paren) {
+                            let content;
+                            syn::parenthesized!(content in input);
+                            let tokens: syn::__private::TokenStream2 = content.parse()?;
+                            self.note_joined_tokens(&name, tokens.clone());
+                            self.scan_tokens(tokens);
+                        } else if input.peek(syn::token::Bracket) {
+                            let content;
+                            syn::bracketed!(content in input);
+                            let tokens: syn::__private::TokenStream2 = content.parse()?;
+                            self.note_joined_tokens(&name, tokens.clone());
+                            self.scan_tokens(tokens);
+                        }
+                    }
                     at_item = false;
                     continue;
                 }
@@ -4836,7 +4949,20 @@ mod tests {
                     "#[path] module is not scanned; the gate cannot see that file".to_string(),
                 );
             }
+            let previous = self.module_dir.clone();
+            if self.follow_modules {
+                if let Some(dir) = self.module_dir.clone() {
+                    if node.attrs.iter().any(cfg_attr_has_path) {
+                        self.fail_closed(
+                            "#[path] module is not scanned; the gate cannot see that file",
+                        );
+                    } else {
+                        self.module_dir = Some(inline_module_dir(&dir, node));
+                    }
+                }
+            }
             syn::visit::visit_item_mod(self, node);
+            self.module_dir = previous;
         }
 
         fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
@@ -5035,7 +5161,18 @@ mod tests {
         input: syn::parse::ParseStream,
         out: &mut Vec<String>,
     ) -> syn::Result<()> {
+        use syn::parse::discouraged::Speculative;
         while !input.is_empty() {
+            if input.peek(syn::Ident) {
+                let fork = input.fork();
+                let ident: syn::Ident = fork.parse()?;
+                if is_join_macro(&ident) && fork.peek(syn::Token![!]) {
+                    input.advance_to(&fork);
+                    let _: syn::Token![!] = input.parse()?;
+                    skip_macro_group(input)?;
+                    continue;
+                }
+            }
             if input.peek(syn::token::Brace) {
                 let content;
                 syn::braced!(content in input);
@@ -5065,6 +5202,39 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    fn skip_macro_group(input: syn::parse::ParseStream) -> syn::Result<()> {
+        if input.peek(syn::token::Brace) {
+            let content;
+            syn::braced!(content in input);
+            let _: syn::__private::TokenStream2 = content.parse()?;
+            return Ok(());
+        }
+        if input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in input);
+            let _: syn::__private::TokenStream2 = content.parse()?;
+            return Ok(());
+        }
+        if input.peek(syn::token::Bracket) {
+            let content;
+            syn::bracketed!(content in input);
+            let _: syn::__private::TokenStream2 = content.parse()?;
+        }
+        Ok(())
+    }
+
+    fn is_join_macro(ident: &syn::Ident) -> bool {
+        is_named(ident, "concat") || is_named(ident, "format") || is_named(ident, "stringify")
+    }
+
+    fn inline_module_dir(dir: &std::path::Path, node: &syn::ItemMod) -> std::path::PathBuf {
+        if let Some(path) = path_attr_value(&node.attrs) {
+            dir.join(path)
+        } else {
+            dir.join(node.ident.unraw().to_string())
+        }
     }
 
     fn stringify_tokens(tokens: syn::__private::TokenStream2) -> String {
