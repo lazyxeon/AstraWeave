@@ -38,21 +38,35 @@ Canonical encoding (the bytes that are hashed):
 
 ### CI job
 
-`.github/workflows/determinism-replay.yml` runs on pull requests and on pushes to `main`. The compare job fails when a required case is missing or when a case digest differs across OS.
+`.github/workflows/determinism-replay.yml` runs on pull requests and on pushes to `main`. The compare job fails when a required case is missing or when a required case digest differs across OS.
 
 **Job `hash`** (matrix: `ubuntu-latest`, `windows-latest`, `macos-latest`):
 
+- check out the tree and fetch Aravath nature models
 - install the pinned 1.89.0 toolchain
 - set `RUSTFLAGS` to the baseline CPU for that runner
-- run `cargo test -p astraweave-core --test replay_hash -- --nocapture`
-- the test writes `target/replay-hash.json`: a list of `{ "case": string, "sha256": hex }`
-- upload the JSON as artifact `replay-hash-${{ runner.os }}`
+- run the Replay hash step, with no retry:
+  - `cargo test -p astraweave-core --test replay_hash -- --nocapture`
+  - `cargo test -p astraweave-combat --test replay_hash -- --nocapture`
+  - `cargo test -p astraweave-weaving --lib gameplay_qa::tests::replay_aravath_slice_scenario -- --exact --nocapture`
+  - `cargo test -p astraweave-causality --test replay_hash -- --nocapture`
+  - `cargo test -p astraweave-scripting --test script_replay_hash -- --nocapture`
+  - `cargo test -p astraweave-physics --test traversal_replay -- --nocapture`
+  - `cargo test -p astraweave-terrain --test worldgen_hash -- --nocapture`
+  - `cargo test -p astraweave-localsim --test replay_hash -- --nocapture`
+  - `cargo test -p aravath_runtime --test checkpoint_replay -- --nocapture`
+  - `cargo test -p astraweave-quests --test quest_tick_replay -- --nocapture`
+  - `cargo test -p astraweave-persistence-ecs --test persist_replay -- --nocapture`
+- `astraweave-core/tests/replay_hash.rs` writes `target/replay-hash.json`. `script_replay_hash.rs` and `worldgen_hash.rs` upsert their cases into that same file. Combat, weaving gameplay QA, causality, traversal, localsim, greybox, quests, and persist write `replay-hash-combat.json`, `replay-hash-gameplay-qa.json`, `replay-hash-causal.json`, `replay-hash-traversal.json`, `replay-hash-localsim.json`, `replay-hash-greybox.json`, `replay-hash-quests.json`, and `replay-hash-persist.json`.
+- the Merge replay hashes step combines those files into `target/replay-hash.json` and fails if a required case is missing or duplicated
+- upload the merged JSON as artifact `replay-hash-${{ runner.os }}`
 
 **Job `compare`** (needs all three `hash` legs):
 
 - download the three artifacts
-- fail if any case's hex differs across OS
-- fail if a required case is missing
+- fail if a required case is missing on any OS
+- fail if a required case's hex differs across OS
+- a non-required case that differs is printed and does not fail the job
 
 **Cases, and whether each is required:**
 
@@ -62,6 +76,8 @@ Canonical encoding (the bytes that are hashed):
 | `perception_world` | Legacy `World` built through `spawn`, then `enemies_of` + `build_snapshot` + `propose_plan`, 100 fixed ticks | Required. WS-D1 merged, and `determinism-replay.yml` lists this case in the required set. |
 | `physics_bodies` | `PhysicsWorld::step` for a seeded fixture, body translations as `to_bits` | WS-D3 merges. The workflow does not list this case in the required set. |
 | `gameplay_rng` | harvesting + crafting through the seeded APIs only | Required. WS-D2 merged, and `determinism-replay.yml` lists this case in the required set. |
+
+The compare job requires 19 cases: `planner_pure`, `perception_world`, `gameplay_rng`, `fixed64`, `combat_resolve`, `destruction`, `gameplay_qa_aravath_slice`, `nav_reroute`, `causal_bridge`, `scripted_system`, `weaving`, `traversal`, `traversal_deformed`, `worldgen_columns`, `deformed_chunk`, `local_sim`, `greybox_checkpoint`, `quest_ticks`, and `persist_replay`.
 
 These other jobs still do not implement the cross-OS hash gate. `determinism-replay.yml` is that gate:
 
@@ -567,6 +583,7 @@ Sequence constraints (still parallel until the join):
 
 | Version | Date | Notes |
 |---|---|---|
+| 0.5 | 2026-12-25 | Section 0 hash-job bullets list every Replay hash `cargo test` line, the JSON merge, and the 19 required cases in `determinism-replay.yml`. |
 | 0.4 | 2026-12-25 | Section 0 matches `determinism-replay.yml`: `planner_pure`, `perception_world`, and `gameplay_rng` are required. `physics_bodies` stays unrequired until WS-D3. |
 | 0.3 | 2026-12-25 | Section 1 and Sections 2.2–2.4 match the tree at `8e10e62c`: perception queries are sorted, behavior-tree dispatch and `BehaviorPlugin` are registered, craft/harvest/particle/solver paths are seeded, `replay_system` applies events, `auto_save_system` saves, and `llm_dialogue` is declared. |
 | 0.2 | 2026-10-14 | WS-D0, WS-D1, and WS-AI-1 implemented. `determinism-replay` hashes `planner_pure` and `perception_world` (both required). Perception queries are ordered. `sys_ai_planning` plans every companion. |
