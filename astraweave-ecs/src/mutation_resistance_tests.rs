@@ -223,7 +223,7 @@ mod blob_vec_mutation_tests {
         let meta = ComponentMeta::of::<Tracked>();
         let mut dst = std::mem::MaybeUninit::<Tracked>::uninit();
         unsafe {
-            blob.swap_remove_raw_to(0, dst.as_mut_ptr() as *mut u8, meta.clone_fn);
+            blob.swap_remove_raw_to(0, dst.as_mut_ptr() as *mut u8, meta.clone_fn());
         }
 
         // The original at index 0 should have been dropped
@@ -269,19 +269,19 @@ mod blob_vec_mutation_tests {
         let counter = Arc::new(AtomicI32::new(0));
         let meta = ComponentMeta::of::<DropTracker>();
 
-        let mut blob = BlobVec::from_layout(meta.layout, meta.drop_fn);
+        let mut blob = BlobVec::from_layout(meta.layout(), meta.drop_fn());
         unsafe {
             blob.push_raw(
                 &DropTracker {
                     dropped: counter.clone(),
                 } as *const DropTracker as *const u8,
-                meta.clone_fn,
+                meta.clone_fn(),
             );
             blob.push_raw(
                 &DropTracker {
                     dropped: counter.clone(),
                 } as *const DropTracker as *const u8,
-                meta.clone_fn,
+                meta.clone_fn(),
             );
         }
 
@@ -660,7 +660,9 @@ mod archetype_mutation_tests {
         metas.insert(TypeId::of::<Pos>(), ComponentMeta::of::<Pos>());
         metas.insert(TypeId::of::<Hp>(), ComponentMeta::of::<Hp>());
         let sig = ArchetypeSignature::new(vec![TypeId::of::<Pos>(), TypeId::of::<Hp>()]);
-        let id = storage.get_or_create_archetype_with_blob(sig, metas);
+        let id = storage
+            .get_or_create_archetype_with_blob(sig, metas)
+            .expect("matching ComponentMeta must construct a blob archetype");
         (storage, id)
     }
 
@@ -690,23 +692,29 @@ mod archetype_mutation_tests {
         // Add entities via add_entity_typed_raw
         let pos1 = Pos { x: 1.0, y: 2.0 };
         let hp1 = Hp(100);
-        arch.add_entity_typed_raw(
-            e1,
-            &[
-                (TypeId::of::<Pos>(), &pos1 as *const Pos as *const u8),
-                (TypeId::of::<Hp>(), &hp1 as *const Hp as *const u8),
-            ],
-        );
+        unsafe {
+            arch.add_entity_typed_raw(
+                e1,
+                &[
+                    (TypeId::of::<Pos>(), &pos1 as *const Pos as *const u8),
+                    (TypeId::of::<Hp>(), &hp1 as *const Hp as *const u8),
+                ],
+            )
+        }
+        .expect("complete typed raw insert must succeed");
 
         let pos2 = Pos { x: 3.0, y: 4.0 };
         let hp2 = Hp(200);
-        arch.add_entity_typed_raw(
-            e2,
-            &[
-                (TypeId::of::<Pos>(), &pos2 as *const Pos as *const u8),
-                (TypeId::of::<Hp>(), &hp2 as *const Hp as *const u8),
-            ],
-        );
+        unsafe {
+            arch.add_entity_typed_raw(
+                e2,
+                &[
+                    (TypeId::of::<Pos>(), &pos2 as *const Pos as *const u8),
+                    (TypeId::of::<Hp>(), &hp2 as *const Hp as *const u8),
+                ],
+            )
+        }
+        .expect("complete typed raw insert must succeed");
 
         // Test get
         let pos1_ref = arch.get::<Pos>(e1).unwrap();
@@ -751,13 +759,16 @@ mod archetype_mutation_tests {
         let mut metas = HashMap::new();
         metas.insert(TypeId::of::<Hp>(), ComponentMeta::of::<Hp>());
         let sig = ArchetypeSignature::new(vec![TypeId::of::<Hp>()]);
-        let id = storage.get_or_create_archetype_with_blob(sig, metas);
+        let id = storage
+            .get_or_create_archetype_with_blob(sig, metas)
+            .expect("matching ComponentMeta must construct a blob archetype");
         let arch = storage.get_archetype_mut(id).unwrap();
 
         let e1 = unsafe { Entity::from_raw(1) };
         let hp_val = Hp(42);
         let components = vec![(TypeId::of::<Hp>(), &hp_val as *const Hp as *const u8)];
-        arch.add_entity_typed_raw(e1, &components);
+        unsafe { arch.add_entity_typed_raw(e1, &components) }
+            .expect("complete typed raw insert must succeed");
 
         assert_eq!(arch.len(), 1);
         let hp = arch.get::<Hp>(e1).unwrap();
@@ -1137,7 +1148,7 @@ mod component_meta_mutation_tests {
         // Push values and verify
         let p = Point { x: 1.0, y: 2.0 };
         unsafe {
-            blob.push_raw(&p as *const Point as *const u8, meta.clone_fn);
+            blob.push_raw(&p as *const Point as *const u8, meta.clone_fn());
         }
         assert_eq!(blob.len(), 1);
 
@@ -1158,7 +1169,7 @@ mod component_meta_mutation_tests {
         let mut dst = std::mem::MaybeUninit::<Named>::uninit();
 
         unsafe {
-            (meta.clone_fn)(
+            (meta.clone_fn())(
                 &src as *const Named as *const u8,
                 dst.as_mut_ptr() as *mut u8,
             );
@@ -1175,21 +1186,21 @@ mod component_meta_mutation_tests {
     fn drop_fn_some_for_heap_types_none_for_copy() {
         let copy_meta = ComponentMeta::of::<Point>();
         assert!(
-            copy_meta.drop_fn.is_none(),
+            copy_meta.drop_fn().is_none(),
             "Copy type must have no drop_fn"
         );
 
         let heap_meta = ComponentMeta::of::<Named>();
-        assert!(heap_meta.drop_fn.is_some(), "Heap type must have drop_fn");
+        assert!(heap_meta.drop_fn().is_some(), "Heap type must have drop_fn");
     }
 
     #[test]
     fn type_name_includes_struct_name() {
         let meta = ComponentMeta::of::<Point>();
         assert!(
-            meta.type_name.contains("Point"),
+            meta.type_name().contains("Point"),
             "type_name must contain 'Point', got '{}'",
-            meta.type_name
+            meta.type_name()
         );
     }
 
@@ -1209,8 +1220,8 @@ mod component_meta_mutation_tests {
         reg.register::<Point>();
 
         let meta = reg.get(TypeId::of::<Point>()).unwrap();
-        assert_eq!(meta.layout.size(), std::mem::size_of::<Point>());
-        assert_eq!(meta.layout.align(), std::mem::align_of::<Point>());
+        assert_eq!(meta.layout().size(), std::mem::size_of::<Point>());
+        assert_eq!(meta.layout().align(), std::mem::align_of::<Point>());
 
         assert!(
             reg.get(TypeId::of::<Named>()).is_none(),

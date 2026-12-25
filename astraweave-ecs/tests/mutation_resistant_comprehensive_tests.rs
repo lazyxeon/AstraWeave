@@ -1393,17 +1393,17 @@ mod component_meta_mutations {
     #[test]
     fn layout_matches_type() {
         let meta = ComponentMeta::of::<Pos>();
-        assert_eq!(meta.layout.size(), std::mem::size_of::<Pos>());
-        assert_eq!(meta.layout.align(), std::mem::align_of::<Pos>());
+        assert_eq!(meta.layout().size(), std::mem::size_of::<Pos>());
+        assert_eq!(meta.layout().align(), std::mem::align_of::<Pos>());
     }
 
     #[test]
     fn copy_type_no_drop_fn() {
         let meta = ComponentMeta::of::<u32>();
-        assert!(meta.drop_fn.is_none());
+        assert!(meta.drop_fn().is_none());
 
         let meta2 = ComponentMeta::of::<Pos>();
-        assert!(meta2.drop_fn.is_none());
+        assert!(meta2.drop_fn().is_none());
     }
 
     #[test]
@@ -1413,7 +1413,7 @@ mod component_meta_mutations {
             _data: Vec<u8>,
         }
         let meta = ComponentMeta::of::<WithVec>();
-        assert!(meta.drop_fn.is_some());
+        assert!(meta.drop_fn().is_some());
     }
 
     #[test]
@@ -1426,7 +1426,7 @@ mod component_meta_mutations {
         let mut dst = std::mem::MaybeUninit::<Health>::uninit();
 
         unsafe {
-            (meta.clone_fn)(
+            (meta.clone_fn())(
                 &src as *const Health as *const u8,
                 dst.as_mut_ptr() as *mut u8,
             );
@@ -1439,7 +1439,7 @@ mod component_meta_mutations {
     #[test]
     fn type_name_not_empty() {
         let meta = ComponentMeta::of::<Pos>();
-        assert!(!meta.type_name.is_empty());
+        assert!(!meta.type_name().is_empty());
     }
 
     #[test]
@@ -1483,7 +1483,7 @@ mod component_meta_mutations {
 
         let meta = reg.get(TypeId::of::<Pos>());
         assert!(meta.is_some());
-        assert_eq!(meta.unwrap().layout.size(), std::mem::size_of::<Pos>());
+        assert_eq!(meta.unwrap().layout().size(), std::mem::size_of::<Pos>());
 
         assert!(reg.get(TypeId::of::<Health>()).is_none());
     }
@@ -1845,7 +1845,7 @@ mod blob_vec_component_meta_integration {
         };
 
         unsafe {
-            blob.push_raw(&pos as *const Pos as *const u8, meta.clone_fn);
+            blob.push_raw(&pos as *const Pos as *const u8, meta.clone_fn());
         }
 
         assert_eq!(blob.len(), 1);
