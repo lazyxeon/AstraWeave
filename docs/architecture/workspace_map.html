@@ -2035,7 +2035,7 @@ const ONE_LINERS = {
   'astraweave-memory':         'Dormant. ~11K LoC. Zero in-engine production consumers; only persona uses legacy persona::* types.',
   'astraweave-coordination':   'Dormant. ~5.3K LoC. Zero workspace consumers. 3 commented-out pub mod declarations whose source files never existed.',
   'astraweave-rag':            'Dormant composite. Held as field in 5 dormant LLM-enhanced consumer crates. Advertised HNSW is linear scan.',
-  'astraweave-dialogue':       'Mixed. Basic DialogueGraph/DialogueRunner production-wired; llm_dialogue.rs (60% of crate) dormant.',
+  'astraweave-dialogue':       'Mixed. Basic DialogueGraph/DialogueRunner production-wired; llm_dialogue.rs (2231 LoC, 50.5% of src) dormant.',
   'astraweave-net':            'Snapshot-based server. IVec2 grid. JSON over WebSocket. Disjoint from astraweave-net-ecs.',
   'astraweave-net-ecs':        'Matchmaking ECS layer. Plugin layer is dormant. Wire format mismatch with standalone server.',
   'astraweave-persistence-ecs':'A health write is a little-endian i32 into an existing CHealth on the CReplayState entity. A later save error leaves earlier managers saved.',
