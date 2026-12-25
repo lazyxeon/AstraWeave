@@ -106,7 +106,7 @@ There are several distinct flows through this layer. The first is the canonical 
 [Component access via Query/Query2/Query2Mut OR World::each_mut/get/insert]
     file: astraweave-ecs/src/system_param.rs (Query types)
     file: astraweave-ecs/src/lib.rs:259-312 (insert), 404-447 (get/get_mut),
-           509-532 (each_mut), 573-586 (each_changed)
+           528-551 (each_mut), 592-605 (each_changed)
     role: archetype-keyed component access; change-tick stamped on every mutation
     │
     │ structural changes via CommandBuffer (queued, flushed at safe point)
@@ -158,14 +158,14 @@ There are several distinct flows through this layer. The first is the canonical 
 **Notes:** Stage order is fixed by registration: `pre_simulation → perception → simulation → sync → ai_planning → physics → post_simulation → presentation` (`astraweave-ecs/src/lib.rs:841-849`). `Schedule::add_system` for an unregistered stage returns `Err(UnknownStage)` in every build profile and the system is not inserted (`astraweave-ecs/src/lib.rs:763-770`). The eight canonical stages were registered after the binary-inventory audit (see `docs/audits/parallel_schedule_binary_inventory_2026-04-18.md`).
 
 #### Stage 2: World storage and entity lifecycle
-**File:** `astraweave-ecs/src/lib.rs:106-685` (World), `astraweave-ecs/src/archetype.rs`, `astraweave-ecs/src/entity_allocator.rs`, `astraweave-ecs/src/blob_vec.rs`, `astraweave-ecs/src/sparse_set.rs`
+**File:** `astraweave-ecs/src/lib.rs:106-704` (World), `astraweave-ecs/src/archetype.rs`, `astraweave-ecs/src/entity_allocator.rs`, `astraweave-ecs/src/blob_vec.rs`, `astraweave-ecs/src/sparse_set.rs`
 **Role:** Archetype-based storage with generational entity indices.
 **Inputs:** `World::spawn()`, `World::insert::<T>(e, c)`, `World::remove::<T>(e)`, `World::despawn(e)`.
 **Outputs:** Components are placed in the archetype matching the entity's current signature; structural changes move the entity between archetypes (`astraweave-ecs/src/lib.rs:259-312` insert, `astraweave-ecs/src/lib.rs:315-387` `move_entity_to_new_archetype`).
 **Notes:**
 - Two storage modes coexist in each archetype: legacy `Vec<Box<dyn Any>>` (always available) and `BlobVec` (zero-indirection, requires `world.register_component::<T>()` and `T: Clone`). Mode is selected per archetype via the `uses_blob` flag (`astraweave-ecs/src/archetype.rs:66-99`).
 - Stale entity handles are detected via the generation field; `insert`, `get`, `get_mut`, `remove`, `despawn` all check `entity_allocator.is_alive(entity)` and return / no-op on stale handles (`astraweave-ecs/src/lib.rs:261, 409, 437, 603, 641`).
-- A monotonic `change_tick: u32` is stamped on every mutation and queried by `each_changed::<T>(since_tick, …)` (`astraweave-ecs/src/lib.rs:131-172, 573-586`).
+- A monotonic `change_tick: u32` is stamped on every mutation and queried by `each_changed::<T>(since_tick, …)` (`astraweave-ecs/src/lib.rs:131-172, 592-605`).
 - `CommandBuffer` allows deferred structural changes during iteration (`astraweave-ecs/src/command_buffer.rs`).
 
 #### Stage 3: Component queries
@@ -224,7 +224,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | **Resource** | `pub trait Resource: 'static + Send + Sync {}` — blanket-implemented; stored as singletons on `World`. | `astraweave-ecs/src/lib.rs:89-90` |
 | **System** | `pub type SystemFn = fn(&mut World);` — bare function pointer (no closure state). | `astraweave-ecs/src/lib.rs:707` |
 | **Stage** | A named bucket of systems within a `Schedule`. Systems within a stage run in registration order; stages run in registration order. | `astraweave-ecs/src/lib.rs:714-717` |
-| **Change tick** | Monotonically increasing `u32` stamped on every component mutation. Wraps via `wrapping_add` (`astraweave-ecs/src/lib.rs:170`). | `astraweave-ecs/src/lib.rs:131-172, 573-586` |
+| **Change tick** | Monotonically increasing `u32` stamped on every component mutation. Wraps via `wrapping_add` (`astraweave-ecs/src/lib.rs:170`). | `astraweave-ecs/src/lib.rs:131-172, 592-605` |
 | **WorldSnapshot** | The canonical AI perception snapshot: `{ t, player, me, enemies, pois, obstacles, objective }`. Field names are hard-coded in LLM prompts. | `astraweave-core/src/schema.rs:270` |
 | **PlanIntent** | The canonical AI output: `{ plan_id, steps: Vec<ActionStep> }`. Validated by `validate_and_execute`. | `astraweave-core/src/schema.rs` and `astraweave-core/src/validation.rs:10-…` |
 | **EntityBridge** | Bidirectional map between legacy `Entity` (u32) and ECS `Entity`. Lives in a `Resource` slot when `build_app` is used. | `astraweave-core/src/ecs_bridge.rs:6-83` |
@@ -371,7 +371,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Abstraction | Files | Status | Notes |
 |---|---|---|---|
-| ECS `World` (archetype-based, generational entities) | `astraweave-ecs/src/lib.rs:106-685`, `astraweave-ecs/src/archetype.rs` | Active (canonical) | Substrate for all current ECS work |
+| ECS `World` (archetype-based, generational entities) | `astraweave-ecs/src/lib.rs:106-704`, `astraweave-ecs/src/archetype.rs` | Active (canonical) | Substrate for all current ECS work |
 | Legacy `World` (HashMap-per-component, bare `u32` entities) | `astraweave-core/src/world.rs:49-69` | Transitional | Bridged via `build_app`; module header on `ecs_components.rs:1` describes the migration framing |
 | Two `Entity` types | `astraweave-ecs/src/entity_allocator.rs:53-57` (generational struct) vs `astraweave-core/src/schema.rs:62` (`pub type Entity = u32`) | Coexisting — mapped via `EntityBridge` | The two are not interchangeable. Any code holding both must be explicit about which is which |
 | Two `Events` containers | `astraweave-ecs/src/events.rs` (typed event bus, frame-stamped) vs `astraweave-core/src/ecs_events.rs` (legacy bridge events including `MovedEvent`) | Coexisting | `astraweave-core::ecs_events::Events<E>` is a different type from `astraweave_ecs::Events<E>` — both are referenced by name. See §11 |
@@ -489,7 +489,7 @@ There are several distinct flows through this layer. The first is the canonical 
 | 3b | Sim draws that use `astraweave_core::SimRng` are keyed by `(world_seed, tick, system_id)` via `mix_sim_seed`. The mix of `(1, 2, 3)` is `0x5991_344E_4904_5002` | Yes | `astraweave-core/src/sim.rs` test `mix_sim_seed_locked` |
 | 4 | The ECS tick is deterministic single-threaded — same inputs produce same outputs across runs and platforms | Yes | Single-threaded scheduler (`Schedule::run`). RNG is seeded (`astraweave-ecs/src/rng.rs`). Determinism tests in `astraweave-ecs/src/determinism_tests.rs` and `astraweave-core/tests/full_system_determinism.rs` |
 | 5 | `ArchetypeSignature` is sorted and deduplicated | Yes | `ArchetypeSignature::new` calls `sort_unstable` and `dedup` (`astraweave-ecs/src/archetype.rs:26-29`). Two signatures with the same component set hash and compare equal |
-| 6 | Mutation of a component stamps the current change tick on that entity's row | Yes | `insert` and `each_mut` route through `add_entity_with_tick` / `stamp_change_tick::<T>` (`astraweave-ecs/src/lib.rs:308-310, 526-527`). `get_mut` also stamps (conservative Bevy-style change detection, `astraweave-ecs/src/lib.rs:446-447`) |
+| 6 | Mutation of a component stamps the current change tick on that entity's row | Yes | `insert` and `each_mut` route through `add_entity_with_tick` / `stamp_change_tick::<T>` (`astraweave-ecs/src/lib.rs:308-310, 545`). `get_mut` also stamps (conservative Bevy-style change detection, `astraweave-ecs/src/lib.rs:446-447`) |
 | 7 | `EntityBridge::insert_pair` preserves bidirectional consistency: every entry in the forward map has a matching entry in the reverse map (and vice-versa) | Yes | `ecs_bridge.rs:17-34` removes any conflicting old forward/reverse mappings before insertion. Tested in `astraweave-core/tests/ecs_integration_tests.rs` |
 | 8 | LLM-facing JSON keys produced from `WorldSnapshot` remain stable. Top-level keys (`t`, `player`, `me`, `enemies`, `pois`, `obstacles`, `objective`) are emitted 1:1 with Rust field names; sub-level keys are **translated** by some serializers (e.g. `prompts.rs:212` emits `"position"` for `snapshot.player.pos`; `prompts.rs:229` emits `"points_of_interest"` for `snapshot.pois`; `prompts.rs:213` emits `"health"` for `snapshot.player.hp`) and preserved by others (`compression.rs:152` emits `"pois"`; `prompt_template.rs:227-251` uses `pos`/`hp` directly in few-shot example strings) | Partially | Rust-side compilation enforces struct shape and catches access-site renames. Cross-LLM-prompt alignment between Rust fields, the three serializers (`astraweave-llm/src/prompts.rs:209-238`, `astraweave-llm/src/compression.rs:139-300`, `astraweave-llm/src/prompt_template.rs:227-251`), and the LLM training corpus is doc-only — no build script, lint, or test compares serializer output keys to schema field names. Kani proof in `astraweave-core/src/schema_kani.rs` covers `IVec2` numerical properties and `WorldSnapshot` helper correctness (`schema_kani.rs:1-60+`), not field-name stability |
 | 9 | All `unsafe` in this layer has a corresponding Kani proof or Miri test | Partially | Miri CI weekly (`miri.yml`, `docs/architecture/ARCHITECTURE_MAP.md:828`): `ecs` (120m), `core` (90m). Kani CI weekly (`kani.yml`): `ecs` (120m), `math` (60m), `sdk` (60m), `core` (90m). 1,059 tests, 0 UB per `CLAIMS_REGISTRY.md` (the dated `MIRI_VALIDATION_REPORT.md` records the earlier 977) |

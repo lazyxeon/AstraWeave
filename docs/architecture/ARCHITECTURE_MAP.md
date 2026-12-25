@@ -782,7 +782,7 @@ Frame Start
 
 | Crate | Primary Unsafe Locations | Purpose |
 |-------|------------------------|---------|
-| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, parallel.rs (residual), system_param.rs, command_buffer.rs, component_meta.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
+| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, command_buffer.rs, component_meta.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
 | `astraweave-math` | simd_vec.rs, simd_mat.rs, simd_quat.rs | SIMD intrinsics (`#[target_feature]`-gated; release fallthrough to glam scalar) |
 | `astraweave-core` | ecs_bridge.rs, ecs_events.rs | Entity mapping, event bridging |
 | `astraweave-sdk` | lib.rs (C ABI functions) | FFI boundary: null checks, buffer overflow protection, every entry `unsafe extern "C"` or `extern "C"` |
