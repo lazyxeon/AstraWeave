@@ -455,7 +455,7 @@ Every stream's acceptance list includes the §0 gate for the sim state it writes
 
 #### WS-AI-2 — Dormant AI: wire one caller or correct the claim
 
-- **Scope.** For each of `astraweave-memory`, `astraweave-rag`, `astraweave-embeddings`, `astraweave-context`, `astraweave-prompts`, `astraweave-persona`, `astraweave-coordination`, `astraweave-npc`, and the unlinked `llm_dialogue.rs`: either add one non-example caller on a deterministic boundary (recorded output, no `SystemTime` in scores) **or** change the crate-level docs/trace so they describe an in-design library. Do not build a second memory or RAG pipeline. HNSW: implement it or stop claiming it in `astraweave-embeddings/src/lib.rs`. `get_all_memories` returning empty is a bug if consolidation stays advertised.
+- **Scope.** For each of `astraweave-memory`, `astraweave-rag`, `astraweave-embeddings`, `astraweave-context`, `astraweave-prompts`, `astraweave-persona`, `astraweave-coordination`, `astraweave-npc`, and the declared `llm_dialogue` module (`astraweave-dialogue/src/lib.rs:6` declares `pub mod llm_dialogue`; the module has no non-test caller): either add one non-example caller on a deterministic boundary (recorded output, no `SystemTime` in scores) **or** change the crate-level docs/trace so they describe an in-design library. Do not build a second memory or RAG pipeline. HNSW: implement it or stop claiming it in `astraweave-embeddings/src/lib.rs`. `get_all_memories` returning empty is a bug if consolidation stays advertised.
 - **Crates.** The list in Scope. Traces: `docs/architecture/ai_pipeline.md` (and the child trace each crate owns).
 - **Acceptance.** `rg` shows a production caller or the trace `integration_status` says the crate is not on the tick. Any new sim read is covered by §0. `SystemTime::now` is gone from scoring functions that feed a plan.
 - **Conflict.** Low with the demo. Medium with #207 if `astraweave-memory/Cargo.toml` or `astraweave-embeddings/Cargo.toml` change. This stream does not edit those manifests.
@@ -583,6 +583,7 @@ Sequence constraints (still parallel until the join):
 
 | Version | Date | Notes |
 |---|---|---|
+| 0.6 | 2026-12-25 | WS-AI-2 says `llm_dialogue` is declared by `pub mod llm_dialogue` and has no non-test caller. |
 | 0.5 | 2026-12-25 | Section 0 hash-job bullets list every Replay hash `cargo test` line, the JSON merge, and the 19 required cases in `determinism-replay.yml`. |
 | 0.4 | 2026-12-25 | Section 0 matches `determinism-replay.yml`: `planner_pure`, `perception_world`, and `gameplay_rng` are required. `physics_bodies` stays unrequired until WS-D3. |
 | 0.3 | 2026-12-25 | Section 1 and Sections 2.2–2.4 match the tree at `8e10e62c`: perception queries are sorted, behavior-tree dispatch and `BehaviorPlugin` are registered, craft/harvest/particle/solver paths are seeded, `replay_system` applies events, `auto_save_system` saves, and `llm_dialogue` is declared. |
