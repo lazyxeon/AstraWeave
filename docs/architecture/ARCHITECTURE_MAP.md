@@ -485,7 +485,7 @@ Covered in detail in §7 (Documentation Hazards) below. Origin: commit `28bc94f2
 
 ### 6.4 System Stage Registration
 
-All systems register into the 8-stage pipeline via `app.add_system(SystemStage::X, fn)`. **Registering on an unknown stage name silently drops the system in release builds** (debug builds log a warning). See `ecs_math_core_sdk_foundation.md` §6 trap. Cross-crate system registration happens in examples and the editor, where multiple crates' systems are wired into a single `World`.
+All systems register into the 8-stage pipeline via `app.add_system(SystemStage::X, fn)`. **Registering on an unknown stage name returns `Err(UnknownStage)` in every profile and the system is not inserted** (`astraweave-ecs/src/lib.rs:763-770`). See `ecs_math_core_sdk_foundation.md` §6 trap. Cross-crate system registration happens in examples and the editor, where multiple crates' systems are wired into a single `World`.
 
 ### 6.5 Editor↔Engine Rendering Boundary (Fix 27 + Multi-Tool Architecture Sub-phase 3)
 
@@ -898,7 +898,7 @@ Frame Start
 | Camera→engine conversion | `tools/aw_editor/src/viewport/camera.rs:567` — `to_engine_camera()` |
 | TerrainVertex format | `tools/aw_editor/src/viewport/types.rs:17-63` |
 | Shared viewport types | `tools/aw_editor/src/viewport/types.rs` — `SceneLight`, `GltfSkeleton`, `GltfAnimationClip`, `WeatherKind`, material constants |
-| HDR tonemap shader | `tools/aw_editor/src/viewport/shaders/tonemap.wgsl` |
+| HDR tonemap shader | deleted 2026-05-17; editor tonemaps through the engine ACES `post_pipeline` (see the deleted-file row above) |
 | Grid shader | `tools/aw_editor/src/viewport/shaders/grid.wgsl` |
 | Gizmo shader | `tools/aw_editor/src/viewport/shaders/gizmo.wgsl` |
 | Build config | `.cargo/config.toml`, root `Cargo.toml` |
