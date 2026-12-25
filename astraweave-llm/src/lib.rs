@@ -3027,10 +3027,12 @@ mod tests {
     /// `format!` also join their string-literal pieces, and `stringify!`
     /// joins its tokens with spaces, including when that invocation is tokens
     /// inside another macro such as `println!` or a `macro_rules!` body. A
-    /// banner that appears only in that join is counted once. A banner split
-    /// across a `format!` placeholder is not
-    /// reconstructed. A non-literal `concat!` argument is not expanded. Two
-    /// adjacent string literals are not valid Rust, so they are not a case.
+    /// banner that appears only in that join is counted once. A nested
+    /// `concat!` or `stringify!` is expanded, and the outer join sees that
+    /// text. A nested `format!` is joined by the same string-literal rule.
+    /// `include_str!` and `env!` are not expanded. A banner split across a
+    /// `format!` placeholder is not reconstructed. Two adjacent string
+    /// literals are not valid Rust, so they are not a case.
     /// A macro whose last path segment contains `eprintln` is `eprintln!`,
     /// and so is an ident containing `eprintln` followed by `!` in a token
     /// stream. `my_eprintln!` counts. An unparseable file is an error. A
@@ -4327,6 +4329,37 @@ mod tests {
         assert_eq!(scan.prompt_hits, 1, "format of concat was not counted once");
     }
 
+    /// A nested `concat!` or `stringify!` is expanded into the outer join.
+    #[test]
+    fn prompt_dump_counts_an_expanded_nested_join() {
+        let forms = [
+            "concat!(\"PROMPT SENT TO \", concat!(\"LOCAL LLM\"))",
+            "concat!(\"PROMPT SENT TO \", stringify!(LOCAL LLM))",
+            "concat!(\"PROMPT SENT TO \", stringify!(LOCAL), \" \", stringify!(LLM))",
+        ];
+        for form in forms {
+            let scan = require_scan(&format!("fn leak() {{ let _ = {form}; }}\n"));
+            assert!(scan.prompt_hits >= 1, "expanded join was hidden: {form}");
+            let printed = require_scan(&format!("fn leak() {{ println!(\"{{}}\", {form}); }}\n"));
+            assert!(
+                printed.prompt_hits >= 1,
+                "expanded join inside println was hidden: {form}"
+            );
+            let formatted = require_scan(&format!(
+                "fn leak() {{ let _ = format!(\"{{}}\", {form}); }}\n"
+            ));
+            assert!(
+                formatted.prompt_hits >= 1,
+                "expanded join inside format was hidden: {form}"
+            );
+            let rules = require_scan(&format!("macro_rules! aw {{ () => {{ {form} }}; }}\n"));
+            assert!(
+                rules.prompt_hits >= 1,
+                "expanded join inside macro_rules was hidden: {form}"
+            );
+        }
+    }
+
     /// `format!` of the banner halves is counted.
     #[test]
     fn prompt_dump_counts_a_format_banner() {
@@ -5169,7 +5202,13 @@ mod tests {
                 if is_join_macro(&ident) && fork.peek(syn::Token![!]) {
                     input.advance_to(&fork);
                     let _: syn::Token![!] = input.parse()?;
-                    skip_macro_group(input)?;
+                    if let Some(tokens) = take_macro_group(input)? {
+                        if let Some(expanded) =
+                            expand_join_macro(&ident.unraw().to_string(), tokens)
+                        {
+                            out.push(expanded);
+                        }
+                    }
                     continue;
                 }
             }
@@ -5204,25 +5243,37 @@ mod tests {
         Ok(())
     }
 
-    fn skip_macro_group(input: syn::parse::ParseStream) -> syn::Result<()> {
+    fn take_macro_group(
+        input: syn::parse::ParseStream,
+    ) -> syn::Result<Option<syn::__private::TokenStream2>> {
         if input.peek(syn::token::Brace) {
             let content;
             syn::braced!(content in input);
-            let _: syn::__private::TokenStream2 = content.parse()?;
-            return Ok(());
+            return Ok(Some(content.parse()?));
         }
         if input.peek(syn::token::Paren) {
             let content;
             syn::parenthesized!(content in input);
-            let _: syn::__private::TokenStream2 = content.parse()?;
-            return Ok(());
+            return Ok(Some(content.parse()?));
         }
         if input.peek(syn::token::Bracket) {
             let content;
             syn::bracketed!(content in input);
-            let _: syn::__private::TokenStream2 = content.parse()?;
+            return Ok(Some(content.parse()?));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn expand_join_macro(name: &str, tokens: syn::__private::TokenStream2) -> Option<String> {
+        if name == "stringify" {
+            return Some(stringify_tokens(tokens));
+        }
+        if name == "concat" || name == "format" {
+            let mut pieces = Vec::new();
+            collect_str_lits(tokens, &mut pieces);
+            return Some(pieces.concat());
+        }
+        None
     }
 
     fn is_join_macro(ident: &syn::Ident) -> bool {
