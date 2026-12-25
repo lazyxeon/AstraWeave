@@ -3150,11 +3150,25 @@ def _ci_step_checks_out_this_repo(step: dict) -> bool:
     return True
 
 
-def _ci_checkout_replaces_workspace(step: dict) -> bool:
-    """A checkout whose default path is the workspace root.
+def _ci_checkout_path_is_workspace_root(value: object) -> bool:
+    """True when a checkout `path` resolves to the workspace root.
 
-    A later checkout with `repository`, `path` unset, replaces the tree the
-    earlier checkout wrote. A checkout into a subdirectory does not.
+    Leading and trailing whitespace is stripped, backslashes become slashes,
+    and `posixpath.normpath` collapses `.` segments. `././`, `.//`, `./`,
+    `.`, and an empty path are the workspace root. A subdirectory is not.
+    """
+    text = str(value).strip().replace("\\", "/")
+    if text == "":
+        return True
+    return posixpath.normpath(text) in {".", ""}
+
+
+def _ci_checkout_replaces_workspace(step: dict) -> bool:
+    """A checkout whose path is the workspace root.
+
+    A later checkout with `repository` and a workspace-root path replaces
+    the tree the earlier checkout wrote. A checkout into a subdirectory
+    does not. The path is normalized, so `././` and `.//` count as the root.
     """
     uses = str(step.get("uses") or "")
     if not uses.startswith("actions/checkout@"):
@@ -3163,7 +3177,7 @@ def _ci_checkout_replaces_workspace(step: dict) -> bool:
     if not isinstance(with_, dict):
         return True
     for key, value in with_.items():
-        if str(key).lower() == "path" and str(value) not in ("", ".", "./"):
+        if str(key).lower() == "path" and not _ci_checkout_path_is_workspace_root(value):
             return False
     return True
 
@@ -3175,7 +3189,7 @@ def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
     `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`, the step has
     no `if`, and `with` has no `path`, `repository`, `sparse-checkout`,
     `github-server-url`, `ref`, `token`, `ssh-key`, or `clean`.
-    A later checkout that writes the workspace root clears that flag.
+    A later checkout whose normalized path is the workspace root clears that flag.
     The path segment matches after `/` or `$GITHUB_WORKSPACE/`, and inside
     `.github/scripts/`. `myscripts/` does not match.
     """
@@ -3409,7 +3423,9 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     A bare name inside a quoted literal fails when that literal is exactly
     the name, or when the literal contains `$` or a backtick. A bare name
     that is only a word inside a longer quoted literal with no expansion
-    is prose and does not fail.
+    is prose and does not fail, and only when the command word is `echo`
+    or `printf`. The same name inside a quoted string passed to another
+    command, including `python3 -c` and `perl -e`, fails.
     """
     watched = set(names)
     edges = _ci_assignment_edges(script)
@@ -3434,7 +3450,7 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
             continue
         if _ci_span_inside((start, end), allowed):
             continue
-        if _ci_bare_name_is_prose(start, end, name, quoted):
+        if _ci_bare_name_is_prose(script, start, end, name, quoted):
             continue
         violations.append(name)
     return violations
@@ -3467,14 +3483,78 @@ def _ci_quoted_spans(script: str) -> list[tuple[int, int, str]]:
     return spans
 
 
+_CI_PROSE_COMMANDS = frozenset({"echo", "printf"})
+
+
+def _ci_segment_containing(script: str, index: int) -> str:
+    """The command segment that contains `index`, using the same quote rules as `_ci_bare_segments`."""
+    state = "bare"
+    start = 0
+    cursor = 0
+    length = len(script)
+    while cursor < length:
+        ch = script[cursor]
+        if state == "single":
+            if ch == "'":
+                state = "bare"
+            cursor += 1
+            continue
+        if state == "double":
+            if ch == "\\" and cursor + 1 < length:
+                cursor += 2
+                continue
+            if ch == '"':
+                state = "bare"
+            cursor += 1
+            continue
+        if ch == "'":
+            state = "single"
+            cursor += 1
+            continue
+        if ch == '"':
+            state = "double"
+            cursor += 1
+            continue
+        if ch == "\\" and cursor + 1 < length:
+            cursor += 2
+            continue
+        if ch in "\n;&|(":
+            if start <= index < cursor:
+                return script[start:cursor]
+            start = cursor + 1
+        cursor += 1
+    return script[start:]
+
+
+def _ci_command_basename_at(script: str, index: int) -> str | None:
+    """Basename of the command word for the segment containing `index`."""
+    words = _ci_words(_ci_segment_containing(script, index))
+    command_at = _ci_command_index(words, 0)
+    if command_at is None:
+        return None
+    raw = words[command_at]
+    if not _ci_literal_command(raw):
+        return None
+    return _ci_basename(raw)
+
+
 def _ci_bare_name_is_prose(
-    start: int, end: int, name: str, quoted: list[tuple[int, int, str]]
+    script: str,
+    start: int,
+    end: int,
+    name: str,
+    quoted: list[tuple[int, int, str]],
 ) -> bool:
-    """True when the name is only a word inside a longer quoted literal.
+    """True when the name is only a word inside a longer quoted echo or printf argument.
 
     A quoted literal whose whole text is the name still fails, including
     `os.environ["WATCHED"]`. A literal with `$` or a backtick is not prose.
+    A quoted string passed to any other command is not prose, so
+    `python3 -c 'import os; os.system("printenv WATCHED")'` and
+    `perl -e 'system("printenv WATCHED")'` fail.
     """
+    if _ci_command_basename_at(script, start) not in _CI_PROSE_COMMANDS:
+        return False
     covering = [
         (inner_start, inner_end, inner)
         for inner_start, inner_end, inner in quoted
@@ -6213,6 +6293,24 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(later, text)
         with self.assertRaises(AssertionError):
             assert_ci_repo_scripts_follow_checkout(later)
+        for root_path in ("././", ".//", " .// ", ".\\\\"):
+            rooted = later.replace(
+                "          repository: octocat/Hello-World\n",
+                "          repository: octocat/Hello-World\n"
+                f"          path: {root_path}\n",
+                1,
+            )
+            self.assertNotEqual(rooted, later)
+            with self.assertRaises(AssertionError):
+                assert_ci_repo_scripts_follow_checkout(rooted)
+        subdir = later.replace(
+            "          repository: octocat/Hello-World\n",
+            "          repository: octocat/Hello-World\n"
+            "          path: elsewhere\n",
+            1,
+        )
+        self.assertNotEqual(subdir, later)
+        assert_ci_repo_scripts_follow_checkout(subdir)
         prefixed = text.replace(
             "bash scripts/ci/log-check-inputs.sh pr-rust",
             'bash "$GITHUB_WORKSPACE/scripts/ci/log-check-inputs.sh" pr-rust',
@@ -6382,6 +6480,8 @@ class WorkflowPolicyTest(unittest.TestCase):
             '"ba"sh -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'env -S "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'env --split-string "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'python3 -c \'import os; os.system("printenv EVENT_NAME")\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'perl -e \'system("printenv EVENT_NAME")\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
         ]
         for bare in nested:
             unquoted = text.replace(
