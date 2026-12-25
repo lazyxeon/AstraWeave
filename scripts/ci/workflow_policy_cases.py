@@ -3113,15 +3113,27 @@ def assert_ci_checkouts_drop_credentials(text: str) -> None:
 # `myscripts/` does not match.
 _CI_REPO_SCRIPT = re.compile(r"(?:^|[^A-Za-z0-9_])scripts/")
 _CI_CHECKOUT_USES = "actions/checkout@" + _CI_ACTION_PINS["actions/checkout"][0]
-_CI_CHECKOUT_BLOCK_KEYS = frozenset({"path", "repository", "sparse-checkout"})
+_CI_CHECKOUT_BLOCK_KEYS = frozenset(
+    {
+        "path",
+        "repository",
+        "sparse-checkout",
+        "github-server-url",
+        "ref",
+        "token",
+        "ssh-key",
+        "clean",
+    }
+)
 
 
 def _ci_step_checks_out_this_repo(step: dict) -> bool:
     """This repo, at the workspace root, unconditionally.
 
     `uses` is exactly the pinned checkout. A prefix of that SHA does not
-    count. `if`, `path`, `repository`, and `sparse-checkout` do not count.
-    Other `with` keys (persist-credentials, fetch-depth, lfs) stay.
+    count. `if`, `path`, `repository`, `sparse-checkout`, `github-server-url`,
+    `ref`, `token`, `ssh-key`, and `clean` do not count.
+    Other `with` keys (persist-credentials, fetch-depth, fetch-tags, lfs) stay.
     """
     if step.get("if") is not None:
         return False
@@ -3138,12 +3150,32 @@ def _ci_step_checks_out_this_repo(step: dict) -> bool:
     return True
 
 
+def _ci_checkout_replaces_workspace(step: dict) -> bool:
+    """A checkout whose default path is the workspace root.
+
+    A later checkout with `repository`, `path` unset, replaces the tree the
+    earlier checkout wrote. A checkout into a subdirectory does not.
+    """
+    uses = str(step.get("uses") or "")
+    if not uses.startswith("actions/checkout@"):
+        return False
+    with_ = step.get("with")
+    if not isinstance(with_, dict):
+        return True
+    for key, value in with_.items():
+        if str(key).lower() == "path" and str(value) not in ("", ".", "./"):
+            return False
+    return True
+
+
 def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
     """A run that contains a `scripts/` path segment must follow a checkout of this repo.
 
     The checkout is `_ci_step_checks_out_this_repo`: `uses` is exactly
     `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`, the step has
-    no `if`, and `with` has no `path`, `repository`, or `sparse-checkout`.
+    no `if`, and `with` has no `path`, `repository`, `sparse-checkout`,
+    `github-server-url`, `ref`, `token`, `ssh-key`, or `clean`.
+    A later checkout that writes the workspace root clears that flag.
     The path segment matches after `/` or `$GITHUB_WORKSPACE/`, and inside
     `.github/scripts/`. `myscripts/` does not match.
     """
@@ -3157,6 +3189,8 @@ def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
                 continue
             if _ci_step_checks_out_this_repo(step):
                 saw_checkout = True
+            elif _ci_checkout_replaces_workspace(step):
+                saw_checkout = False
             run = step.get("run")
             if isinstance(run, str) and _CI_REPO_SCRIPT.search(run) and not saw_checkout:
                 raise AssertionError(
@@ -3372,6 +3406,10 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     operand. Any other whole-word occurrence fails, including `printenv
     WATCHED`, `os.environ["WATCHED"]`, and a name inside `${...}`. An
     expansion written `$WATCHED` or `${WATCHED}` is that same rule.
+    A bare name inside a quoted literal fails when that literal is exactly
+    the name, or when the literal contains `$` or a backtick. A bare name
+    that is only a word inside a longer quoted literal with no expansion
+    is prose and does not fail.
     """
     watched = set(names)
     edges = _ci_assignment_edges(script)
@@ -3390,13 +3428,68 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     for start, end, name in expansions:
         if (start, end) not in allowed:
             violations.append(name)
+    quoted = _ci_quoted_spans(script)
     for start, end, name in _ci_bare_name_occurrences(script, watched):
         if _ci_span_inside((start, end), expansion_spans):
             continue
         if _ci_span_inside((start, end), allowed):
             continue
+        if _ci_bare_name_is_prose(start, end, name, quoted):
+            continue
         violations.append(name)
     return violations
+
+
+def _ci_quoted_spans(script: str) -> list[tuple[int, int, str]]:
+    """Quoted spans as (inner start, inner end, inner text).
+
+    Double-quoted and single-quoted spans are collected separately, so
+    `os.environ["WATCHED"]` inside single quotes still has a span whose
+    whole text is the name.
+    """
+    spans: list[tuple[int, int, str]] = []
+    for quote in "\"'":
+        index = 0
+        length = len(script)
+        while index < length:
+            if script[index] != quote:
+                index += 1
+                continue
+            start = index + 1
+            index = start
+            while index < length and script[index] != quote:
+                if quote == '"' and script[index] == "\\" and index + 1 < length:
+                    index += 2
+                    continue
+                index += 1
+            spans.append((start, index, script[start:index]))
+            index += 1
+    return spans
+
+
+def _ci_bare_name_is_prose(
+    start: int, end: int, name: str, quoted: list[tuple[int, int, str]]
+) -> bool:
+    """True when the name is only a word inside a longer quoted literal.
+
+    A quoted literal whose whole text is the name still fails, including
+    `os.environ["WATCHED"]`. A literal with `$` or a backtick is not prose.
+    """
+    covering = [
+        (inner_start, inner_end, inner)
+        for inner_start, inner_end, inner in quoted
+        if inner_start <= start and end <= inner_end
+    ]
+    if not covering:
+        return False
+    if any(inner.strip() == name for _a, _b, inner in covering):
+        return False
+    return any(
+        (" " in inner or any(ch in inner for ch in ";,."))
+        and "$" not in inner
+        and "`" not in inner
+        for _a, _b, inner in covering
+    )
 
 
 def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
@@ -3457,6 +3550,10 @@ def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
 
 
 def _ci_words(segment: str) -> list[str]:
+    """Split on whitespace. Adjacent quoted and unquoted pieces are one word.
+
+    `ba'sh'` and `"ba"sh` become `bash`, matching shell quote removal.
+    """
     words: list[str] = []
     index = 0
     length = len(segment)
@@ -3465,25 +3562,24 @@ def _ci_words(segment: str) -> list[str]:
             index += 1
         if index >= length:
             break
-        if segment[index] in "\"'":
-            quote = segment[index]
-            index += 1
-            chars: list[str] = []
-            while index < length and segment[index] != quote:
-                if segment[index] == "\\" and quote == '"' and index + 1 < length:
-                    chars.append(segment[index + 1])
-                    index += 2
-                    continue
-                chars.append(segment[index])
-                index += 1
-            if index < length and segment[index] == quote:
-                index += 1
-            words.append("".join(chars))
-            continue
-        start = index
+        chars: list[str] = []
         while index < length and segment[index] not in " \t":
+            if segment[index] in "\"'":
+                quote = segment[index]
+                index += 1
+                while index < length and segment[index] != quote:
+                    if segment[index] == "\\" and quote == '"' and index + 1 < length:
+                        chars.append(segment[index + 1])
+                        index += 2
+                        continue
+                    chars.append(segment[index])
+                    index += 1
+                if index < length and segment[index] == quote:
+                    index += 1
+                continue
+            chars.append(segment[index])
             index += 1
-        words.append(segment[start:index])
+        words.append("".join(chars))
     return words
 
 
@@ -3676,10 +3772,17 @@ def ci_reparse_bans(script: str) -> list[str]:
 
     `bash scripts/ci/...` with a script operand and no `-c` or `-s` is not
     banned.
+
+    Quote removal joins `ba'sh'` into `bash` before the basename match.
+    `<(...)` is a process substitution and is banned. `env -S` and
+    `env --split-string` re-parse the split string as a command.
     """
     hits: list[str] = []
     if "${!" in script:
         hits.append("${!")
+    if "<(" in script:
+        hits.append("<(")
+    hits.extend(_ci_env_split_bans(script))
     for segment, after_pipe in _ci_bare_segments(script):
         words = _ci_words(segment)
         command_at = _ci_command_index(words, 0)
@@ -3705,6 +3808,38 @@ def ci_reparse_bans(script: str) -> list[str]:
     return hits
 
 
+def _ci_env_split_bans(script: str) -> list[str]:
+    """Re-parse the command string passed to `env -S` or `env --split-string`."""
+    hits: list[str] = []
+    for segment, _after_pipe in _ci_bare_segments(script):
+        words = _ci_words(segment)
+        for index, raw in enumerate(words):
+            if _ci_basename(raw) != "env":
+                continue
+            cursor = index + 1
+            while cursor < len(words):
+                word = words[cursor]
+                split = None
+                if word in ("-S", "--split-string") and cursor + 1 < len(words):
+                    split = words[cursor + 1]
+                    cursor += 2
+                elif word.startswith("--split-string="):
+                    split = word.split("=", 1)[1]
+                    cursor += 1
+                elif word.startswith("-S") and word != "-S":
+                    split = word[2:]
+                    cursor += 1
+                else:
+                    cursor += 1
+                    continue
+                if not split:
+                    continue
+                hits.append("env -S")
+                hits.extend(ci_reparse_bans(split))
+            break
+    return hits
+
+
 def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
     hits = ci_run_expression_hits(text)
     if hits:
@@ -3719,7 +3854,7 @@ def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
             raise AssertionError(f"missing env binding {line}")
     doc = _ci_load(text)
     watched = _ci_expression_env_names(doc)
-    for where, body in _ci_run_scripts(doc):
+    for where, body in _ci_executed_texts(doc):
         banned = ci_reparse_bans(body)
         if banned:
             raise AssertionError(f"{where} re-parses a script: {', '.join(banned)}")
@@ -6025,6 +6160,31 @@ class WorkflowPolicyTest(unittest.TestCase):
                 1,
             ),
             archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          github-server-url: https://evil.example\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          ref: refs/heads/other\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          token: decoy\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          ssh-key: decoy\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          clean: false\n",
+                1,
+            ),
+            archive.replace(
                 "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
                 "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1extra # v7.0.1",
                 1,
@@ -6035,6 +6195,24 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertNotEqual(mutant_checkout, text)
             with self.assertRaises(AssertionError):
                 assert_ci_repo_scripts_follow_checkout(mutant_checkout)
+        later = text.replace(
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n",
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Replace the workspace\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "          repository: octocat/Hello-World\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n",
+            1,
+        )
+        self.assertNotEqual(later, text)
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(later)
         prefixed = text.replace(
             "bash scripts/ci/log-check-inputs.sh pr-rust",
             'bash "$GITHUB_WORKSPACE/scripts/ci/log-check-inputs.sh" pr-rust',
@@ -6197,6 +6375,13 @@ class WorkflowPolicyTest(unittest.TestCase):
             'nice bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'timeout 1 bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
             'sudo bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'source <(printenv)\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash <(printenv)\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            '. <(printenv)\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "ba'sh' -c 'echo hi'\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            '"ba"sh -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env -S "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env --split-string "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
         ]
         for bare in nested:
             unquoted = text.replace(
@@ -6309,6 +6494,50 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(loose, text)
         with self.assertRaises(AssertionError):
             assert_ci_run_blocks_have_no_expressions(loose)
+        prose = text.replace(
+            'gate_ok="$GATE_RESULT"',
+            'gate="$GATE_RESULT"',
+            1,
+        ).replace('[ "$gate_ok" = "success" ]', '[ "$gate" = "success" ]', 1)
+        self.assertNotEqual(prose, text)
+        self.assertIn('echo "No crates changed; fmt gate is sufficient"', prose)
+        assert_ci_run_blocks_have_no_expressions(prose)
+        prose_use = prose.replace(
+            'echo "No crates changed; fmt gate is sufficient"',
+            "printenv gate",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(prose_use)
+        shell_surfaces = [
+            text.replace(
+                "    shell: bash\n",
+                "    shell: bash -c 'source <(printenv); exec bash --noprofile --norc -eo pipefail {0}'\n",
+                1,
+            ),
+            text.replace(
+                '          EVENT_NAME: ${{ github.event_name }}\n        run: |\n',
+                '          EVENT_NAME: ${{ github.event_name }}\n'
+                "        shell: bash -c 'echo \"$EVENT_NAME\"' {0}\n"
+                "        run: |\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        env:\n"
+                "          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                "          script: console.log(process.env.PR_TITLE)\n",
+                1,
+            ),
+        ]
+        for moved in shell_surfaces:
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
         skipped = text.replace(
             '            echo "crate_is_selected.sh failed: $net" >&2\n'
             '            exit "$net"\n',

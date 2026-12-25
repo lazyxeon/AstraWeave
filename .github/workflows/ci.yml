@@ -24,8 +24,9 @@ name: Comprehensive CI Pipeline
 # workspace, then the 3-OS test matrix and a release build. Sanitizers,
 # coverage, CodeQL, and benchmarks live in their own workflows and do not
 # run on pull requests. toolchain-management.yml runs on push to main,
-# schedule 05:40 UTC, and workflow_dispatch. It is not a required check.
-# Its rows are stable, 1.89.0, 1.88.0, beta, and pinned-nightly.
+# schedule 05:40 UTC, workflow_dispatch, and a path-filtered pull_request.
+# It is not a required check. Its rows are stable, 1.89.0, beta, and
+# pinned-nightly. 1.88.0 is not a row.
 
 on:
   push:
