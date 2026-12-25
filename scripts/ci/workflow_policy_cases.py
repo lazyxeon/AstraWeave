@@ -3420,13 +3420,8 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     operand. Any other whole-word occurrence fails, including `printenv
     WATCHED`, `os.environ["WATCHED"]`, and a name inside `${...}`. An
     expansion written `$WATCHED` or `${WATCHED}` is that same rule.
-    A bare name inside a quoted literal fails when that literal is exactly
-    the name, or when the literal contains `$` or a backtick. A bare name
-    that is only a word inside a longer quoted literal with no expansion
-    is prose and does not fail, and only when the command word is `echo`
-    or `printf` and that command is not piped or redirected. The same name
-    inside a quoted string passed to another command, including `python3 -c`
-    and `perl -e`, fails. So does a piped or redirected `echo` or `printf`.
+    A bare name fails wherever it occurs as a whole word, including inside
+    a quoted `echo` or `printf` argument. There is no prose exception.
     """
     watched = set(names)
     edges = _ci_assignment_edges(script)
@@ -3445,180 +3440,14 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     for start, end, name in expansions:
         if (start, end) not in allowed:
             violations.append(name)
-    quoted = _ci_quoted_spans(script)
     for start, end, name in _ci_bare_name_occurrences(script, watched):
         if _ci_span_inside((start, end), expansion_spans):
             continue
         if _ci_span_inside((start, end), allowed):
             continue
-        if _ci_bare_name_is_prose(script, start, end, name, quoted):
-            continue
         violations.append(name)
     return violations
 
-
-def _ci_quoted_spans(script: str) -> list[tuple[int, int, str]]:
-    """Quoted spans as (inner start, inner end, inner text).
-
-    Double-quoted and single-quoted spans are collected separately, so
-    `os.environ["WATCHED"]` inside single quotes still has a span whose
-    whole text is the name.
-    """
-    spans: list[tuple[int, int, str]] = []
-    for quote in "\"'":
-        index = 0
-        length = len(script)
-        while index < length:
-            if script[index] != quote:
-                index += 1
-                continue
-            start = index + 1
-            index = start
-            while index < length and script[index] != quote:
-                if quote == '"' and script[index] == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                index += 1
-            spans.append((start, index, script[start:index]))
-            index += 1
-    return spans
-
-
-_CI_PROSE_COMMANDS = frozenset({"echo", "printf"})
-
-
-def _ci_segment_containing(script: str, index: int) -> tuple[str, bool]:
-    """The command segment that contains `index`, and whether that segment is piped.
-
-    Quote rules match `_ci_bare_segments`. The segment is piped when the
-    separator before it or after it is `|`.
-    """
-    state = "bare"
-    start = 0
-    cursor = 0
-    length = len(script)
-    after_pipe = False
-    while cursor < length:
-        ch = script[cursor]
-        if state == "single":
-            if ch == "'":
-                state = "bare"
-            cursor += 1
-            continue
-        if state == "double":
-            if ch == "\\" and cursor + 1 < length:
-                cursor += 2
-                continue
-            if ch == '"':
-                state = "bare"
-            cursor += 1
-            continue
-        if ch == "'":
-            state = "single"
-            cursor += 1
-            continue
-        if ch == '"':
-            state = "double"
-            cursor += 1
-            continue
-        if ch == "\\" and cursor + 1 < length:
-            cursor += 2
-            continue
-        if ch in "\n;&|(":
-            if start <= index < cursor:
-                return script[start:cursor], after_pipe or ch == "|"
-            start = cursor + 1
-            after_pipe = ch == "|"
-        cursor += 1
-    return script[start:], after_pipe
-
-
-def _ci_segment_is_redirected(segment: str) -> bool:
-    """True when `<` or `>` appears outside quotes, including `>>`, `>|`, and `>&`."""
-    state = "bare"
-    cursor = 0
-    length = len(segment)
-    while cursor < length:
-        ch = segment[cursor]
-        if state == "single":
-            if ch == "'":
-                state = "bare"
-            cursor += 1
-            continue
-        if state == "double":
-            if ch == "\\" and cursor + 1 < length:
-                cursor += 2
-                continue
-            if ch == '"':
-                state = "bare"
-            cursor += 1
-            continue
-        if ch == "'":
-            state = "single"
-            cursor += 1
-            continue
-        if ch == '"':
-            state = "double"
-            cursor += 1
-            continue
-        if ch == "\\" and cursor + 1 < length:
-            cursor += 2
-            continue
-        if ch in "<>":
-            return True
-        cursor += 1
-    return False
-
-
-def _ci_command_basename_at(script: str, index: int) -> str | None:
-    """Basename of the command word for the segment containing `index`."""
-    words = _ci_words(_ci_segment_containing(script, index)[0])
-    command_at = _ci_command_index(words, 0)
-    if command_at is None:
-        return None
-    raw = words[command_at]
-    if not _ci_literal_command(raw):
-        return None
-    return _ci_basename(raw)
-
-
-def _ci_bare_name_is_prose(
-    script: str,
-    start: int,
-    end: int,
-    name: str,
-    quoted: list[tuple[int, int, str]],
-) -> bool:
-    """True when the name is only a word inside a longer quoted echo or printf argument.
-
-    A quoted literal whose whole text is the name still fails, including
-    `os.environ["WATCHED"]`. A literal with `$` or a backtick is not prose.
-    A quoted string passed to any other command is not prose, so
-    `python3 -c 'import os; os.system("printenv WATCHED")'` and
-    `perl -e 'system("printenv WATCHED")'` fail. The exception also does
-    not apply when that `echo` or `printf` is piped or redirected, so
-    `echo '...' | python3` and `echo '...' > file` fail.
-    """
-    if _ci_command_basename_at(script, start) not in _CI_PROSE_COMMANDS:
-        return False
-    segment, piped = _ci_segment_containing(script, start)
-    if piped or _ci_segment_is_redirected(segment):
-        return False
-    covering = [
-        (inner_start, inner_end, inner)
-        for inner_start, inner_end, inner in quoted
-        if inner_start <= start and end <= inner_end
-    ]
-    if not covering:
-        return False
-    if any(inner.strip() == name for _a, _b, inner in covering):
-        return False
-    return any(
-        (" " in inner or any(ch in inner for ch in ";,."))
-        and "$" not in inner
-        and "`" not in inner
-        for _a, _b, inner in covering
-    )
 
 
 def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
@@ -6658,7 +6487,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         ).replace('[ "$gate_ok" = "success" ]', '[ "$gate" = "success" ]', 1)
         self.assertNotEqual(prose, text)
         self.assertIn('echo "No crates changed; fmt gate is sufficient"', prose)
-        assert_ci_run_blocks_have_no_expressions(prose)
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(prose)
         prose_use = prose.replace(
             'echo "No crates changed; fmt gate is sufficient"',
             "printenv gate",
