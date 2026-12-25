@@ -36,9 +36,9 @@ Canonical encoding (the bytes that are hashed):
 
 `std::collections::hash_map::DefaultHasher` is the wrong digest. Its algorithm is unspecified across rustc versions. `veilweaver_slice_runtime/src/determinism.rs` already uses an FNV-style hasher for in-process compares; the engine gate uses SHA-256 so the artifact is stable across OS and toolchain.
 
-### CI job to add
+### CI job
 
-New workflow `.github/workflows/determinism-replay.yml`, on pull requests and on pushes to `main`. It becomes a required check.
+`.github/workflows/determinism-replay.yml` runs on pull requests and on pushes to `main`. The compare job fails when a required case is missing or when a case digest differs across OS.
 
 **Job `hash`** (matrix: `ubuntu-latest`, `windows-latest`, `macos-latest`):
 
@@ -54,16 +54,16 @@ New workflow `.github/workflows/determinism-replay.yml`, on pull requests and on
 - fail if any case's hex differs across OS
 - fail if a required case is missing
 
-**Cases, and when each becomes required:**
+**Cases, and whether each is required:**
 
 | Case | What it runs | Required when |
 |---|---|---|
-| `planner_pure` | Hand-built `WorldSnapshot` → `RuleOrchestrator::propose_plan` and `GoapOrchestrator::propose_plan`, full `PlanIntent` bytes | WS-D0 merges (this case is already pure; see `astraweave-ai/tests/a2_wired_path_determinism.rs`) |
+| `planner_pure` | Hand-built `WorldSnapshot` → `RuleOrchestrator::propose_plan` and `GoapOrchestrator::propose_plan`, full `PlanIntent` bytes | Required. WS-D0 merged, and `determinism-replay.yml` lists this case in the required set. See `astraweave-ai/tests/a2_wired_path_determinism.rs`. |
 | `perception_world` | Legacy `World` built through `spawn`, then `enemies_of` + `build_snapshot` + `propose_plan`, 100 fixed ticks | Required. WS-D1 merged, and `determinism-replay.yml` lists this case in the required set. |
-| `physics_bodies` | `PhysicsWorld::step` for a seeded fixture, body translations as `to_bits` | WS-D3 merges |
-| `gameplay_rng` | harvesting + crafting through the seeded APIs only | WS-D2 merges |
+| `physics_bodies` | `PhysicsWorld::step` for a seeded fixture, body translations as `to_bits` | WS-D3 merges. The workflow does not list this case in the required set. |
+| `gameplay_rng` | harvesting + crafting through the seeded APIs only | Required. WS-D2 merged, and `determinism-replay.yml` lists this case in the required set. |
 
-The current jobs do not implement this gate:
+These other jobs still do not implement the cross-OS hash gate. `determinism-replay.yml` is that gate:
 
 - `.github/workflows/sanitizers.yml` job `determinism` runs on `schedule` / `workflow_dispatch` only. Physics is `continue-on-error: true`. The HashMap scan prints imports and exits 0.
 - `.github/workflows/integration-tests.yml` job `determinism-cross-platform` runs `cargo test -p astraweave-ecs --test full_pipeline_integration -- determinism` on three OS and uploads `target/test-results/` with `if-no-files-found: ignore`. That test (`test_determinism_3_runs` in `astraweave-ecs/tests/full_pipeline_integration.rs`) discards its seed (`let _ = seed`) and compares a toy sim inside one process at `1e-6`. Each OS succeeds on its own. Nothing diffs the three machines.
@@ -567,6 +567,7 @@ Sequence constraints (still parallel until the join):
 
 | Version | Date | Notes |
 |---|---|---|
-| 0.1 | 2026-10-14 | Whole-engine audit at `a3fe3ecd`. Determinism gate and replay-hash CI specified. Local suite: 6676 passed, 14 failed (`astraweave-ai` ecs integration), 41 ignored. Physics `tests/determinism.rs` ran 0 tests on default features. |
+| 0.4 | 2026-12-25 | Section 0 matches `determinism-replay.yml`: `planner_pure`, `perception_world`, and `gameplay_rng` are required. `physics_bodies` stays unrequired until WS-D3. |
 | 0.3 | 2026-12-25 | Section 1 and Sections 2.2–2.4 match the tree at `8e10e62c`: perception queries are sorted, behavior-tree dispatch and `BehaviorPlugin` are registered, craft/harvest/particle/solver paths are seeded, `replay_system` applies events, `auto_save_system` saves, and `llm_dialogue` is declared. |
 | 0.2 | 2026-10-14 | WS-D0, WS-D1, and WS-AI-1 implemented. `determinism-replay` hashes `planner_pure` and `perception_world` (both required). Perception queries are ordered. `sys_ai_planning` plans every companion. |
+| 0.1 | 2026-10-14 | Whole-engine audit at `a3fe3ecd`. Determinism gate and replay-hash CI specified. Local suite: 6676 passed, 14 failed (`astraweave-ai` ecs integration), 41 ignored. Physics `tests/determinism.rs` ran 0 tests on default features. |
