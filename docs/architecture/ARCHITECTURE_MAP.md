@@ -2,7 +2,7 @@
 
 > **Generated**: 2026-05-07 | **Last reconciled**: 2026-10-29 | **Version**: 0.8.15 | **Rust**: 1.89.0
 > Living document — used by all agents as the primary architectural reference.
-> **0.8.15 update (2026-10-29)**: `miri.yml` weekly jobs are ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), and ai (60m). Pull requests that touch `blob_vec.rs`, `sparse_set.rs`, or `archetype.rs` run `miri-ecs-hotpath` (45m). The nightly channel is `.github/rust-nightly-channel` (#560).
+> **0.8.15 update (2026-10-29)**: `miri.yml` weekly jobs are ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), and ai (60m). Pull requests that touch `blob_vec.rs`, `sparse_set.rs`, `archetype.rs`, or `system_param.rs` run `miri-ecs-hotpath` (45m). The nightly channel is `.github/rust-nightly-channel` (#560).
 > **0.8.14 update (2026-10-17)**: Rebased onto `cbb314b9`. #353 vendors `third_party/candle-core` 0.8.4 pinned to `zip` 9.0.3. `zip` 1.1.4 is not in the lockfile. No audit ignore for RUSTSEC-2026-0367, 0368, or 0369. #324 is closed. The fix is #353. Nineteen replay cases stay.
 > **0.8.13 update (2026-10-16)**: Rebased onto `22741c42`. #332 requires nineteen replay cases: `greybox_checkpoint`, `quest_ticks`, and `persist_replay` join the sixteen. The golden stays `b6a9d5a2c5da28a6`.
 > **0.8.12 update (2026-10-16)**: Rebased onto `30afc26d`. #340 closes #273 and #338. The parity harness shares one HDRI bake. #333 removes the terrain and AI rows from `scripts/ci/deferred_pr_tests.txt`. #218 is closed. #254, #242, #314, #304, and #274 stay open. Required cases stay sixteen. The golden stays `b6a9d5a2c5da28a6`.
@@ -186,7 +186,7 @@ There are no dependency cycles in the workspace graph as of 2026-05-13. The "rev
 - Stages: `PRE_SIMULATION`, `PERCEPTION`, `SIMULATION`, `SYNC`, `AI_PLANNING`, `PHYSICS`, `POST_SIMULATION`, `PRESENTATION` — executed **deterministically on a single thread per tick**.
 - Modules: archetype, blob_vec, command_buffer, component_meta, entity_allocator, events, rng, sparse_set, type_registry
 - **Note**: `ParallelSchedule` was removed 2026-04-18 (commit `617c14de8`). See `docs/audits/parallel_schedule_removal_2026-04-18.md` and the trace at `ecs_math_core_sdk_foundation.md` §7 (Decision: Deterministic single-threaded ECS).
-- **Note (v0.7.0)**: An orphan source file `astraweave-ecs/src/lib_new.rs` (17 lines) is present but not declared in any `pub mod` list. See `ecs_math_core_sdk_foundation.md` §11.
+- **Note (v0.7.0)**: An orphan source file `astraweave-ecs/src/lib_new.rs` (16 lines) is present but not declared in any `pub mod` list. See `ecs_math_core_sdk_foundation.md` §11.
 
 **astraweave-math**
 - SIMD batch ops: Vec3/Vec4 dot/cross/normalize, Mat4 multiply/transpose, Quat multiply/normalize/slerp (1.7-2.5× over scalar glam per Week 5-6 measurements)
@@ -218,7 +218,7 @@ There are no dependency cycles in the workspace graph as of 2026-05-13. The "rev
 - Trait: `Orchestrator` (sync) + `OrchestratorAsync` (async)
 - Function: `build_app_with_ai()`
 - Modules: core_loop (defines `PlannerMode` enum: Rule/BehaviorTree/GOAP), orchestrator, tool_sandbox, ai_arbiter, llm_executor, goap (advanced — feature-gated `planner_advanced`, 22 files / 16.7K LoC)
-- **Reconciliation note (v0.7.0)**: `astraweave-ai` lacks `#![forbid(unsafe_code)]` at lib.rs:1 (unlike its 7 sibling AI crates), but workspace grep verified zero unsafe blocks in the crate. See `ai_pipeline.md` §11 (decisional question).
+- **Reconciliation note (v0.7.0, corrected 2026-12-25)**: `astraweave-ai` lacks `#![forbid(unsafe_code)]` at lib.rs:1, unlike its 7 sibling AI crates. The crate is not unsafe-free: `async_task.rs:176-192` builds a `RawWaker` and calls `Waker::from_raw`, and `htn.rs:374` dereferences a raw trace pointer under `decision-trace`. See `ai_pipeline.md` §11.
 - **Reconciliation note (v0.7.0)**: Per `ai_pipeline.md` §6, runtime LLM model default is **`phi3:medium`** (`orchestrator.rs:488-490`) despite doc-comments at `ai_arbiter.rs:1` referring to "GOAP+Qwen3 Hybrid Control System". CLAUDE.md's "GOAP+Qwen3 Hybrid" reflects target state, not the runtime default. Set `OLLAMA_MODEL=qwen3:8b` to get documented behavior.
 
 **astraweave-behavior**
@@ -393,7 +393,7 @@ Reconciled from per-subsystem trace §11 / §13 sections. Each entry: subsystem,
 | **Advanced GOAP** | ~16.7K | 22 files, feature `planner_advanced`. Zero production constructors outside tests + benches + three disabled CLI bins (`bin.disabled/{analyze-plan,validate-goals,visualize-plan}.rs`). | `ai_pipeline.md` §13.6, §11 |
 | **LLM Production Hardening** | ~15K | 16 files. Only `parse_llm_response` (and `FallbackOrchestrator::generate_plan`) is actively wired in production. `ProductionHardeningLayer` has no production constructor. The runtime `AIArbiter`/`LlmExecutor` path bypasses the entire hardening surface — no rate limiting, no circuit breaking, no backpressure, no A/B routing, no retry, no telemetry, no ToolGuard, no 4-tier fallback. | `ai_pipeline.md` §13.7, §11 |
 | **RAG stack** (`astraweave-rag` + `astraweave-embeddings` + `astraweave-context`) | ~12.3K | Foundation primitives active (`TokenCounter::new` instantiated by `RagPipeline::new` AND `ConversationHistory::new`); `RagPipeline` composite **dormant**: held as a field in 5 LLM-enhanced consumer crates (Director, Quests, Persona, Dialogue, Coordination), all themselves dormant. Plus advertised HNSW vector index is actually a linear scan. | `ai_pipeline.md` §13.8, §11 |
-| **Dialogue LLM layer (`llm_dialogue.rs`)** | ~2.9K | 60% of crate. Zero external consumers. The basic `DialogueGraph`/`DialogueRunner`/`toml_loader` path IS actively production-wired into `veilweaver_slice_runtime` and the editor, but the LLM-enhanced layer is dormant. | `ai_pipeline.md` §13.4 |
+| **Dialogue LLM layer (`llm_dialogue.rs`)** | 2231 | 50.5% of `astraweave-dialogue/src` LoC. Zero external consumers. The basic `DialogueGraph`/`DialogueRunner`/`toml_loader` path IS actively production-wired into `veilweaver_slice_runtime` and the editor, but the LLM-enhanced layer is dormant. | `ai_pipeline.md` §13.4 |
 | **NPC** (isolated subsystem) | ~1.7K | Fully isolated AI subsystem with its own parallel vocabulary (`NpcAction`/`NpcPlan`/`NpcWorldView`/`LlmAdapter`/`CommandSink`). Zero imports of canonical AI types. Direct physics/audio integration rather than ECS-loop participation. Single direct consumer in `astraweave-npc` itself. | `ai_pipeline.md` §13.3 |
 | **`astraweave-net-ecs` ECS Plugin layer** | (small) | Working tests, **no production consumer**. The Cargo-declared dep in `astraweave-stress-test/Cargo.toml:20` is not imported in any source file. Async helpers `connect_to_server` / `start_network_server` use `Codec::Bincode` (incompatible with standalone server's `Codec::PostcardLz4`). | `net_ecs.md` §1, §6 |
 | **`astraweave-persistence-ecs` ECS layer (the Plugin parts)** | (medium) | Roundtrip serialization works. A `health` write is a little-endian `i32` from the first four bytes, and only when `CHealth` is already on the `CReplayState` entity. A missing component is a no-op. Other due events are recorded and left unapplied. Autosave serializes first. A failed serialize saves nothing. A later save error leaves earlier managers saved. Companions stay empty and `credits` stay 0. `calculate_world_hash` covers 4 of 10 components. `world_tick` is `CSimClock.tick`, or 0 when that clock is absent. No production consumer outside the crate's own tests. | `persistence_ecs.md` §1, §6 |
@@ -417,7 +417,7 @@ Reconciled from per-subsystem trace §11 / §13 sections. Each entry: subsystem,
 | `archive/temp_files/temp/temp_lib.rs` (third copy of net-ecs lib.rs surface) | `net_ecs.md` §6 |
 | `astraweave-ai/src/rag/` (second `RagPipeline` struct never declared as module) | `ai_pipeline.md` §11 (parallel-implementation drift) |
 | `astraweave-ai/src/persona/` (orphan persona manager files) | `ai_pipeline.md` §11 |
-| `astraweave-ecs/src/lib_new.rs` (17-line stub never wired) | `ecs_math_core_sdk_foundation.md` §6, §11 |
+| `astraweave-ecs/src/lib_new.rs` (16-line stub never wired) | `ecs_math_core_sdk_foundation.md` §6, §11 |
 
 ### 5.4 Declared-but-unused Cargo deps (listed in Cargo.toml, zero `use` statements)
 
@@ -485,7 +485,7 @@ Covered in detail in §7 (Documentation Hazards) below. Origin: commit `28bc94f2
 
 ### 6.4 System Stage Registration
 
-All systems register into the 8-stage pipeline via `app.add_system(SystemStage::X, fn)`. **Registering on an unknown stage name silently drops the system in release builds** (debug builds log a warning). See `ecs_math_core_sdk_foundation.md` §6 trap. Cross-crate system registration happens in examples and the editor, where multiple crates' systems are wired into a single `World`.
+All systems register into the 8-stage pipeline via `app.add_system(SystemStage::X, fn)`. **Registering on an unknown stage name returns `Err(UnknownStage)` in every profile and does not insert the system.** See `ecs_math_core_sdk_foundation.md` §6 trap. Cross-crate system registration happens in examples and the editor, where multiple crates' systems are wired into a single `World`.
 
 ### 6.5 Editor↔Engine Rendering Boundary (Fix 27 + Multi-Tool Architecture Sub-phase 3)
 
@@ -782,7 +782,7 @@ Frame Start
 
 | Crate | Primary Unsafe Locations | Purpose |
 |-------|------------------------|---------|
-| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, parallel.rs (residual), system_param.rs, command_buffer.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
+| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, command_buffer.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
 | `astraweave-math` | simd_vec.rs, simd_mat.rs, simd_quat.rs | SIMD intrinsics (`#[target_feature]`-gated; release fallthrough to glam scalar) |
 | `astraweave-core` | ecs_bridge.rs, ecs_events.rs | Entity mapping, event bridging |
 | `astraweave-sdk` | lib.rs (C ABI functions) | FFI boundary: null checks, buffer overflow protection, every entry `unsafe extern "C"` or `extern "C"` |
@@ -798,7 +798,7 @@ Frame Start
 
 | Crate | Unsafe Locations | Notes |
 |---|---|---|
-| `astraweave-ai` | `async_task.rs` — custom RawWaker VTable | Crate-level `forbid(unsafe_code)` is NOT declared (`ai_pipeline.md` §8 Invariant 15; §11). |
+| `astraweave-ai` | `async_task.rs:176-192` — `RawWaker` vtable and `Waker::from_raw`. `htn.rs:374` — raw trace pointer deref under `decision-trace` | Crate-level `forbid(unsafe_code)` is NOT declared (`ai_pipeline.md` §8 Invariant 15; §11). `decision_trace.rs:7` forbids unsafe code in that module only. |
 | `astraweave-fluids` | `debug_viz.rs:479-480` — 2× `unsafe impl bytemuck::{Pod,Zeroable}` for `DebugVertex` | No `unsafe {…}` blocks. No `forbid(unsafe_code)`. |
 | `astraweave-physics`, `astraweave-input`, `astraweave-net`, `astraweave-audio`, `astraweave-llm`, `astraweave-behavior`, `astraweave-memory`, `astraweave-director`, `astraweave-coordination`, `astraweave-npc`, `astraweave-dialogue`, `astraweave-persistence-ecs`, `aw-save`, `astraweave-net-ecs`, `aw-net-proto`, `astraweave-scene` | _(none)_ — `#![forbid(unsafe_code)]` declared at crate root | Unsafe lives in deps (Rapier3D, wgpu, rodio, tokio-rustls, etc.) |
 | `astraweave-render` | `#![deny(unsafe_code)]` at `lib.rs:1` — crate is **unsafe-free** | Any wgpu unsafe lives inside wgpu |
@@ -825,7 +825,7 @@ Frame Start
 
 | Workflow | Schedule | Crates | Timeout |
 |----------|----------|--------|---------|
-| `miri.yml` | Weekly (Sat 2 AM UTC). PR path filter `miri-ecs-hotpath` on `astraweave-ecs/src/{blob_vec,sparse_set,archetype}.rs`. Nightly pin: `.github/rust-nightly-channel` (#560) | ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), ai (60m). PR job: blob_vec/sparse_set/archetype (45m) | Per-crate |
+| `miri.yml` | Weekly (Sat 2 AM UTC). PR path filter `miri-ecs-hotpath` on `astraweave-ecs/src/{blob_vec,sparse_set,archetype,system_param}.rs`. Nightly pin: `.github/rust-nightly-channel` (#560) | ecs `--lib` (120m), ecs `--tests` (120m), sdk `--lib --tests` (90m), core (90m), physics (90m, non-blocking #558), ai (60m). PR job: blob_vec/sparse_set/archetype/system_param (45m) | Per-crate |
 | `kani.yml` | Weekly (Sun 3 AM UTC) | ecs (120m), math (60m), sdk (60m), core (90m) | Per-crate |
 | `net-tests.yml` | Push to main + every PR | `astraweave-net` (`--all-features --verbose`) | Per-crate |
 | `sanitizers.yml` | (per workflow) | P1 array includes `astraweave-net`, `astraweave-asset`, `astraweave-memory`, `astraweave-context` | Per-crate |
@@ -876,8 +876,8 @@ Frame Start
 | **Per-subsystem trace** | `docs/architecture/<system>.md` — see §0 trace index above |
 | **Trace toolkit prompts** | `docs/architecture/_meta/` (5 templates) |
 | AI orchestration | `astraweave-ai/src/{orchestrator,tool_sandbox,core_loop,ai_arbiter,llm_executor}.rs` |
-| WorldSnapshot definition | `astraweave-core/src/schema.rs:270` (`pub struct WorldSnapshot`) |
-| ECS internals | `astraweave-ecs/src/{archetype,blob_vec,entity_allocator,events,parallel}.rs` |
+| WorldSnapshot definition | `astraweave-core/src/schema.rs:316` (`pub struct WorldSnapshot`) |
+| ECS internals | `astraweave-ecs/src/{archetype,blob_vec,entity_allocator,events}.rs` |
 | Rendering pipeline (engine) | `astraweave-render/src/{renderer,frame_graph,graph,hdr_pipeline,clustered,shadow_csm}.rs` |
 | Engine renderer public API | `astraweave-render/src/lib.rs` (re-exports section) — but check `lib.rs:251-253` for explicit non-re-export of `material_library::Material` |
 | Physics engine | `astraweave-physics/src/{lib (PhysicsWorld + CharacterController),character_controller,spatial_hash (DORMANT)}.rs` |
@@ -898,7 +898,7 @@ Frame Start
 | Camera→engine conversion | `tools/aw_editor/src/viewport/camera.rs:567` — `to_engine_camera()` |
 | TerrainVertex format | `tools/aw_editor/src/viewport/types.rs:17-63` |
 | Shared viewport types | `tools/aw_editor/src/viewport/types.rs` — `SceneLight`, `GltfSkeleton`, `GltfAnimationClip`, `WeatherKind`, material constants |
-| HDR tonemap shader | `tools/aw_editor/src/viewport/shaders/tonemap.wgsl` |
+| HDR tonemap shader | deleted 2026-05-17; editor tonemaps through the engine ACES `post_pipeline` (see the deleted-file row above) |
 | Grid shader | `tools/aw_editor/src/viewport/shaders/grid.wgsl` |
 | Gizmo shader | `tools/aw_editor/src/viewport/shaders/gizmo.wgsl` |
 | Build config | `.cargo/config.toml`, root `Cargo.toml` |
@@ -969,7 +969,7 @@ These are decisional questions that cross subsystem boundaries or affect the bro
 ## Revision History
 
 ### v0.8.15 (2026-10-29)
-`miri.yml` lists ecs `--lib`, ecs `--tests`, sdk `--lib --tests`, core, physics (non-blocking until #558), and ai. `miri-ecs-hotpath` runs on pull requests that touch BlobVec, SparseSet, or Archetype. Nightly is `.github/rust-nightly-channel` (#560).
+`miri.yml` lists ecs `--lib`, ecs `--tests`, sdk `--lib --tests`, core, physics (non-blocking until #558), and ai. `miri-ecs-hotpath` runs on pull requests that touch BlobVec, SparseSet, Archetype, or system_param. Nightly is `.github/rust-nightly-channel` (#560).
 
 ### v0.8.14 (2026-10-17)
 Rebased onto `cbb314b9`. #353 vendors `third_party/candle-core` 0.8.4 pinned to `zip` 9.0.3. No audit ignore for the three zip advisories. #324 is closed. The fix is #353.
@@ -1047,7 +1047,7 @@ Reconciliation pass against the 13 per-subsystem architecture traces under `docs
 - Added new anomalies to §2.3: declared-but-unused-dep patterns surfaced by traces (`stress-test`'s net-ecs+persistence-ecs deps, `persistence-ecs`'s memory dep, `gameplay`/`ui`'s input dep).
 - Updated §3 public-API surface with trace-cited corrections: `astraweave-physics` has **5 features** not 3 (`physics.md` §1); `astraweave-fluids` is **dormant** outside `examples/fluids_demo` (`fluids.md` §1); `AudioEngine` has **5 buses** not 4 (`audio.md` §1); `astraweave-net-ecs` ECS Plugin layer is **dormant** (`net_ecs.md` §1); LLM runtime default is `phi3:medium` despite Qwen3 doc-comments (`ai_pipeline.md` §6); editor's `astraweave-render` dep is **required, non-optional** post-Fix-27.
 - Updated §6 Integration Seams with risk levels reflecting trace §6 conflict maps: `Renderer::draw_into` signature change (Real-Fix.A) added as HIGH-risk seam; four-parallel-Skeleton-type-families flagged as HIGH; `EntityState` collision between `net` and `net-ecs` flagged.
-- Updated §10 Unsafe Code Inventory: `astraweave-ai` lacks `forbid(unsafe_code)` but has zero unsafe blocks; `astraweave-fluids` has 2 bytemuck `unsafe impl` lines but no `unsafe {}` blocks; sibling AI crates and most physics-and-below crates declare `forbid`.
+- Updated §10 Unsafe Code Inventory: `astraweave-ai` lacks crate-level `forbid(unsafe_code)` and has unsafe sites at `async_task.rs:176-192` and `htn.rs:374`; `astraweave-fluids` has 2 bytemuck `unsafe impl` lines but no `unsafe {}` blocks; sibling AI crates and most physics-and-below crates declare `forbid`.
 - Preserved §1, §8, §9, §11, §12, §13 content from v0.6.0 where still accurate. Edited surgically rather than wholesale reorganizing.
 - **Authoritative inputs**: `terrain_materials.md` v1.1 (2026-05-10), `render_pipeline_material_system_shader_infrastructure.md` v1.0 (2026-05-10), `physics.md` v1.2 (2026-05-12), `persistence_ecs.md` v1.2 (2026-05-12), `net.md` v1.2 (2026-05-12), `net_ecs.md` v1.2 (2026-05-12), `input.md` v1.2 (2026-05-12), `fluids.md` v1.2 (2026-05-12), `ecs_math_core_sdk_foundation.md` v1.2 (2026-05-10), `audio.md` v1.2 (2026-05-12), `animation.md` v1.0 (2026-05-10), `ai_pipeline.md` v1.11 (2026-05-12), `aw_editor.md` v1.2 (2026-05-12).
 
