@@ -535,7 +535,7 @@ There are several distinct flows through this layer. The first is the canonical 
 ## 10. Testing & Validation
 
 - **Unit tests (inline `#[cfg(test)]` modules):**
-  - `astraweave-ecs/src/lib.rs` — extensive inline tests (lines 906+: `test_spawn_and_insert`, `test_despawn`, `test_remove_component`, `test_query_single_component`, `test_query_two_components`, `test_resource_management`, `test_get_mut`, `test_count_*`, `test_entities_with_*`, …)
+  - `astraweave-ecs/src/lib.rs` — extensive inline tests (lines 973+: `test_spawn_and_insert`, `test_despawn`, `test_remove_component`, `test_query_single_component`, `test_query_two_components`, `test_resource_management`, `test_get_mut`, `test_count_*`, `test_entities_with_*`, …)
   - `astraweave-ecs/src/determinism_tests.rs`, `property_tests.rs`, `mutation_tests.rs`, `mutation_resistance_tests.rs`
   - `astraweave-core/src/sim.rs` — `test_sim_config_creation`, `test_step_*`
   - `astraweave-core/src/mutation_tests.rs`
