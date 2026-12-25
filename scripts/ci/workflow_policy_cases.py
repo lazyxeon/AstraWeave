@@ -2908,6 +2908,978 @@ def assert_mutation_ai_scoring_uses_strict_eval(text: str) -> None:
         raise AssertionError("summary must require DECIDED and SCORE")
 
 
+# ci.yml marketplace actions, resolved from the tag each moving ref points at.
+# checkout v7 -> v7.0.1, upload-artifact v7 -> v7.0.2, download-artifact v8 -> v8.0.2.
+_CI_ACTION_PINS: dict[str, tuple[str, str, int]] = {
+    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1", 15),
+    "actions/upload-artifact": ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2", 3),
+    "actions/download-artifact": ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2", 3),
+}
+_CI_SHA = re.compile(r"^[0-9a-f]{40}$")
+_CI_VERSION_COMMENT = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+# Twelve expressions that used to sit inside run: blocks. One concurrency line
+# holds two ${{ tokens. AW_CI_EXCLUDES is not in this list: the workflow reads
+# the literal EXCLUDED_PACKAGES env instead.
+_CI_EXPRESSION_COUNT = 54
+_CI_RUN_ENV = (
+    "EVENT_NAME: ${{ github.event_name }}",
+    "CHANGES_RESULT: ${{ needs.changes.result }}",
+    "GATE_RESULT: ${{ needs.gate.result }}",
+    "LINUX_BUILD_RESULT: ${{ needs.test-linux-build.result }}",
+    "LINUX_RESULT: ${{ needs.test-linux.result }}",
+    "WINDOWS_RESULT: ${{ needs.test-windows.result }}",
+    "MSRV_RESULT: ${{ needs.msrv.result }}",
+    "DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}",
+    "AW_FULL: ${{ needs.changes.outputs.full }}",
+    "AW_PACKAGES: ${{ needs.changes.outputs.packages }}",
+    "BUILD_RESULT: ${{ needs.test-full-windows-build.result }}",
+    "PARTS_RESULT: ${{ needs.test-full-windows-part.result }}",
+)
+
+
+def _ci_load(text: str) -> dict:
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise AssertionError(f"ci.yml did not parse: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise AssertionError("ci.yml did not parse to a mapping")
+    return doc
+
+
+def _ci_uses_line(line: str) -> tuple[str, str] | None:
+    """Return (uses value, version comment) for every spelling of a uses key.
+
+    Accepts a list-item key (`- uses:`), a quoted key (`"uses":`), a space
+    before the colon (`uses :`), and a quoted value. A block scalar is left
+    for the YAML walk, which fails closed when the line parse misses it.
+    """
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    body = stripped[2:].strip() if stripped.startswith("- ") else stripped
+    key, sep, rest = body.partition(":")
+    if sep != ":":
+        return None
+    if key.strip().strip("\"'") != "uses":
+        return None
+    rest = rest.strip()
+    if not rest or rest[0] in "|>":
+        return None
+    if rest[0] in "\"'":
+        quote = rest[0]
+        end = rest.find(quote, 1)
+        if end < 0:
+            raise AssertionError(f"unclosed uses quote: {stripped}")
+        value = rest[1:end]
+        tail = rest[end + 1 :].strip()
+        if tail.startswith("#"):
+            tail = tail[1:].strip()
+        elif tail:
+            raise AssertionError(f"ci.yml uses value has trailing text: {stripped}")
+        return value, tail
+    value, marker, comment = rest.partition(" #")
+    return value.strip(), comment.strip() if marker else ""
+
+
+def _ci_yaml_uses(doc: dict) -> list[str]:
+    found: list[str] = []
+    for job in (doc.get("jobs") or {}).values():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if isinstance(step, dict) and step.get("uses") is not None:
+                found.append(str(step["uses"]))
+    return found
+
+
+# Full-string match. Nothing is stripped. A '#' or a space means the digest
+# is not this reference's own suffix.
+_CI_DIGEST_REF = re.compile(r"^[^#\s]*@sha256:[0-9a-f]{64}$")
+_CI_ONLY_WORKSPACE_CLAIM = "only through the workspace test runs"
+_CI_RELEASE_UI_PACKAGE = "-p astraweave-ui"
+_CI_SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
+_CI_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+def _ci_third_party(uses: str) -> bool:
+    return "/" in uses and not uses.startswith(("./", "docker://"))
+
+
+def _ci_require_digest(ref: str, where: str) -> None:
+    if _CI_DIGEST_REF.fullmatch(ref) is None:
+        raise AssertionError(
+            f"{where}: container ref {ref!r} is not pinned to a trailing @sha256 digest"
+        )
+
+
+def _ci_container_image(container: object) -> str | None:
+    if isinstance(container, str):
+        return container
+    if isinstance(container, dict) and container.get("image") is not None:
+        return str(container["image"])
+    return None
+
+
+def _ci_container_refs(doc: dict) -> list[tuple[str, str]]:
+    """Job container: and services: images. Absent on the current ci.yml."""
+    refs: list[tuple[str, str]] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        image = _ci_container_image(job.get("container"))
+        if image is not None:
+            refs.append((f"{job_name} container", image))
+        services = job.get("services") or {}
+        if not isinstance(services, dict):
+            continue
+        for svc_name, svc in services.items():
+            where = f"{job_name} services.{svc_name}"
+            if isinstance(svc, str):
+                refs.append((where, svc))
+            elif isinstance(svc, dict):
+                if svc.get("image") is not None:
+                    refs.append((f"{where}.image", str(svc["image"])))
+                nested = _ci_container_image(svc.get("container"))
+                if nested is not None:
+                    refs.append((f"{where}.container", nested))
+    return refs
+
+
+def assert_ci_action_pins(text: str) -> None:
+    """Every third-party uses is a full SHA with a version comment.
+
+    The three marketplace actions also keep the SHA and tag resolved for this
+    tree, at the counts in _CI_ACTION_PINS. Local `./` actions are not pinned
+    here. Quoted keys, quoted values, `- uses:`, and `uses :` all count.
+    """
+    doc = _ci_load(text)
+    yaml_uses = _ci_yaml_uses(doc)
+    line_uses: list[str] = []
+    counts = {action: 0 for action in _CI_ACTION_PINS}
+    for line_no, line in enumerate(text.splitlines(), 1):
+        parsed = _ci_uses_line(line)
+        if parsed is None:
+            continue
+        uses, comment = parsed
+        line_uses.append(uses)
+        if not _ci_third_party(uses):
+            continue
+        if "@" not in uses:
+            raise AssertionError(f"ci.yml:{line_no}: third-party action has no ref")
+        action, ref = uses.rsplit("@", 1)
+        if _CI_SHA.fullmatch(ref) is None or _CI_VERSION_COMMENT.fullmatch(comment) is None:
+            raise AssertionError(
+                f"ci.yml:{line_no}: {uses} comment {comment!r} is not a SHA pin"
+            )
+        if action in _CI_ACTION_PINS:
+            expect_sha, expect_tag, _count = _CI_ACTION_PINS[action]
+            if ref != expect_sha or comment != expect_tag:
+                raise AssertionError(
+                    f"ci.yml:{line_no}: {action}@{ref} #{comment}"
+                )
+            counts[action] += 1
+    if sorted(line_uses) != sorted(yaml_uses):
+        raise AssertionError("ci.yml uses: line scan does not match the YAML walk")
+    for action, (_sha, _tag, count) in _CI_ACTION_PINS.items():
+        if counts[action] != count:
+            raise AssertionError(f"{action} uses: {counts[action]}, expected {count}")
+    for uses in line_uses:
+        if uses.startswith("docker://"):
+            _ci_require_digest(uses, "uses")
+    for where, image in _ci_container_refs(doc):
+        _ci_require_digest(image, where)
+
+
+def assert_ci_checkouts_drop_credentials(text: str) -> None:
+    doc = yaml.safe_load(text)
+    count = 0
+    for job_name, job in doc["jobs"].items():
+        for index, step in enumerate(job.get("steps") or [], 1):
+            uses = str(step.get("uses") or "")
+            if not uses.startswith("actions/checkout@"):
+                continue
+            count += 1
+            with_ = step.get("with") or {}
+            if with_.get("persist-credentials") is not False:
+                raise AssertionError(f"{job_name} step {index} persists credentials")
+    if count != 15:
+        raise AssertionError(f"ci.yml checkouts: {count}, expected 15")
+    if text.count("persist-credentials: false") != 15:
+        raise AssertionError("persist-credentials: false count is not 15")
+
+
+# `scripts/` as its own path segment. `/`, `$`, and `.` may precede it.
+# `myscripts/` does not match.
+_CI_REPO_SCRIPT = re.compile(r"(?:^|[^A-Za-z0-9_])scripts/")
+_CI_CHECKOUT_USES = "actions/checkout@" + _CI_ACTION_PINS["actions/checkout"][0]
+_CI_CHECKOUT_BLOCK_KEYS = frozenset(
+    {
+        "path",
+        "repository",
+        "sparse-checkout",
+        "github-server-url",
+        "ref",
+        "token",
+        "ssh-key",
+        "clean",
+    }
+)
+
+
+def _ci_step_checks_out_this_repo(step: dict) -> bool:
+    """This repo, at the workspace root, unconditionally.
+
+    `uses` is exactly the pinned checkout. A prefix of that SHA does not
+    count. `if`, `path`, `repository`, `sparse-checkout`, `github-server-url`,
+    `ref`, `token`, `ssh-key`, and `clean` do not count.
+    Other `with` keys (persist-credentials, fetch-depth, fetch-tags, lfs) stay.
+    """
+    if step.get("if") is not None:
+        return False
+    if str(step.get("uses") or "") != _CI_CHECKOUT_USES:
+        return False
+    with_ = step.get("with")
+    if with_ is None:
+        return True
+    if not isinstance(with_, dict):
+        return False
+    for key in with_:
+        if str(key).lower() in _CI_CHECKOUT_BLOCK_KEYS:
+            return False
+    return True
+
+
+def _ci_checkout_path_is_workspace_root(value: object) -> bool:
+    """True when a checkout `path` resolves to the workspace root.
+
+    Leading and trailing whitespace is stripped, backslashes become slashes,
+    and `posixpath.normpath` collapses `.` segments. `././`, `.//`, `./`,
+    `.`, and an empty path are the workspace root. A subdirectory is not.
+    """
+    text = str(value).strip().replace("\\", "/")
+    if text == "":
+        return True
+    return posixpath.normpath(text) in {".", ""}
+
+
+def _ci_checkout_replaces_workspace(step: dict) -> bool:
+    """A checkout whose path is the workspace root.
+
+    A later checkout with `repository` and a workspace-root path replaces
+    the tree the earlier checkout wrote. A checkout into a subdirectory
+    does not. The path is normalized, so `././` and `.//` count as the root.
+    """
+    uses = str(step.get("uses") or "")
+    if not uses.startswith("actions/checkout@"):
+        return False
+    with_ = step.get("with")
+    if not isinstance(with_, dict):
+        return True
+    for key, value in with_.items():
+        if str(key).lower() == "path" and not _ci_checkout_path_is_workspace_root(value):
+            return False
+    return True
+
+
+def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
+    """A run that contains a `scripts/` path segment must follow a checkout of this repo.
+
+    The checkout is `_ci_step_checks_out_this_repo`: `uses` is exactly
+    `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`, the step has
+    no `if`, and `with` has no `path`, `repository`, `sparse-checkout`,
+    `github-server-url`, `ref`, `token`, `ssh-key`, or `clean`.
+    A later checkout whose normalized path is the workspace root clears that flag.
+    The path segment matches after `/` or `$GITHUB_WORKSPACE/`, and inside
+    `.github/scripts/`. `myscripts/` does not match.
+    """
+    doc = _ci_load(text)
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        saw_checkout = False
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if not isinstance(step, dict):
+                continue
+            if _ci_step_checks_out_this_repo(step):
+                saw_checkout = True
+            elif _ci_checkout_replaces_workspace(step):
+                saw_checkout = False
+            run = step.get("run")
+            if isinstance(run, str) and _CI_REPO_SCRIPT.search(run) and not saw_checkout:
+                raise AssertionError(
+                    f"{job_name} step {index} runs a repo script before checkout"
+                )
+
+
+def assert_ci_permissions(text: str) -> None:
+    """contents: read at the workflow, and no per-job grant.
+
+    Checkout needs contents: read. Upload, download, sccache, and rust-cache
+    use the runner runtime token. No step pushes or calls the GitHub API.
+    """
+    if "pull_request_target" in text:
+        raise AssertionError("ci.yml must not use pull_request_target")
+    doc = yaml.safe_load(text)
+    if doc.get("permissions") != {"contents": "read"}:
+        raise AssertionError(f"workflow permissions: {doc.get('permissions')}")
+    for job_name, job in doc["jobs"].items():
+        if "permissions" in job:
+            raise AssertionError(f"{job_name} grants {job['permissions']}")
+
+
+def _ci_mapping_value(mapping: object, name: str) -> object:
+    """First value whose key casefolds to name. Actions input names are case-insensitive."""
+    if not isinstance(mapping, dict):
+        return None
+    for key, value in mapping.items():
+        if str(key).lower() == name:
+            return value
+    return None
+
+
+def _ci_add_shell(found: list[tuple[str, str]], where: str, shell: object) -> None:
+    if isinstance(shell, str):
+        found.append((where, shell))
+
+
+def _ci_executed_texts(doc: dict) -> list[tuple[str, str]]:
+    """run, shell, defaults.run.shell, and with.script values.
+
+    shell and script match case-insensitively (Shell, SCRIPT). Actions
+    interpolates those inputs before execution. A with value that is not a
+    script input stays out of this list.
+    """
+    found: list[tuple[str, str]] = []
+    defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    workflow_run = _ci_mapping_value(defaults, "run")
+    if isinstance(workflow_run, dict):
+        _ci_add_shell(found, "defaults.run.shell", _ci_mapping_value(workflow_run, "shell"))
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        job_defaults = _ci_mapping_value(job, "defaults")
+        job_run = _ci_mapping_value(job_defaults, "run")
+        if isinstance(job_run, dict):
+            _ci_add_shell(
+                found, f"{job_name} defaults.run.shell", _ci_mapping_value(job_run, "shell")
+            )
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if not isinstance(step, dict):
+                continue
+            where = f"{job_name} step {index}"
+            run = step.get("run")
+            if isinstance(run, str):
+                found.append((f"{where} run", run))
+            _ci_add_shell(found, f"{where} shell", _ci_mapping_value(step, "shell"))
+            with_ = _ci_mapping_value(step, "with")
+            if not isinstance(with_, dict):
+                continue
+            for key, value in with_.items():
+                if str(key).lower() == "script" and isinstance(value, str):
+                    found.append((f"{where} with.{key}", value))
+    return found
+
+
+def ci_run_expression_hits(text: str) -> list[str]:
+    """Expressions in run, shell, defaults.run.shell, and with.script."""
+    hits: list[str] = []
+    for where, body in _ci_executed_texts(_ci_load(text)):
+        if "${{" in body:
+            hits.append(where)
+    return hits
+
+
+def _ci_expression_env_names(doc: dict) -> set[str]:
+    """Workflow, job, and step env names whose value contains ${{ .
+
+    An `env:` value that is not a mapping is an error. A scalar expression
+    would bind names this scan cannot list.
+    """
+    names: set[str] = set()
+
+    def take(env: object, where: str) -> None:
+        if env is None:
+            return
+        if not isinstance(env, dict):
+            raise AssertionError(f"{where} env is not a mapping")
+        for key, value in env.items():
+            if isinstance(value, str) and "${{" in value:
+                names.add(str(key))
+
+    take(doc.get("env"), "workflow")
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        take(job.get("env"), f"{job_name} job")
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if isinstance(step, dict):
+                take(step.get("env"), f"{job_name} step {index}")
+    return names
+
+
+def _ci_run_scripts(doc: dict) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for index, step in enumerate(job.get("steps") or [], 1):
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                found.append((f"{job_name} step {index} run", step["run"]))
+    return found
+
+
+def _ci_assignment_edges(script: str) -> list[tuple[str, str, tuple[int, int]]]:
+    """Plain assignments name="$SRC" or name="${SRC}" at a command position.
+
+    The value is the whole quoted word. Returns (target, source, expansion span).
+    """
+    edges: list[tuple[str, str, tuple[int, int]]] = []
+    pattern = re.compile(
+        rf"(?m)(?:^|[;&|(])[ \t]*({_CI_NAME})=\"(?:\$({_CI_NAME})|\$\{{({_CI_NAME})\}})\""
+    )
+    for match in pattern.finditer(script):
+        target = match.group(1)
+        if match.group(2) is not None:
+            source = match.group(2)
+            span = (match.start(2) - 1, match.end(2))
+        else:
+            source = match.group(3)
+            span = (match.start(3) - 2, match.end(3) + 1)
+        text = script[span[0] : span[1]]
+        expect = f"${source}" if match.group(2) is not None else "${" + source + "}"
+        if text != expect:
+            raise AssertionError(f"assignment span {text!r} is not {expect!r}")
+        edges.append((target, source, span))
+    return edges
+
+
+def _ci_test_spans(script: str, names: set[str]) -> set[tuple[int, int]]:
+    """Left operand of '=' or '!=' inside a single-bracket test."""
+    spans: set[tuple[int, int]] = set()
+    for name in names:
+        pattern = re.compile(
+            rf"(?<!\[)\[(?!\[)[ \t]*\"(\${re.escape(name)}|\$\{{{re.escape(name)}\}})\""
+            rf"[ \t]*(?:!=|=(?!=))[ \t]+[^\]\n;]*\]"
+        )
+        for match in pattern.finditer(script):
+            spans.add((match.start(1), match.end(1)))
+    return spans
+
+
+def _ci_watched_occurrences(script: str, names: set[str]) -> list[tuple[int, int, str]]:
+    found: list[tuple[int, int, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for name in names:
+        for match in re.finditer(rf"\$\{{{re.escape(name)}\}}", script):
+            found.append((match.start(), match.end(), name))
+            occupied.append((match.start(), match.end()))
+
+    def covered(start: int) -> bool:
+        return any(a <= start < b for a, b in occupied)
+
+    for name in names:
+        for match in re.finditer(rf"\${re.escape(name)}\b", script):
+            if covered(match.start()):
+                continue
+            found.append((match.start(), match.end(), name))
+        for match in re.finditer(r"\$\{[^{}]*\}", script):
+            body = script[match.start() + 2 : match.end() - 1]
+            if body == name:
+                continue
+            if re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", body
+            ):
+                found.append((match.start(), match.end(), name))
+    return found
+
+
+def _ci_span_inside(span: tuple[int, int], regions: set[tuple[int, int]] | list[tuple[int, int]]) -> bool:
+    start, end = span
+    return any(region_start <= start and end <= region_end for region_start, region_end in regions)
+
+
+def _ci_bare_name_occurrences(script: str, names: set[str]) -> list[tuple[int, int, str]]:
+    """Whole-word NAME that is not an assignment target (`NAME=`)."""
+    found: list[tuple[int, int, str]] = []
+    for name in names:
+        for match in re.finditer(
+            rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_=])",
+            script,
+        ):
+            found.append((match.start(), match.end(), name))
+    return found
+
+
+def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
+    """Watched names outside the two allowlisted forms.
+
+    name="$WATCHED" and name="${WATCHED}" are allowed, and the target becomes
+    watched for the rest of this script. [ "$WATCHED" = ... ] and
+    [ "$WATCHED" != ... ] are allowed when that expansion is the whole left
+    operand. Any other whole-word occurrence fails, including `printenv
+    WATCHED`, `os.environ["WATCHED"]`, and a name inside `${...}`. An
+    expansion written `$WATCHED` or `${WATCHED}` is that same rule.
+    A bare name fails wherever it occurs as a whole word, including inside
+    a quoted `echo` or `printf` argument. There is no prose exception.
+    """
+    watched = set(names)
+    edges = _ci_assignment_edges(script)
+    changed = True
+    while changed:
+        changed = False
+        for target, source, _span in edges:
+            if source in watched and target not in watched:
+                watched.add(target)
+                changed = True
+    allowed = {span for _target, source, span in edges if source in watched}
+    allowed |= _ci_test_spans(script, watched)
+    expansions = _ci_watched_occurrences(script, watched)
+    expansion_spans = [(start, end) for start, end, _name in expansions]
+    violations: list[str] = []
+    for start, end, name in expansions:
+        if (start, end) not in allowed:
+            violations.append(name)
+    for start, end, name in _ci_bare_name_occurrences(script, watched):
+        if _ci_span_inside((start, end), expansion_spans):
+            continue
+        if _ci_span_inside((start, end), allowed):
+            continue
+        violations.append(name)
+    return violations
+
+
+
+def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
+    """Split on command separators outside quotes. '(' starts a nested command.
+
+    The bool is true when this segment follows `|`, so the command reads the
+    previous command's stdout.
+    """
+    parts: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    state = "bare"
+    index = 0
+    length = len(script)
+    after_pipe = False
+    while index < length:
+        ch = script[index]
+        if state == "single":
+            buf.append(ch)
+            if ch == "'":
+                state = "bare"
+            index += 1
+            continue
+        if state == "double":
+            buf.append(ch)
+            if ch == "\\" and index + 1 < length:
+                buf.append(script[index + 1])
+                index += 2
+                continue
+            if ch == '"':
+                state = "bare"
+            index += 1
+            continue
+        if ch == "'":
+            state = "single"
+            buf.append(ch)
+            index += 1
+            continue
+        if ch == '"':
+            state = "double"
+            buf.append(ch)
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < length:
+            buf.append(ch)
+            buf.append(script[index + 1])
+            index += 2
+            continue
+        if ch in "\n;&|(":
+            parts.append(("".join(buf), after_pipe))
+            buf = []
+            after_pipe = ch == "|"
+            index += 1
+            continue
+        buf.append(ch)
+        index += 1
+    parts.append(("".join(buf), after_pipe))
+    return parts
+
+
+def _ci_words(segment: str) -> list[str]:
+    """Split on whitespace. Adjacent quoted and unquoted pieces are one word.
+
+    `ba'sh'` and `"ba"sh` become `bash`, matching shell quote removal.
+    """
+    words: list[str] = []
+    index = 0
+    length = len(segment)
+    while index < length:
+        while index < length and segment[index] in " \t":
+            index += 1
+        if index >= length:
+            break
+        chars: list[str] = []
+        while index < length and segment[index] not in " \t":
+            if segment[index] in "\"'":
+                quote = segment[index]
+                index += 1
+                while index < length and segment[index] != quote:
+                    if segment[index] == "\\" and quote == '"' and index + 1 < length:
+                        chars.append(segment[index + 1])
+                        index += 2
+                        continue
+                    chars.append(segment[index])
+                    index += 1
+                if index < length and segment[index] == quote:
+                    index += 1
+                continue
+            chars.append(segment[index])
+            index += 1
+        words.append("".join(chars))
+    return words
+
+
+_CI_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "else",
+        "elif",
+        "do",
+        "while",
+        "until",
+        "for",
+        "fi",
+        "done",
+        "esac",
+        "{",
+        "!",
+        "time",
+    }
+)
+
+
+_CI_WRAPPERS = frozenset(
+    {"command", "builtin", "exec", "env", "xargs", "nice", "timeout", "sudo"}
+)
+_CI_NAMEREF = frozenset({"declare", "local", "typeset"})
+_CI_OPTION_TAKES_ARG = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "xargs": frozenset(
+        {
+            "-I",
+            "-i",
+            "-n",
+            "-P",
+            "-L",
+            "-s",
+            "-a",
+            "-E",
+            "--max-args",
+            "--max-procs",
+            "--max-lines",
+            "--max-chars",
+            "--arg-file",
+            "--eof",
+            "--replace",
+        }
+    ),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "sudo": frozenset(
+        {
+            "-u",
+            "-g",
+            "-p",
+            "-C",
+            "-D",
+            "-h",
+            "-T",
+            "--user",
+            "--group",
+            "--prompt",
+            "--close-from",
+            "--chdir",
+            "--host",
+        }
+    ),
+    "command": frozenset(),
+    "builtin": frozenset(),
+    "exec": frozenset(),
+}
+
+
+def _ci_literal_command(word: str) -> bool:
+    return not any(ch in word for ch in "$`\\")
+
+
+def _ci_basename(word: str) -> str:
+    return word.rsplit("/", 1)[-1]
+
+
+def _ci_skip_options(words: list[str], index: int, takes_arg: frozenset[str]) -> int:
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return index + 1
+        if not word.startswith("-"):
+            return index
+        if word in takes_arg:
+            index += 2
+            continue
+        index += 1
+    return index
+
+
+def _ci_command_index(words: list[str], index: int) -> int | None:
+    """Index of the command word after keywords, assignments, and wrappers."""
+    assign = re.compile(rf"{_CI_NAME}=.*")
+    while index < len(words) and (
+        words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
+    ):
+        index += 1
+    while index < len(words):
+        raw = words[index]
+        if not _ci_literal_command(raw):
+            return index
+        base = _ci_basename(raw)
+        if base not in _CI_WRAPPERS:
+            return index
+        index = _ci_skip_options(words, index + 1, _CI_OPTION_TAKES_ARG[base])
+        if base == "env":
+            while index < len(words) and assign.fullmatch(words[index]):
+                index += 1
+        elif base == "timeout" and index < len(words) and not words[index].startswith("-"):
+            index += 1
+    return None
+
+
+def _ci_nameref(words: list[str]) -> bool:
+    for word in words:
+        if word == "--":
+            break
+        if word in ("-n", "--nameref"):
+            return True
+        if word.startswith("-") and not word.startswith("--") and "n" in word[1:]:
+            return True
+        if not word.startswith("-"):
+            break
+    return False
+
+
+def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
+    """Flags among {c, s}, and the script operand when one is present.
+
+    `<<<` and other redirections are not a script operand.
+    """
+    flags: set[str] = set()
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            index += 1
+            break
+        if word in ("-c", "--command"):
+            flags.add("c")
+            index += 1
+            continue
+        if word == "-s":
+            flags.add("s")
+            index += 1
+            continue
+        if word.startswith("--"):
+            index += 1
+            continue
+        if word.startswith("-"):
+            if "c" in word[1:]:
+                flags.add("c")
+            if "s" in word[1:]:
+                flags.add("s")
+            index += 1
+            continue
+        break
+    operand = None
+    if index < len(words):
+        word = words[index]
+        if word != "<<<" and not word.startswith("<<<") and not word.startswith("<"):
+            operand = word
+    return flags, operand
+
+
+def ci_reparse_bans(script: str) -> list[str]:
+    """Ban re-parse and nameref forms in a ci.yml run script.
+
+    A command word is the first word after assignments, shell keywords, and
+    the wrappers `command`, `builtin`, `exec`, `env`, `xargs`, `nice`,
+    `timeout`, and `sudo` (their options, `env` assignments, and `timeout`'s
+    duration are skipped). The word's basename is what is matched.
+
+    Banned:
+    - a command word that is not literal (`$`, backtick, or backslash),
+      including `"$SHELL"` and `b\\ash`
+    - `eval`
+    - `bash`, `sh`, `dash`, or `zsh` with `-c`, `--command`, or a combined
+      short flag that contains `c`, including when a long option precedes it
+    - those shells with `-s`
+    - those shells with no script operand when the segment follows `|` or
+      contains `<<<` (`env | bash`, `bash <<< text`)
+    - the text `${!`
+    - `declare`, `local`, or `typeset` with `-n` or `--nameref`
+
+    `bash scripts/ci/...` with a script operand and no `-c` or `-s` is not
+    banned.
+
+    Quote removal joins `ba'sh'` into `bash` before the basename match.
+    `<(...)` is a process substitution and is banned. `env -S` and
+    `env --split-string` re-parse the split string as a command.
+    """
+    hits: list[str] = []
+    if "${!" in script:
+        hits.append("${!")
+    if "<(" in script:
+        hits.append("<(")
+    hits.extend(_ci_env_split_bans(script))
+    for segment, after_pipe in _ci_bare_segments(script):
+        words = _ci_words(segment)
+        command_at = _ci_command_index(words, 0)
+        if command_at is None:
+            continue
+        raw = words[command_at]
+        if not _ci_literal_command(raw):
+            hits.append("non-literal")
+            continue
+        base = _ci_basename(raw)
+        if base in _CI_NAMEREF and _ci_nameref(words[command_at + 1 :]):
+            hits.append(f"{base} -n")
+            continue
+        if base == "eval":
+            hits.append("eval")
+            continue
+        if base not in _CI_SHELLS:
+            continue
+        flags, operand = _ci_shell_invocation(words[command_at + 1 :])
+        here = "<<<" in segment
+        if "c" in flags or "s" in flags or ((after_pipe or here) and operand is None):
+            hits.append(base)
+    return hits
+
+
+def _ci_env_split_bans(script: str) -> list[str]:
+    """Re-parse the command string passed to `env -S` or `env --split-string`."""
+    hits: list[str] = []
+    for segment, _after_pipe in _ci_bare_segments(script):
+        words = _ci_words(segment)
+        for index, raw in enumerate(words):
+            if _ci_basename(raw) != "env":
+                continue
+            cursor = index + 1
+            while cursor < len(words):
+                word = words[cursor]
+                split = None
+                if word in ("-S", "--split-string") and cursor + 1 < len(words):
+                    split = words[cursor + 1]
+                    cursor += 2
+                elif word.startswith("--split-string="):
+                    split = word.split("=", 1)[1]
+                    cursor += 1
+                elif word.startswith("-S") and word != "-S":
+                    split = word[2:]
+                    cursor += 1
+                else:
+                    cursor += 1
+                    continue
+                if not split:
+                    continue
+                hits.append("env -S")
+                hits.extend(ci_reparse_bans(split))
+            break
+    return hits
+
+
+def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
+    hits = ci_run_expression_hits(text)
+    if hits:
+        raise AssertionError("ci.yml run: contains ${{ }}: " + "; ".join(hits))
+    count = text.count("${{")
+    if count != _CI_EXPRESSION_COUNT:
+        raise AssertionError(
+            f"ci.yml ${{{{ count: {count}, expected {_CI_EXPRESSION_COUNT}"
+        )
+    for line in _CI_RUN_ENV:
+        if line not in text:
+            raise AssertionError(f"missing env binding {line}")
+    doc = _ci_load(text)
+    watched = _ci_expression_env_names(doc)
+    for where, body in _ci_executed_texts(doc):
+        banned = ci_reparse_bans(body)
+        if banned:
+            raise AssertionError(f"{where} re-parses a script: {', '.join(banned)}")
+        bare = ci_watched_use_violations(body, watched)
+        if bare:
+            raise AssertionError(f"{where} expands a watched name: {', '.join(bare)}")
+    assert_ci_crate_select_status(text)
+
+
+_CI_CRATE_SELECT = re.compile(
+    r"(?m)^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)=0\n"
+    r"\1bash scripts/ci/crate_is_selected\.sh ([A-Za-z0-9_-]+) \|\| \2=\$\?\n"
+    r"\1if \[ \"\$\2\" -eq 0 \]; then\n"
+    r"(?:.*\n)*?"
+    r"\1elif \[ \"\$\2\" -eq 1 \]; then\n"
+    r"(?:.*\n)*?"
+    r"\1else\n"
+    r"\1  echo \"crate_is_selected\.sh failed: \$\2\" >&2\n"
+    r"\1  exit \"\$\2\"\n"
+    r"\1fi\n"
+)
+
+
+def assert_ci_crate_select_status(text: str) -> None:
+    """crate_is_selected.sh: 0 runs, 1 skips, any other status fails the step.
+
+    Each call is `var=0`, then `bash scripts/ci/crate_is_selected.sh CRATE || var=$?`,
+    then `if [ "$var" -eq 0 ]`, `elif [ "$var" -eq 1 ]`, and `else` exits `$var`.
+    `if bash scripts/ci/crate_is_selected.sh` is rejected: under `if`, every
+    non-zero status, including a missing helper, takes the not-selected branch.
+    """
+    doc = _ci_load(text)
+    calls = 0
+    matched = 0
+    for where, body in _ci_run_scripts(doc):
+        if "if bash scripts/ci/crate_is_selected.sh" in body:
+            raise AssertionError(
+                f"{where} treats every non-zero crate_is_selected status as not selected"
+            )
+        found = len(re.findall(r"bash scripts/ci/crate_is_selected\.sh ", body))
+        forms = len(_CI_CRATE_SELECT.findall(body))
+        if found != forms:
+            raise AssertionError(
+                f"{where} crate_is_selected calls {found}, status branches {forms}"
+            )
+        calls += found
+        matched += forms
+    if calls != 5 or matched != 5:
+        raise AssertionError(f"crate_is_selected calls: {calls}, expected 5")
+
+
+
+def assert_ui_trace_names_release_build(ui_text: str, release_text: str) -> None:
+    """The ui trace must not call workspace tests the only build of astraweave-ui.
+
+    release.yml names `-p astraweave-ui` in the release build. The claim is
+    only a contradiction while that package flag is still there.
+    """
+    if _CI_RELEASE_UI_PACKAGE not in release_text:
+        return
+    if _CI_ONLY_WORKSPACE_CLAIM in ui_text:
+        raise AssertionError(
+            "ui.md says the crate is built only through the workspace test runs "
+            "while release.yml names -p astraweave-ui"
+        )
+
+
 class WorkflowPolicyTest(unittest.TestCase):
     def test_pr_workflows_cancel_only_pull_requests(self) -> None:
         offenders = []
@@ -4978,6 +5950,659 @@ class WorkflowPolicyTest(unittest.TestCase):
             mutant = mutant.replace(expr, stripped, 1)
         with self.assertRaises(AssertionError):
             assert_alert_followup_runs(mutant)
+
+    def test_ci_yml_pins_action_shas(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_action_pins(text)
+        pin = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+        sha = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        keyed = "        uses: " + pin
+        mutants = [
+            text.replace(pin, "actions/checkout@v7", 1),
+            text.replace(keyed, '        uses: "actions/checkout@v7"', 1),
+            text.replace(keyed, '        "uses": "actions/checkout@v7"', 1),
+            text.replace(keyed, "        uses : actions/checkout@v7", 1),
+            text.replace(keyed, "        uses: " + sha, 1),
+            text.replace(
+                "    steps:\n      - name: Checkout\n",
+                "    steps:\n      - uses: example/unpinned@v1\n      - name: Checkout\n",
+                1,
+            ),
+        ]
+        for mutant in mutants:
+            with self.assertRaises(AssertionError):
+                assert_ci_action_pins(mutant)
+        quoted_pin = text.replace(
+            "        uses: " + pin,
+            '        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1',
+            1,
+        )
+        assert_ci_action_pins(quoted_pin)
+        dashed_pin = text.replace(
+            "        uses: " + pin,
+            "      - uses: " + pin,
+            1,
+        )
+        assert_ci_action_pins(dashed_pin)
+        pinned_new = text.replace(
+            "    steps:\n      - name: Checkout\n",
+            "    steps:\n"
+            "      - uses: example/pinned@0123456789abcdef0123456789abcdef01234567 # v1.2.3\n"
+            "      - name: Checkout\n",
+            1,
+        )
+        assert_ci_action_pins(pinned_new)
+        hex64 = "0123456789abcdef" * 4
+        self.assertEqual(len(hex64), 64)
+        digest = "sha256:" + hex64
+        container_misses = [
+            text.replace(
+                "    steps:\n      - name: Checkout\n",
+                "    steps:\n      - uses: docker://alpine:3.19\n      - name: Checkout\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    container: ubuntu:22.04\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    container:\n      image: node:14\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n"
+                f'    container: "ubuntu:22.04 # @{digest}"\n',
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    services:\n      redis:\n"
+                f'        image: "redis:7 # @{digest}"\n',
+                1,
+            ),
+        ]
+        for mutant in container_misses:
+            with self.assertRaises(AssertionError):
+                assert_ci_action_pins(mutant)
+        container_hits = [
+            text.replace(
+                "    steps:\n      - name: Checkout\n",
+                "    steps:\n"
+                f"      - uses: docker://alpine@{digest}\n"
+                "      - name: Checkout\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                f"    runs-on: ubuntu-latest\n    container: ubuntu@{digest}\n",
+                1,
+            ),
+            text.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    services:\n      redis:\n"
+                f"        image: redis@{digest}\n",
+                1,
+            ),
+        ]
+        for pinned in container_hits:
+            assert_ci_action_pins(pinned)
+
+    def test_ci_yml_checkouts_drop_credentials(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_checkouts_drop_credentials(text)
+        assert_ci_repo_scripts_follow_checkout(text)
+        mutant = text.replace("          persist-credentials: false\n", "", 1)
+        with self.assertRaises(AssertionError):
+            assert_ci_checkouts_drop_credentials(mutant)
+        # Checkout still counts, and still drops credentials. It is after the
+        # script, so the workspace is empty when bash looks up the file.
+        checkout = (
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "\n"
+        )
+        head = (
+            checkout
+            + "      - name: Require the gate and every heavy job that had work to do\n"
+        )
+        tail = "      - name: Require the gate and every heavy job that had work to do\n"
+        self.assertEqual(text.count(head), 1)
+        moved = text.replace(head, tail, 1).replace(
+            "\n  test-full:\n",
+            "\n" + checkout + "  test-full:\n",
+            1,
+        )
+        self.assertNotEqual(moved, text)
+        assert_ci_checkouts_drop_credentials(moved)
+        assert_ci_action_pins(moved)
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(moved)
+        archive = (
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n"
+        )
+        self.assertEqual(text.count(archive), 1)
+        decoys = [
+            archive.replace(
+                "      - name: Checkout\n",
+                "      - name: Checkout\n        if: false\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          path: elsewhere\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          repository: octocat/Hello-World\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          sparse-checkout: .github\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          github-server-url: https://evil.example\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          ref: refs/heads/other\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          token: decoy\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          ssh-key: decoy\n",
+                1,
+            ),
+            archive.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          clean: false\n",
+                1,
+            ),
+            archive.replace(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1extra # v7.0.1",
+                1,
+            ),
+        ]
+        for decoy in decoys:
+            mutant_checkout = text.replace(archive, decoy, 1)
+            self.assertNotEqual(mutant_checkout, text)
+            with self.assertRaises(AssertionError):
+                assert_ci_repo_scripts_follow_checkout(mutant_checkout)
+        later = text.replace(
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n",
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Replace the workspace\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "          repository: octocat/Hello-World\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n",
+            1,
+        )
+        self.assertNotEqual(later, text)
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(later)
+        for root_path in ("././", ".//", " .// ", ".\\\\"):
+            rooted = later.replace(
+                "          repository: octocat/Hello-World\n",
+                "          repository: octocat/Hello-World\n"
+                f"          path: {root_path}\n",
+                1,
+            )
+            self.assertNotEqual(rooted, later)
+            with self.assertRaises(AssertionError):
+                assert_ci_repo_scripts_follow_checkout(rooted)
+        subdir = later.replace(
+            "          repository: octocat/Hello-World\n",
+            "          repository: octocat/Hello-World\n"
+            "          path: elsewhere\n",
+            1,
+        )
+        self.assertNotEqual(subdir, later)
+        assert_ci_repo_scripts_follow_checkout(subdir)
+        prefixed = text.replace(
+            "bash scripts/ci/log-check-inputs.sh pr-rust",
+            'bash "$GITHUB_WORKSPACE/scripts/ci/log-check-inputs.sh" pr-rust',
+            1,
+        )
+        self.assertNotEqual(prefixed, text)
+        assert_ci_repo_scripts_follow_checkout(prefixed)
+        dot_github = text.replace(
+            "bash scripts/ci/log-check-inputs.sh windows-full",
+            "bash .github/scripts/cache-config.sh",
+            1,
+        )
+        self.assertNotEqual(dot_github, text)
+        assert_ci_repo_scripts_follow_checkout(dot_github)
+        for rewritten in (
+            moved.replace(
+                "bash scripts/ci/log-check-inputs.sh pr-rust",
+                'bash "$GITHUB_WORKSPACE/scripts/ci/log-check-inputs.sh" pr-rust',
+                1,
+            ),
+            moved.replace(
+                "bash scripts/ci/log-check-inputs.sh pr-rust",
+                "bash .github/scripts/cache-config.sh",
+                1,
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                assert_ci_repo_scripts_follow_checkout(rewritten)
+
+    def test_ci_yml_permissions_stay_contents_read(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_permissions(text)
+        mutant = text.replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: read\n  actions: write\n",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_permissions(mutant)
+        job_grant = text.replace(
+            "  changes:\n    name: Detect affected crates\n",
+            "  changes:\n    permissions:\n      contents: write\n    name: Detect affected crates\n",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_permissions(job_grant)
+
+    def test_ci_yml_run_blocks_have_no_expressions(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        assert_ci_run_blocks_have_no_expressions(text)
+        mutant = text.replace(
+            'if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'if [ "${{ github.event_name }}" != "pull_request" ]; then',
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(mutant)
+        anchor = "        run: |\n          set -euo pipefail\n"
+        token = "name: Test full (${{ matrix.os }})"
+        for header in ("|2", "| # note", ">2-", "|- # n", "|2-"):
+            moved = text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                anchor,
+                f"        run: {header}\n          set -euo pipefail\n"
+                '          echo "${{ github.sha }}"\n',
+                1,
+            )
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+        insertions = [
+            '    steps:\n      - run: |\n          echo "${{ github.sha }}"\n',
+            '    steps:\n      - run: echo "${{ github.sha }}"\n',
+            '    steps:\n      - name: mutant\n        "run": echo "${{ github.sha }}"\n',
+            '    steps:\n      - name: mutant\n        run : echo "${{ github.sha }}"\n',
+        ]
+        for inserted in insertions:
+            moved = text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                inserted,
+                1,
+            )
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+        for bare in (
+            'echo $EVENT_NAME\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+        ):
+            unquoted = text.replace(
+                'if [ "$EVENT_NAME" != "pull_request" ]; then',
+                bare,
+                1,
+            )
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(unquoted)
+        unquoted_full = text.replace(
+            'full="$AW_FULL"\n',
+            'full="$AW_FULL"\n          echo $AW_FULL\n',
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(unquoted_full)
+        self.assertEqual(
+            ci_watched_use_violations(
+                'full="$AW_FULL"\n'
+                'y="${EVENT_NAME}"\n'
+                '[ "$EVENT_NAME" != "pull_request" ]\n'
+                '[ "$full" = "true" ]\n',
+                {"AW_FULL", "EVENT_NAME"},
+            ),
+            [],
+        )
+        self.assertEqual(
+            ci_reparse_bans('full="$AW_FULL"\n[ "$full" = "true" ]\n'),
+            [],
+        )
+        nested = [
+            'echo "$(echo $EVENT_NAME)"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo "$(echo ${EVENT_NAME})"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "echo \"$(echo '$EVENT_NAME')\"\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            'echo "`echo $EVENT_NAME`"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'eval "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'sh -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash -lc "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'sh -lc "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash -ec "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'dash -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'zsh -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash --posix -c "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash <<< "echo $EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'eval echo "$EVENT_NAME"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "eval $'$EVENT_NAME'\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            'cmd="echo $EVENT_NAME"; bash -c "$cmd"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'cmd="$EVENT_NAME"; echo $cmd\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${x+$EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${x:-$EVENT_NAME}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'printenv EVENT_NAME\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'n=EVENT_NAME; echo "${!n}"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'declare -n x=EVENT_NAME\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'python3 -c \'import os; os.environ["EVENT_NAME"]\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'source /dev/stdin <<< "$(printenv EVENT_NAME)"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo ${!n}\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'declare -n x=y\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'local -n x=y\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'typeset -n x=y\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'command eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'builtin eval true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'exec bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'xargs bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'xargs -I {} bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            '/bin/bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            '"$SHELL" -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'b\\ash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env | bash\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo x | bash -s\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash <<< true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'nice bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'timeout 1 bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'sudo bash -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'source <(printenv)\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'bash <(printenv)\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            '. <(printenv)\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "ba'sh' -c 'echo hi'\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            '"ba"sh -c true\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env -S "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'env --split-string "bash -c true"\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'python3 -c \'import os; os.system("printenv EVENT_NAME")\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'perl -e \'system("printenv EVENT_NAME")\'\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo \'import os; os.system("printenv EVENT_NAME")\' | python3\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'printf \'%s\\n\' \'import os; os.system("printenv EVENT_NAME")\' | python3\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo \'system("printenv EVENT_NAME")\' | perl\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            "echo 'printenv EVENT_NAME' > /tmp/aw_evt.sh\n          bash /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' > /tmp/aw_evt.sh\n          source /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' > /tmp/aw_evt.sh\n          . /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' >> /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+            "echo 'printenv EVENT_NAME' >| /tmp/aw_evt.sh\n          if [ \"$EVENT_NAME\" != \"pull_request\" ]; then",
+        ]
+        for bare in nested:
+            unquoted = text.replace(
+                'if [ "$EVENT_NAME" != "pull_request" ]; then',
+                bare,
+                1,
+            )
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(unquoted)
+        sink = 'bash -c "${{ github.event.pull_request.title }}"'
+        sinks = [
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "          EVENT_NAME: ${{ github.event_name }}\n        run: |\n",
+                "          EVENT_NAME: ${{ github.event_name }}\n"
+                f"        shell: {sink}\n        run: |\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n"
+                "    defaults:\n      run:\n"
+                f"        shell: {sink}\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                f'          script: console.log("{sink}")\n',
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                f'          Script: console.log("{sink}")\n',
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                f'          SCRIPT: console.log("{sink}")\n',
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "          EVENT_NAME: ${{ github.event_name }}\n        run: |\n",
+                "          EVENT_NAME: ${{ github.event_name }}\n"
+                f"        Shell: {sink}\n        run: |\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        env:\n"
+                "          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+                "        run: echo $PR_TITLE\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        env:\n"
+                "          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+                '        run: bash -c "$PR_TITLE"\n',
+                1,
+            ),
+        ]
+        for moved in sinks:
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+        workflow_env = text.replace(token, "name: Test full (matrix.os)", 1).replace(
+            "  CARGO_TERM_COLOR: always\n",
+            "  CARGO_TERM_COLOR: always\n"
+            "  PR_TITLE: ${{ github.event.pull_request.title }}\n",
+            1,
+        ).replace(
+            'if [ "$EVENT_NAME" != "pull_request" ]; then',
+            'echo $PR_TITLE\n          if [ "$EVENT_NAME" != "pull_request" ]; then',
+            1,
+        )
+        self.assertEqual(workflow_env.count("${{"), text.count("${{"))
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(workflow_env)
+        scalar_env = text.replace(
+            "        env:\n          EVENT_NAME: ${{ github.event_name }}\n",
+            "        env: ${{ fromJSON(github.event.pull_request.body) }}\n",
+            1,
+        )
+        self.assertNotIn("EVENT_NAME:", scalar_env)
+        self.assertEqual(scalar_env.count("${{"), text.count("${{"))
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(scalar_env)
+        loose = text.replace(
+            "          net=0\n"
+            "          bash scripts/ci/crate_is_selected.sh aw-net-client || net=$?\n"
+            '          if [ "$net" -eq 0 ]; then\n',
+            "          if bash scripts/ci/crate_is_selected.sh aw-net-client; then\n",
+            1,
+        )
+        self.assertNotEqual(loose, text)
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(loose)
+        prose = text.replace(
+            'gate_ok="$GATE_RESULT"',
+            'gate="$GATE_RESULT"',
+            1,
+        ).replace('[ "$gate_ok" = "success" ]', '[ "$gate" = "success" ]', 1)
+        self.assertNotEqual(prose, text)
+        self.assertIn('echo "No crates changed; fmt gate is sufficient"', prose)
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(prose)
+        prose_use = prose.replace(
+            'echo "No crates changed; fmt gate is sufficient"',
+            "printenv gate",
+            1,
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(prose_use)
+        shell_surfaces = [
+            text.replace(
+                "    shell: bash\n",
+                "    shell: bash -c 'source <(printenv); exec bash --noprofile --norc -eo pipefail {0}'\n",
+                1,
+            ),
+            text.replace(
+                '          EVENT_NAME: ${{ github.event_name }}\n        run: |\n',
+                '          EVENT_NAME: ${{ github.event_name }}\n'
+                "        shell: bash -c 'echo \"$EVENT_NAME\"' {0}\n"
+                "        run: |\n",
+                1,
+            ),
+            text.replace(token, "name: Test full (matrix.os)", 1).replace(
+                "    steps:\n",
+                "    steps:\n"
+                "      - name: mutant\n"
+                "        env:\n"
+                "          PR_TITLE: ${{ github.event.pull_request.title }}\n"
+                "        uses: actions/github-script@0123456789abcdef0123456789abcdef01234567 # v7.0.1\n"
+                "        with:\n"
+                "          script: console.log(process.env.PR_TITLE)\n",
+                1,
+            ),
+        ]
+        for moved in shell_surfaces:
+            self.assertEqual(moved.count("${{"), text.count("${{"))
+            with self.assertRaises(AssertionError):
+                assert_ci_run_blocks_have_no_expressions(moved)
+        skipped = text.replace(
+            '            echo "crate_is_selected.sh failed: $net" >&2\n'
+            '            exit "$net"\n',
+            '            echo "not selected"\n',
+            1,
+        )
+        self.assertNotEqual(skipped, text)
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(skipped)
+        selected = ROOT / "scripts" / "ci" / "crate_is_selected.sh"
+        env = os.environ.copy()
+        env["AW_CI_FULL"] = "false"
+        env["AW_CI_PACKAGES"] = "aw-net-client,astraweave-llm"
+        self.assertEqual(
+            subprocess.run(["bash", str(selected), "aw-net-client"], env=env).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected), "astraweave-embeddings"], env=env
+            ).returncode,
+            1,
+        )
+        env["AW_CI_FULL"] = "true"
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected), "astraweave-embeddings"], env=env
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected)], env=env, stderr=subprocess.DEVNULL
+            ).returncode,
+            2,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["bash", str(selected), ""], env=env, stderr=subprocess.DEVNULL
+            ).returncode,
+            2,
+        )
+        logged = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "ci" / "log-check-inputs.sh"), "pr-rust"],
+            env={
+                **os.environ,
+                "CHANGES_RESULT": "success",
+                "GATE_RESULT": "success",
+                "LINUX_BUILD_RESULT": "skipped",
+                "LINUX_RESULT": "skipped",
+                "WINDOWS_RESULT": "skipped",
+                "MSRV_RESULT": "skipped",
+                "DOCS_ONLY": "true",
+                "AW_FULL": "false",
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            logged.stdout,
+            "changes=success gate=success linux_build=skipped linux=skipped "
+            "windows=skipped msrv=skipped docs_only=true full=false\n",
+        )
+
+    def test_ui_trace_names_release_build(self) -> None:
+        ui = (ROOT / "docs/architecture/ui.md").read_text(encoding="utf-8")
+        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        assert_ui_trace_names_release_build(ui, release)
+        self.assertIn(_CI_RELEASE_UI_PACKAGE, release)
+        mutant = ui.replace(
+            "The crate is built and tested through the workspace test runs.",
+            "The crate is built and tested only through the workspace test runs.",
+            1,
+        )
+        self.assertNotEqual(mutant, ui)
+        with self.assertRaises(AssertionError):
+            assert_ui_trace_names_release_build(mutant, release)
 
 
 if __name__ == "__main__":

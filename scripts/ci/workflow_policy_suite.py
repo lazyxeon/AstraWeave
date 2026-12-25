@@ -9062,6 +9062,41 @@ jobs:
             "test_rust_ci_setup_rewrites_empty_ubuntu_sources"
         ).test_rust_ci_setup_rewrites_empty_ubuntu_sources()
 
+    def test_ci_yml_pins_action_shas(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_ci_yml_pins_action_shas"
+        ).test_ci_yml_pins_action_shas()
+
+    def test_ci_yml_checkouts_drop_credentials(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_ci_yml_checkouts_drop_credentials"
+        ).test_ci_yml_checkouts_drop_credentials()
+
+    def test_ci_yml_permissions_stay_contents_read(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_ci_yml_permissions_stay_contents_read"
+        ).test_ci_yml_permissions_stay_contents_read()
+
+    def test_ci_yml_run_blocks_have_no_expressions(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_ci_yml_run_blocks_have_no_expressions"
+        ).test_ci_yml_run_blocks_have_no_expressions()
+
+    def test_ui_trace_names_release_build(self) -> None:
+        import workflow_policy_cases
+
+        workflow_policy_cases.WorkflowPolicyTest(
+            "test_ui_trace_names_release_build"
+        ).test_ui_trace_names_release_build()
+
     def test_composite_actions_pin_third_party_shas(self) -> None:
         import workflow_policy_cases
 
