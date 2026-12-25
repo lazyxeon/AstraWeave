@@ -85,7 +85,7 @@ There are several distinct flows through this layer. The first is the canonical 
     │ App::new()  ┐
     ▼             │  registers eight stages
 [astraweave_ecs::App]
-    file: astraweave-ecs/src/lib.rs:758-812
+    file: astraweave-ecs/src/lib.rs:827-854
     role: top-level driver: owns one ECS World + one Schedule
     │
     │ build_app(legacy_world, dt) inserts:
@@ -96,8 +96,8 @@ There are several distinct flows through this layer. The first is the canonical 
     │     sys_refresh_los (perception stage)
     ▼
 [Stage execution: deterministic single-threaded, registration order]
-    file: astraweave-ecs/src/lib.rs:700-735 (Schedule::run)
-    stages (canonical, from App::new at astraweave-ecs/src/lib.rs:783-792):
+    file: astraweave-ecs/src/lib.rs:783-792 (Schedule::run)
+    stages (canonical, from App::new at astraweave-ecs/src/lib.rs:841-849):
         pre_simulation → perception → simulation → sync →
         ai_planning → physics → post_simulation → presentation
     │
@@ -151,7 +151,7 @@ There are several distinct flows through this layer. The first is the canonical 
 ### Stage-by-stage detail
 
 #### Stage 1: ECS App / Schedule construction
-**File:** `astraweave-ecs/src/lib.rs:758-812`
+**File:** `astraweave-ecs/src/lib.rs:827-854`
 **Role:** Construct an `App` with the canonical eight-stage schedule.
 **Inputs:** Caller calls `App::new()`.
 **Outputs:** `App { world: World, schedule: Schedule }` with stages registered in canonical order.
@@ -430,10 +430,10 @@ There are several distinct flows through this layer. The first is the canonical 
 - **Consequences:** ECS tick is single-threaded by contract. Determinism guarantees hold across runs. The bit-for-bit state checksums at frame 100 for both opt-in consumers matched the sequential path (per `docs/audits/parallel_schedule_removal_2026-04-18.md` §1).
 
 ### Decision: Add `pre_simulation`, `sync`, and `post_simulation` stages
-- **Date:** 2026-04-18 (per the comment block at `astraweave-ecs/src/lib.rs:771-782`)
+- **Date:** 2026-04-18 (per the comment block at `astraweave-ecs/src/lib.rs:828-831`)
 - **Status:** Accepted (in active code)
 - **Context:** A binary-inventory audit (`docs/audits/parallel_schedule_binary_inventory_2026-04-18.md` §4, referenced in `astraweave-ecs/src/lib.rs:828-831`) surfaced that `Schedule::add_system` silently dropped systems registered to unknown stage names — including `pre_simulation`, `sync`, and `post_simulation`, which were defined as constants in `SystemStage` but not registered by `App::new()`.
-- **Decision:** Extend `App::new()` to register all eight canonical stages. The `sync` stage is placed between `simulation` and `ai_planning` so that ECS→legacy-World propagation (`sys_sync_to_legacy`) runs after component mutations and before AI planners read the legacy World (`astraweave-ecs/src/lib.rs:778-781`).
+- **Decision:** Extend `App::new()` to register all eight canonical stages. The `sync` stage is placed between `simulation` and `ai_planning` so that ECS→legacy-World propagation (`sys_sync_to_legacy`) runs after component mutations and before AI planners read the legacy World (`astraweave-ecs/src/lib.rs:835-838`).
 - **Alternatives considered:** [Reasoning not recovered beyond the inline comment]
 - **Consequences:** Eight stages total; `Schedule::add_system` returns `Err(UnknownStage)` in every build profile when the stage name is not registered, and the system is not inserted (`astraweave-ecs/src/lib.rs:763-770`).
 
@@ -601,7 +601,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 **Update this doc when:**
 - A new module is added to any of the four crates, or an existing module's role changes
-- The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:783-792`) changes
+- The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:841-849`) changes
 - The `WorldSnapshot`, `CompanionState`, `PlayerState`, `EnemyState`, `Poi`, `PlanIntent`, or `ActionStep` schema changes — especially field names (LLM-prompt impact)
 - The dual `World`/`Entity` situation changes (e.g. legacy World retirement, EntityBridge replacement)
 - The `unsafe` surface in `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `system_param.rs`, `command_buffer.rs`, `component_meta.rs` changes
