@@ -1583,12 +1583,9 @@ impl PhysicsWorld {
         }
 
         // Apply impulses. Count only bodies that receive a finite impulse.
+        // Non-finite center, radius, force, and upward_bias already returned 0.
         let mut count = 0;
         for (handle, _body_pos, distance, to_body) in affected {
-            if !force.is_finite() || !upward_bias.is_finite() {
-                continue;
-            }
-
             let falloff_mult = falloff.calculate(distance, radius);
             let force_mag = force * falloff_mult;
 
@@ -3541,6 +3538,81 @@ mod tests {
             Vec3::ZERO,
             "skipped non-finite calls must not create motion"
         );
+    }
+
+    /// `distance > 0.001` is a strict threshold. A body at exactly 0.001
+    /// must take the `+Y` fallback; `>=` would normalize and push along `+X`.
+    #[test]
+    fn radial_impulse_distance_equal_to_threshold_uses_y_fallback() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(0.001, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.0);
+        assert_eq!(count, 1);
+        let vel = pw.get_velocity(id).expect("velocity");
+        assert!(
+            vel.y > 0.0,
+            "distance == 0.001 must use the +Y fallback, got {vel:?}"
+        );
+        assert_eq!(
+            vel.x, 0.0,
+            "distance == 0.001 must not take the radial +X path, got {vel:?}"
+        );
+        assert_body_state_finite(&pw, id, "distance == 0.001");
+    }
+
+    /// `distance < radius` is a strict cutoff. A body at exactly `radius`
+    /// must stay out; `<=` would collect it and count a zero impulse.
+    #[test]
+    fn radial_impulse_distance_equal_to_radius_is_excluded() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+        let vel_before = pw.get_velocity(id).expect("velocity");
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.0);
+        assert_eq!(count, 0, "distance == radius must not be affected");
+        assert_eq!(
+            pw.get_velocity(id).expect("velocity"),
+            vel_before,
+            "distance == radius must leave velocity unchanged"
+        );
+    }
+
+    /// Linear falloff at half radius is 0.5, so force 100 must scale to 50.
+    /// Replacing `force * falloff_mult` with `force + falloff_mult` yields 100.5.
+    #[test]
+    fn radial_impulse_scales_force_by_linear_falloff() {
+        let mut pw = PhysicsWorld::new(Vec3::ZERO);
+        let id = pw.add_dynamic_box(
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+            Layers::DEFAULT,
+        );
+
+        let count = pw.apply_radial_impulse(Vec3::ZERO, 10.0, 100.0, FalloffCurve::Linear, 0.0);
+        assert_eq!(count, 1);
+        let vel = pw.get_velocity(id).expect("velocity");
+        assert!(
+            (vel.x - 50.0).abs() < 1.0,
+            "half-radius linear falloff must scale force 100 to about 50, got {vel:?}"
+        );
+        assert!(
+            vel.x < 80.0,
+            "force + falloff would land near 100.5, got {vel:?}"
+        );
+        assert_eq!(vel.y, 0.0);
+        assert_body_state_finite(&pw, id, "linear falloff scale");
     }
 
     // --- raycast: hit position calculation ---
