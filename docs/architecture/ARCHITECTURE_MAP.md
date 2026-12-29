@@ -782,7 +782,7 @@ Frame Start
 
 | Crate | Primary Unsafe Locations | Purpose |
 |-------|------------------------|---------|
-| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, command_buffer.rs, component_meta.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
+| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, component_meta.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
 | `astraweave-math` | simd_vec.rs, simd_mat.rs, simd_quat.rs | SIMD intrinsics (`#[target_feature]`-gated; release fallthrough to glam scalar) |
 | `astraweave-core` | ecs_bridge.rs, ecs_events.rs | Entity mapping, event bridging |
 | `astraweave-sdk` | lib.rs (C ABI functions) | FFI boundary: null checks, buffer overflow protection, every entry `unsafe extern "C"` or `extern "C"` |
@@ -876,7 +876,7 @@ Frame Start
 | **Per-subsystem trace** | `docs/architecture/<system>.md` — see §0 trace index above |
 | **Trace toolkit prompts** | `docs/architecture/_meta/` (5 templates) |
 | AI orchestration | `astraweave-ai/src/{orchestrator,tool_sandbox,core_loop,ai_arbiter,llm_executor}.rs` |
-| WorldSnapshot definition | `astraweave-core/src/schema.rs:270` (`pub struct WorldSnapshot`) |
+| WorldSnapshot definition | `astraweave-core/src/schema.rs:316` (`pub struct WorldSnapshot`) |
 | ECS internals | `astraweave-ecs/src/{archetype,blob_vec,entity_allocator,events,parallel}.rs` |
 | Rendering pipeline (engine) | `astraweave-render/src/{renderer,frame_graph,graph,hdr_pipeline,clustered,shadow_csm}.rs` |
 | Engine renderer public API | `astraweave-render/src/lib.rs` (re-exports section) — but check `lib.rs:251-253` for explicit non-re-export of `material_library::Material` |
