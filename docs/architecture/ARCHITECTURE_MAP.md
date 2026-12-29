@@ -630,7 +630,7 @@ Forces / character input
     → pipeline.step() — Rapier-native integration + DefaultBroadPhase + narrowphase + solver + CCD
     → query_pipeline.update(&self.colliders) (AFTER Rapier step — "Week 2 Day 3 fix")
   → CollisionEvent / ContactForceEvent → crossbeam channels (UNBOUNDED — drain every tick)
-  → CharacterController resolution via control_character(id, desired_move, dt) [character_controller.rs]
+  → CharacterController resolution via control_character(id, desired_move, dt) [lib.rs]
   → Subsystems (independent, mostly not wired into step): Ragdoll, Vehicle, Cloth, Destruction, Fluids
 ```
 
@@ -782,7 +782,7 @@ Frame Start
 
 | Crate | Primary Unsafe Locations | Purpose |
 |-------|------------------------|---------|
-| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs, command_buffer.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
+| `astraweave-ecs` | blob_vec.rs, archetype.rs, entity_allocator.rs, sparse_set.rs, system_param.rs | Type-erased component storage, raw memory alloc/dealloc, pointer arithmetic, drop function pointers |
 | `astraweave-math` | simd_vec.rs, simd_mat.rs, simd_quat.rs | SIMD intrinsics (`#[target_feature]`-gated; release fallthrough to glam scalar) |
 | `astraweave-core` | ecs_bridge.rs, ecs_events.rs | Entity mapping, event bridging |
 | `astraweave-sdk` | lib.rs (C ABI functions) | FFI boundary: null checks, buffer overflow protection, every entry `unsafe extern "C"` or `extern "C"` |
@@ -880,10 +880,10 @@ Frame Start
 | ECS internals | `astraweave-ecs/src/{archetype,blob_vec,entity_allocator,events}.rs` |
 | Rendering pipeline (engine) | `astraweave-render/src/{renderer,frame_graph,graph,hdr_pipeline,clustered,shadow_csm}.rs` |
 | Engine renderer public API | `astraweave-render/src/lib.rs` (re-exports section) — but check `lib.rs:251-253` for explicit non-re-export of `material_library::Material` |
-| Physics engine | `astraweave-physics/src/{lib (PhysicsWorld + CharacterController),character_controller,spatial_hash (DORMANT)}.rs` |
+| Physics engine | `astraweave-physics/src/{lib (PhysicsWorld + CharacterController),spatial_hash (DORMANT)}.rs` |
 | Combat system | `astraweave-gameplay/src/combat_physics.rs` |
 | SIMD math | `astraweave-math/src/{simd_vec,simd_mat,simd_quat,simd_movement}.rs` |
-| Terrain generation | `astraweave-terrain/src/{voxel_mesh,biome_pack,biome,scatter,blueprint_zone,climate,biome_lookup,biome_parameters,biome_param_blending,world_archetypes}.rs` |
+| Terrain generation | `astraweave-terrain/src/{meshing,biome_pack,biome,scatter,blueprint_zone,climate,biome_lookup,biome_parameters,biome_param_blending,world_archetypes}.rs` |
 | Terrain material system (canonical 32-layer) | `astraweave-render/src/{terrain_material,terrain_material_manager,material_library}.rs` + `astraweave-render/shaders/{pbr_terrain_vs,pbr_terrain}.wgsl` + `tools/aw_editor/src/viewport/{types,terrain_splat_builder}.rs` |
 | Animation runtime (canonical) | `astraweave-render/src/{animation,skinning_gpu}.rs` |
 | ECS animation components | `astraweave-scene/src/lib.rs:415-` (`CSkeleton`, `CAnimator`, `CJointMatrices`, `CParentBone`) |

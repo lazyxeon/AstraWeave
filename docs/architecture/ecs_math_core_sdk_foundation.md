@@ -8,8 +8,8 @@ domain: core
 lifecycle_status: active
 integration_status: wired
 owns: [astraweave-alloc, astraweave-core, astraweave-ecs, astraweave-math, astraweave-sdk]
-doc_version: "1.23"
-last_verified_commit: da301b3e5c29106461116a997822fb80def69680
+doc_version: "1.24"
+last_verified_commit: 698cc5c23bf1e29c598311649d6102f7bd2081dc
 ---
 
 # Architecture Trace: ECS Substrate + Math / Core / SDK Primitives
@@ -20,12 +20,14 @@ last_verified_commit: da301b3e5c29106461116a997822fb80def69680
 |---|---|
 | **System name** | ECS substrate + Math / Core / SDK primitives (foundation layer) |
 | **Primary crates** | `astraweave-ecs`, `astraweave-math`, `astraweave-core`, `astraweave-sdk` |
-| **Document version** | 1.23 |
-| **Last verified against commit** | `da301b3e5c29106461116a997822fb80def69680` |
-| **Last verified date** | 2026-12-24 |
+| **Document version** | 1.24 |
+| **Last verified against commit** | `698cc5c23bf1e29c598311649d6102f7bd2081dc` |
+| **Last verified date** | 2026-12-29 |
 | **Status** | Active foundation. `astraweave-ecs` and `astraweave-math` are canonical; `astraweave-core` contains a canonical schema **plus** a transitional legacy `World` that bridges to ECS; `astraweave-sdk` is a stable C ABI surface with a single in-tree consumer (`examples/sdk_c_harness`) and an otherwise out-of-tree audience. |
 | **Owner notes** | This trace covers four related-but-distinct foundation crates as one document, per Andrew's request. Note: the doc is a foundation **layer**, not a single tightly-coupled system. Per-crate roles are kept distinct throughout. Deep investigation pass 2026-05-10 resolved the `lib_new.rs` status, corrected the SDK-consumer claim (one in-tree example exists), added the loom-tests + `simd`-feature-no-op findings, and refined Invariant 8 against the actual JSON-serializer code paths.<br><br>**R-series M1 trace-honesty (2026-06-30) — per-crate verified verdicts (the group `active/wired` front-matter syncs to the primary crate `astraweave-core` only):** `astraweave-core`, `astraweave-ecs`, `astraweave-sdk` are **VERIFIED-PRODUCTION** (`sdk` via the R3 island-by-design FFI boundary carve-out). **`astraweave-math` is a production dependency** of `astraweave-destruction`, `astraweave-combat`, and `aravath_runtime`, and `examples/physics_demo3d` imports `Fixed64`. `astraweave-core` declares it as a dev-dependency for `tests/replay_hash.rs`. `examples/profiling_demo` declares it and does not import it. `astraweave-alloc` is **WIRED-BUT-UNTESTED** (0 tests). |
 
+> **Revision notice — 2026-12-29 (v1.24).** Rechecked against `698cc5c2`. `astraweave-ecs/src/command_buffer.rs` has no `unsafe` code; the only mention is a comment at line 151. The unsafe-surface lists drop that file and keep `component_meta.rs`.
+>
 > **Revision notice — 2026-12-24 (v1.23).** Rechecked against `da301b3e`. Render production dependencies include `glam` and `astraweave-core`; `astraweave-ecs` is a render dev-dependency. Invariant 6 cites `each_mut` at `astraweave-ecs/src/lib.rs:528` and the stamp at `545`. The SDK cold-path note cites `serde_json::to_writer` at `lib.rs:192` and `230`.
 >
 > **Revision notice — 2026-12-24 (v1.22).** Rechecked against `547abacb`. Section 7 says production `World` creates Box archetypes and does not create BlobVec archetypes. SDK cites name `aw_world_tick` at `astraweave-sdk/src/lib.rs:178-243` and the reusable buffers at `141-143`. Gameplay, physics, render, and the editor depend on `glam`, not `astraweave-math`. The editor row lists `astraweave-core::World` and does not list `WorldSnapshot` or ECS `Entity`.
@@ -595,6 +597,7 @@ There are several distinct flows through this layer. The first is the canonical 
 
 | Version | Date | Change |
 |---|---|---|
+| 1.24 | 2026-12-29 | Unsafe-surface lists drop `command_buffer.rs`. That file has no `unsafe` code. Stamp names parent `698cc5c2`. |
 | 1.23 | 2026-12-24 | Render row names `glam` and the production `astraweave-core` dependency; `astraweave-ecs` is a render dev-dependency. Invariant 6 cites `each_mut` at `528` and `545`. SDK `to_writer` cites are `192` and `230`. Stamp names parent `da301b3e`. |
 | 1.22 | 2026-12-24 | Section 7 records that production `World` creates Box archetypes and does not create BlobVec archetypes. SDK cites name `178-243` and `141-143`. Gameplay, physics, render, and the editor consume `glam`, not `astraweave-math`. The editor row drops `WorldSnapshot` and ECS `Entity`. Stamp names parent `547abacb`. |
 | 1.21 | 2026-12-24 | Rechecked `lib_new.rs` (16 lines), `World` Box storage, core test count, math consumers, and `ARCHITECTURE_MAP.md` line cites. Stamp names parent `bf0bd882`. |
@@ -620,7 +623,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - The canonical eight-stage list in `App::new()` (`astraweave-ecs/src/lib.rs:841-849`) changes
 - The `WorldSnapshot`, `CompanionState`, `PlayerState`, `EnemyState`, `Poi`, `PlanIntent`, or `ActionStep` schema changes — especially field names (LLM-prompt impact)
 - The dual `World`/`Entity` situation changes (e.g. legacy World retirement, EntityBridge replacement)
-- The `unsafe` surface in `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `system_param.rs`, `command_buffer.rs`, `component_meta.rs` changes
+- The `unsafe` surface in `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `system_param.rs`, `component_meta.rs` changes
 - New Kani proofs or Miri test gates are added or removed
 - The SDK C ABI gains or loses entry points
 - A decision in Section 7 is superseded
@@ -655,7 +658,7 @@ There are several distinct flows through this layer. The first is the canonical 
 - `astraweave-math/src/simd_*.rs` — SIMD primitives
 
 **Files you should NOT touch without strong reason:**
-- `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `command_buffer.rs`, `system_param.rs`, `component_meta.rs` — `unsafe` surface, Kani- and Miri-verified. Any change must round-trip through both before merge.
+- `astraweave-ecs/src/blob_vec.rs`, `archetype.rs`, `entity_allocator.rs`, `sparse_set.rs`, `system_param.rs`, `component_meta.rs` — `unsafe` surface, Kani- and Miri-verified. Any change must round-trip through both before merge.
 - `astraweave-math/src/simd_vec.rs`, `simd_mat.rs`, `simd_quat.rs` — `unsafe` SIMD intrinsics with `#[target_feature]` gating. Touching these requires re-running Miri and Kani.
 - `astraweave-sdk/src/lib.rs` — FFI boundary. Any change risks breaking out-of-tree embedders.
 - `astraweave-core/src/world.rs`, `ecs_adapter.rs`, `ecs_components.rs` — transitional bridge; changes here ripple through every consumer of the legacy World.
