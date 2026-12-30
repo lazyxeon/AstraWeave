@@ -3544,7 +3544,190 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
         if _ci_span_inside((start, end), allowed):
             continue
         violations.append(name)
+    violations.extend(_ci_expanded_name_violations(script, watched))
     return violations
+
+
+def _ci_expanded_name_violations(script: str, names: set[str]) -> list[str]:
+    """Watched names produced by brace expansion or ANSI-C quoting."""
+    found: list[str] = []
+    for expanded in _ci_brace_expansions(script):
+        for name in names:
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", expanded):
+                found.append(name)
+    for decoded in _ci_ansi_c_strings(script):
+        for name in names:
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", decoded):
+                found.append(name)
+    return found
+
+
+def _ci_unquoted_mask(script: str) -> list[bool]:
+    """True at each index that is outside quotes."""
+    mask = [True] * len(script)
+    index = 0
+    state = "bare"
+    while index < len(script):
+        ch = script[index]
+        if state == "single":
+            mask[index] = False
+            if ch == "'":
+                state = "bare"
+            index += 1
+            continue
+        if state == "double":
+            mask[index] = False
+            if ch == "\\" and index + 1 < len(script):
+                mask[index + 1] = False
+                index += 2
+                continue
+            if ch == '"':
+                state = "bare"
+            index += 1
+            continue
+        if ch == "'":
+            state = "single"
+            mask[index] = False
+            index += 1
+            continue
+        if ch == '"':
+            state = "double"
+            mask[index] = False
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < len(script):
+            index += 2
+            continue
+        index += 1
+    return mask
+
+
+def _ci_brace_expansions(script: str) -> list[str]:
+    """Expand unquoted `{a,b}` and `{n..m}` groups. `${` is parameter expansion."""
+    mask = _ci_unquoted_mask(script)
+    variants = [script]
+    changed = True
+    while changed and len(variants) <= 32:
+        changed = False
+        next_variants: list[str] = []
+        for text in variants:
+            piece = _ci_expand_one_brace(text, mask if text == script else _ci_unquoted_mask(text))
+            if piece is None:
+                next_variants.append(text)
+                continue
+            changed = True
+            next_variants.extend(piece)
+            if len(next_variants) > 32:
+                return next_variants[:32]
+        variants = next_variants
+    return variants if variants != [script] else []
+
+
+def _ci_expand_one_brace(text: str, mask: list[bool]) -> list[str] | None:
+    index = 0
+    while index < len(text):
+        if not mask[index] or text[index] != "{":
+            index += 1
+            continue
+        if index > 0 and text[index - 1] == "$":
+            index += 1
+            continue
+        end = text.find("}", index + 1)
+        if end < 0:
+            return None
+        body = text[index + 1 : end]
+        options: list[str] | None = None
+        if "," in body and "{" not in body:
+            options = body.split(",")
+        elif ".." in body and "{" not in body:
+            start, _sep, stop = body.partition("..")
+            if start.isdigit() and stop.isdigit():
+                lo, hi = int(start), int(stop)
+                if abs(hi - lo) <= 32:
+                    step = 1 if hi >= lo else -1
+                    options = [str(n) for n in range(lo, hi + step, step)]
+        if not options:
+            index += 1
+            continue
+        return [text[:index] + option + text[end + 1 :] for option in options]
+    return None
+
+
+def _ci_ansi_c_strings(script: str) -> list[str]:
+    """Decode `$'...'` strings. The decoded text is scanned for watched names."""
+    found: list[str] = []
+    index = 0
+    state = "bare"
+    while index < len(script):
+        ch = script[index]
+        if state == "single":
+            if ch == "'":
+                state = "bare"
+            index += 1
+            continue
+        if state == "double":
+            if ch == "\\" and index + 1 < len(script):
+                index += 2
+                continue
+            if ch == '"':
+                state = "bare"
+            index += 1
+            continue
+        if ch == "$" and index + 1 < len(script) and script[index + 1] == "'":
+            end = index + 2
+            raw: list[str] = []
+            while end < len(script) and script[end] != "'":
+                raw.append(script[end])
+                end += 1
+            found.append(_ci_decode_ansi_c("".join(raw)))
+            index = end + 1 if end < len(script) else end
+            continue
+        if ch == "'":
+            state = "single"
+            index += 1
+            continue
+        if ch == '"':
+            state = "double"
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < len(script):
+            index += 2
+            continue
+        index += 1
+    return found
+
+
+def _ci_decode_ansi_c(body: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        if body[index] != "\\" or index + 1 >= len(body):
+            out.append(body[index])
+            index += 1
+            continue
+        nxt = body[index + 1]
+        simple = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"', "a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "v": "\v"}
+        if nxt in simple:
+            out.append(simple[nxt])
+            index += 2
+            continue
+        if nxt == "x":
+            hexdigits = body[index + 2 : index + 4]
+            if hexdigits and all(ch in "0123456789abcdefABCDEF" for ch in hexdigits):
+                out.append(chr(int(hexdigits, 16)))
+                index += 2 + len(hexdigits)
+                continue
+        if nxt in "01234567":
+            octdigits = body[index + 1 : index + 4]
+            cut = 0
+            while cut < len(octdigits) and octdigits[cut] in "01234567":
+                cut += 1
+            out.append(chr(int(octdigits[:cut], 8)))
+            index += 1 + cut
+            continue
+        out.append(nxt)
+        index += 2
+    return "".join(out)
 
 
 
@@ -3831,7 +4014,13 @@ def _ci_skip_wrapper_options(words: list[str], index: int, wrapper: str) -> int 
         word = words[index]
         if word == "--":
             return index + 1
-        if word == "-" or not word.startswith("-"):
+        if word == "-":
+            # GNU env treats `-` as --ignore-environment. Other wrappers do not.
+            if wrapper == "env":
+                index += 1
+                continue
+            return index
+        if not word.startswith("-"):
             return index
         if wrapper == "env":
             split = _ci_env_split_option(word)
@@ -3946,14 +4135,37 @@ def _ci_skip_redirect(words: list[str], index: int) -> int | None:
     return index + 1
 
 
+def _ci_shell_command_flags(words: list[str]) -> set[str]:
+    """`-c` or `-s` anywhere in a shell's arguments.
+
+    A preceding `+` flag, long option, or long-option argument does not hide
+    a later `-c`, `--command`, `-s`, or a short flag cluster that contains
+    `c` or `s`.
+    """
+    flags: set[str] = set()
+    for word in words:
+        if word == "--command" or word.startswith("--command="):
+            flags.add("c")
+            continue
+        if word.startswith("-") and not word.startswith("--") and len(word) > 1:
+            if "c" in word[1:]:
+                flags.add("c")
+            if "s" in word[1:]:
+                flags.add("s")
+    return flags
+
+
 def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
     """Flags among {c, s}, and the script operand when one is present.
 
-    `-o` and `-O`, including a combined short flag that contains either,
-    consume the option name. Redirections and their targets are skipped.
-    `<<<` and other redirections are not a script operand.
+    Flags are collected from every argument. `-o` and `-O`, including a
+    combined short flag that contains either, consume the option name.
+    A `+` flag is an option, not a script operand. A long option consumes
+    the following word when that word is not itself an option. Redirections
+    and their targets are skipped. `<<<` and other redirections are not a
+    script operand.
     """
-    flags: set[str] = set()
+    flags = _ci_shell_command_flags(words)
     index = 0
     while index < len(words):
         skipped = _ci_skip_redirect(words, index)
@@ -3964,23 +4176,21 @@ def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
         if word == "--":
             index += 1
             break
-        if word in ("-c", "--command"):
-            flags.add("c")
-            index += 1
-            continue
-        if word == "-s":
-            flags.add("s")
+        if word.startswith("+") and word != "+":
             index += 1
             continue
         if word.startswith("--"):
             index += 1
+            if (
+                index < len(words)
+                and not words[index].startswith("-")
+                and not words[index].startswith("+")
+                and _ci_skip_redirect(words, index) is None
+            ):
+                index += 1
             continue
         if word.startswith("-") and word != "-":
             body = word[1:]
-            if "c" in body:
-                flags.add("c")
-            if "s" in body:
-                flags.add("s")
             option_at = max(body.rfind("o"), body.rfind("O"))
             index += 1
             if option_at >= 0 and body[option_at + 1 :] == "":
@@ -3999,7 +4209,7 @@ def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
     operand = None
     if index < len(words):
         word = words[index]
-        if not word.startswith("<"):
+        if not word.startswith("<") and not word.startswith("+"):
             operand = word
     return flags, operand
 
@@ -4018,9 +4228,9 @@ def ci_reparse_bans(script: str) -> list[str]:
       including `"$SHELL"` and `b\\ash`
     - `eval`
     - `bash`, `sh`, `dash`, or `zsh` with `-c`, `--command`, or a combined
-      short flag that contains `c`, including when `-o` or `-O` and its
-      argument precede the flag
-    - those shells with `-s`
+      short flag that contains `c` anywhere in that shell's arguments,
+      including after a `+` flag, a long option, or a long-option argument
+    - those shells with `-s` anywhere in the arguments
     - those shells with no script operand when the segment follows `|` or
       `|&`, including across a newline or `(`, or the segment contains `<<<`
       (`env | bash`, `bash <<< text`). Redirections are not a script operand.

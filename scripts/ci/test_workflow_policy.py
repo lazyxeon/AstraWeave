@@ -186,6 +186,33 @@ class CiYmlGuardGapTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             assert_ci_action_pins(mutant)
 
+    def test_bash_rcfile_before_command(self) -> None:
+        self._assert_run_rejected("bash --rcfile /dev/null -c true")
+
+    def test_bash_init_file_before_command(self) -> None:
+        self._assert_run_rejected("bash --init-file /dev/null -c true")
+
+    def test_bash_plus_flag_before_command(self) -> None:
+        self._assert_run_rejected("bash +x -c true")
+
+    def test_sh_plus_flag_before_command(self) -> None:
+        self._assert_run_rejected("sh +x -c true")
+
+    def test_dash_plus_flag_before_command(self) -> None:
+        self._assert_run_rejected("dash +x -c true")
+
+    def test_zsh_plus_flag_before_command(self) -> None:
+        self._assert_run_rejected("zsh +x -c true")
+
+    def test_env_dash_is_a_wrapper_option(self) -> None:
+        self._assert_run_rejected("env - bash -c true")
+
+    def test_brace_expansion_watched_name(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA{M,}E")
+
+    def test_ansi_c_watched_name(self) -> None:
+        self._assert_run_rejected("printenv $'EVENT_NA\\x4dE'")
+
     def test_mixed_case_later_checkout_clears_flag(self) -> None:
         mutant = self._later_checkout(
             "",
