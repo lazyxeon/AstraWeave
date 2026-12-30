@@ -3319,10 +3319,13 @@ def _ci_executed_texts(doc: dict) -> list[tuple[str, str]]:
 
 
 def ci_run_expression_hits(text: str) -> list[str]:
-    """Expressions in run, shell, defaults.run.shell, and with.script."""
+    """Expressions in run, shell, defaults.run.shell, and with.script.
+
+    The original text and the unconditionally joined text are both checked.
+    """
     hits: list[str] = []
     for where, body in _ci_executed_texts(_ci_load(text)):
-        if "${{" in _ci_join_continuations(body):
+        if "${{" in body or "${{" in _ci_join_continuations(body):
             hits.append(where)
     return hits
 
@@ -3437,27 +3440,19 @@ def _ci_span_inside(span: tuple[int, int], regions: set[tuple[int, int]] | list[
 
 
 def _ci_join_continuations(script: str) -> str:
-    """Join bash backslash-newline continuations before a guarded scan.
+    """Join every backslash-newline and backslash-CRLF, ignoring quote state.
 
-    Outside single quotes, a backslash immediately before LF or CRLF is
-    removed with that line ending. The next line is kept, including its
-    leading spaces. Repeated continuations join in the same pass. A
-    backslash that escapes the next character, including an escaped
-    backslash before a newline, is not a continuation. Inside single
-    quotes the pair stays.
+    A backslash immediately before LF or CRLF is removed with that line
+    ending. The next line is kept, including its leading spaces. Repeated
+    continuations join in the same pass. Quote state, comments, and an
+    escaped backslash do not disable the join. The scans also run on the
+    original text, so a join that hides a later command still fails.
     """
     out: list[str] = []
     index = 0
     length = len(script)
-    state = "bare"
     while index < length:
         ch = script[index]
-        if state == "single":
-            out.append(ch)
-            if ch == "'":
-                state = "bare"
-            index += 1
-            continue
         if ch == "\\" and index + 1 < length:
             nxt = script[index + 1]
             if nxt == "\n":
@@ -3466,20 +3461,39 @@ def _ci_join_continuations(script: str) -> str:
             if nxt == "\r" and index + 2 < length and script[index + 2] == "\n":
                 index += 3
                 continue
-            out.append(ch)
-            out.append(nxt)
-            index += 2
-            continue
-        if state == "bare":
-            if ch == "'":
-                state = "single"
-            elif ch == '"':
-                state = "double"
-        elif state == "double" and ch == '"':
-            state = "bare"
         out.append(ch)
         index += 1
     return "".join(out)
+
+
+def _ci_blank_hash_comments(script: str) -> str:
+    """Replace every `#` through the end of its line with spaces.
+
+    The blanking ignores quote state, so an apostrophe in a comment cannot
+    hide the following command. Newlines stay. The scans also run on the
+    unblanked text, so a `#` inside quotes cannot hide a banned form.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(script)
+    while index < length:
+        if script[index] == "#":
+            while index < length and script[index] not in "\r\n":
+                out.append(" ")
+                index += 1
+            continue
+        out.append(script[index])
+        index += 1
+    return "".join(out)
+
+
+def _ci_guard_views(script: str) -> list[str]:
+    """Original, joined, and comment-blanked views of one guarded script."""
+    views: list[str] = []
+    for text in (script, _ci_join_continuations(script)):
+        views.append(text)
+        views.append(_ci_blank_hash_comments(text))
+    return views
 
 
 def _ci_quote_remove(script: str) -> tuple[str, list[int]]:
@@ -3564,11 +3578,20 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     operand. The tested failing spellings include `printenv WATCHED`,
     `os.environ["WATCHED"]`, a name inside `${...}`, `$WATCHED`,
     `${WATCHED}`, and a bare name inside a quoted `echo` or `printf`
-    argument. There is no prose exception. Continuations are joined
-    before this scan. This is a regression guard against accidental
-    misuse, not a security boundary.
+    argument. There is no prose exception. The scan runs on the original
+    text, the unconditionally joined text, and each text with `#` comments
+    blanked. This is a regression guard against accidental misuse, not a
+    security boundary.
     """
-    script = _ci_join_continuations(script)
+    found: list[str] = []
+    for view in _ci_guard_views(script):
+        for name in _ci_watched_use_violations_one(view, names):
+            if name not in found:
+                found.append(name)
+    return found
+
+
+def _ci_watched_use_violations_one(script: str, names: set[str]) -> list[str]:
     watched = set(names)
     edges = _ci_assignment_edges(script)
     changed = True
@@ -3603,10 +3626,19 @@ def ci_guarded_form_bans(script: str) -> list[str]:
     brace forms that are not `${...}` parameter expansion and not a
     `{ ...; }` grouping word, including `EVENT_NA{M,}E`, `{1..3}`,
     `{1..5..2}`, `{a..c}`, `{a,{b,c}}`, and `{x,y}`. An unclosed `${` is
-    rejected. Continuations are joined before this scan. This is a
+    rejected. The scan runs on the original text, the unconditionally
+    joined text, and each text with `#` comments blanked. This is a
     regression guard against accidental misuse, not a security boundary.
     """
-    script = _ci_join_continuations(script)
+    hits: list[str] = []
+    for view in _ci_guard_views(script):
+        for hit in _ci_guarded_form_bans_one(view):
+            if hit not in hits:
+                hits.append(hit)
+    return hits
+
+
+def _ci_guarded_form_bans_one(script: str) -> list[str]:
     hits: list[str] = []
     if "$'" in script:
         hits.append("$'")
@@ -4183,12 +4215,21 @@ def ci_reparse_bans(script: str) -> list[str]:
     Quote removal joins `ba'sh'` into `bash` before the basename match.
     `<(...)` is a process substitution and is banned. `env -S`, `env -iS`,
     `env --split-string`, and `env --split=` re-parse the split string.
-    Continuations are joined before this scan. This check is a regression
+    The scan runs on the original text, the unconditionally joined text,
+    and each text with `#` comments blanked. This check is a regression
     guard against accidental misuse. It is not a security boundary: anyone
     who can edit `ci.yml` can edit the guard. Deliberate obfuscation beyond
     the tested forms is out of scope.
     """
-    script = _ci_join_continuations(script)
+    hits: list[str] = []
+    for view in _ci_guard_views(script):
+        for hit in _ci_reparse_bans_one(view):
+            if hit not in hits:
+                hits.append(hit)
+    return hits
+
+
+def _ci_reparse_bans_one(script: str) -> list[str]:
     hits: list[str] = []
     if "${!" in script:
         hits.append("${!")
@@ -4263,8 +4304,11 @@ def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
     This is a regression guard against accidental misuse. It is not a
     security boundary: anyone who can edit `ci.yml` can edit the guard.
     Deliberate obfuscation beyond the tested forms is out of scope.
-    Continuations are joined before the expression, re-parse, form-ban,
-    and watched-name scans.
+    Every backslash-newline is joined, independent of quote state. The
+    expression, re-parse, form-ban, and watched-name scans run on the
+    original text and on the joined text. Each of those texts is also
+    scanned with `#` comments blanked, so an apostrophe in a comment
+    cannot disable quote removal or command splitting.
     """
     hits = ci_run_expression_hits(text)
     if hits:
@@ -4318,11 +4362,13 @@ def assert_ci_crate_select_status(text: str) -> None:
     calls = 0
     matched = 0
     for where, body in _ci_run_scripts(doc):
-        body = _ci_join_continuations(body)
-        if "if bash scripts/ci/crate_is_selected.sh" in body:
-            raise AssertionError(
-                f"{where} treats every non-zero crate_is_selected status as not selected"
-            )
+        joined = _ci_join_continuations(body)
+        for view in (body, joined):
+            if "if bash scripts/ci/crate_is_selected.sh" in view:
+                raise AssertionError(
+                    f"{where} treats every non-zero crate_is_selected status as not selected"
+                )
+        body = joined
         found = len(re.findall(r"bash scripts/ci/crate_is_selected\.sh ", body))
         forms = len(_CI_CRATE_SELECT.findall(body))
         if found != forms:

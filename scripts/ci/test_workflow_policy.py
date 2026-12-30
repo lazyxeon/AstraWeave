@@ -5,7 +5,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
 from workflow_policy_cases import (
+    _ci_executed_texts,
     _ci_join_continuations,
+    _ci_load,
     assert_ci_action_pins,
     assert_ci_checkouts_drop_credentials,
     assert_ci_repo_scripts_follow_checkout,
@@ -277,8 +279,8 @@ class CiYmlGuardGapTest(unittest.TestCase):
 
     def test_join_continuations_crlf_and_escaped_backslash(self) -> None:
         self.assertEqual(_ci_join_continuations("EVENT_NA\\\r\nME"), "EVENT_NAME")
-        self.assertEqual(_ci_join_continuations("EVENT_NA\\\\\nME"), "EVENT_NA\\\\\nME")
-        self.assertEqual(_ci_join_continuations("printenv 'EVENT_NA\\\nME'"), "printenv 'EVENT_NA\\\nME'")
+        self.assertEqual(_ci_join_continuations("EVENT_NA\\\\\nME"), "EVENT_NA\\ME")
+        self.assertEqual(_ci_join_continuations("printenv 'EVENT_NA\\\nME'"), "printenv 'EVENT_NAME'")
         live = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         mutant = live.replace(
             _CLASSIFY_ANCHOR,
@@ -287,6 +289,48 @@ class CiYmlGuardGapTest(unittest.TestCase):
         )
         self.assertNotEqual(mutant, live)
         assert_ci_run_blocks_have_no_expressions(mutant)
+
+    def _assert_after_apostrophe_rejected(self, splice: str) -> None:
+        anchor = "            # branch's whole history.\n"
+        mutant = self.text.replace(anchor, anchor + splice, 1)
+        self.assertNotEqual(mutant, self.text)
+        self.assertEqual(mutant.count("${{"), self.text.count("${{"))
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(mutant)
+
+    def test_continuation_after_live_apostrophe_comment(self) -> None:
+        self._assert_after_apostrophe_rejected(
+            "          printenv EVENT_NA\\\n          ME\n"
+        )
+
+    def test_brace_continuation_after_live_apostrophe_comment(self) -> None:
+        self._assert_after_apostrophe_rejected(
+            "          printenv EVENT_NA{\\\n          M..M}E\n"
+        )
+
+    def test_reparse_after_live_apostrophe_comment(self) -> None:
+        self._assert_after_apostrophe_rejected("          bash -c true\n")
+
+    def test_inline_comment_quote_then_continuation(self) -> None:
+        self._assert_run_rejected(
+            "echo ok # don't\n          printenv EVENT_NA\\\n          ME"
+        )
+
+    def test_inline_comment_quote_then_reparse(self) -> None:
+        self._assert_run_rejected("echo ok # don't\n          bash -c true")
+
+    def test_comment_ending_in_backslash_keeps_next_command(self) -> None:
+        self._assert_run_rejected("# note \\\n          printenv EVENT_NAME")
+
+    def test_live_classify_continuation_is_joined(self) -> None:
+        body = ""
+        for where, text in _ci_executed_texts(_ci_load(self.text)):
+            if where == "changes step 2 run":
+                body = text
+        self.assertIn("python3 scripts/ci/affected_crates.py \\\n", body)
+        joined = _ci_join_continuations(body)
+        self.assertNotIn("\\\n", joined)
+        self.assertIn('python3 scripts/ci/affected_crates.py     --base "HEAD^1"', joined)
 
     def test_crlf_continuation_watched_name(self) -> None:
         self.assertEqual(
