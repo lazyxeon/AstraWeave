@@ -3322,7 +3322,7 @@ def ci_run_expression_hits(text: str) -> list[str]:
     """Expressions in run, shell, defaults.run.shell, and with.script."""
     hits: list[str] = []
     for where, body in _ci_executed_texts(_ci_load(text)):
-        if "${{" in body:
+        if "${{" in _ci_join_continuations(body):
             hits.append(where)
     return hits
 
@@ -3436,6 +3436,52 @@ def _ci_span_inside(span: tuple[int, int], regions: set[tuple[int, int]] | list[
     return any(region_start <= start and end <= region_end for region_start, region_end in regions)
 
 
+def _ci_join_continuations(script: str) -> str:
+    """Join bash backslash-newline continuations before a guarded scan.
+
+    Outside single quotes, a backslash immediately before LF or CRLF is
+    removed with that line ending. The next line is kept, including its
+    leading spaces. Repeated continuations join in the same pass. A
+    backslash that escapes the next character, including an escaped
+    backslash before a newline, is not a continuation. Inside single
+    quotes the pair stays.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(script)
+    state = "bare"
+    while index < length:
+        ch = script[index]
+        if state == "single":
+            out.append(ch)
+            if ch == "'":
+                state = "bare"
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < length:
+            nxt = script[index + 1]
+            if nxt == "\n":
+                index += 2
+                continue
+            if nxt == "\r" and index + 2 < length and script[index + 2] == "\n":
+                index += 3
+                continue
+            out.append(ch)
+            out.append(nxt)
+            index += 2
+            continue
+        if state == "bare":
+            if ch == "'":
+                state = "single"
+            elif ch == '"':
+                state = "double"
+        elif state == "double" and ch == '"':
+            state = "bare"
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
 def _ci_quote_remove(script: str) -> tuple[str, list[int]]:
     """Drop quotes and unquoted backslashes. `origin[i]` is the source index of plain[i].
 
@@ -3515,12 +3561,14 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
     name="$WATCHED" and name="${WATCHED}" are allowed, and the target becomes
     watched for the rest of this script. [ "$WATCHED" = ... ] and
     [ "$WATCHED" != ... ] are allowed when that expansion is the whole left
-    operand. Any other whole-word occurrence fails, including `printenv
-    WATCHED`, `os.environ["WATCHED"]`, and a name inside `${...}`. An
-    expansion written `$WATCHED` or `${WATCHED}` is that same rule.
-    A bare name fails wherever it occurs as a whole word, including inside
-    a quoted `echo` or `printf` argument. There is no prose exception.
+    operand. The tested failing spellings include `printenv WATCHED`,
+    `os.environ["WATCHED"]`, a name inside `${...}`, `$WATCHED`,
+    `${WATCHED}`, and a bare name inside a quoted `echo` or `printf`
+    argument. There is no prose exception. Continuations are joined
+    before this scan. This is a regression guard against accidental
+    misuse, not a security boundary.
     """
+    script = _ci_join_continuations(script)
     watched = set(names)
     edges = _ci_assignment_edges(script)
     changed = True
@@ -3550,11 +3598,15 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
 def ci_guarded_form_bans(script: str) -> list[str]:
     """Outright bans in a guarded script.
 
-    Any `$'...'` or `$"..."` is rejected, whatever it contains. Any unquoted
-    brace that is not `${...}` parameter expansion and not a `{ ...; }`
-    grouping word is rejected, including a comma list, a range, a stepped
-    range, and a nested expansion. An unclosed `${` is rejected.
+    The tested failing spellings are `$'...'` and `$"..."` forms, including
+    `$'EVENT_NA\\x4dE'`, `echo $'hello'`, and `echo $"hello"`, and unquoted
+    brace forms that are not `${...}` parameter expansion and not a
+    `{ ...; }` grouping word, including `EVENT_NA{M,}E`, `{1..3}`,
+    `{1..5..2}`, `{a..c}`, `{a,{b,c}}`, and `{x,y}`. An unclosed `${` is
+    rejected. Continuations are joined before this scan. This is a
+    regression guard against accidental misuse, not a security boundary.
     """
+    script = _ci_join_continuations(script)
     hits: list[str] = []
     if "$'" in script:
         hits.append("$'")
@@ -4110,9 +4162,9 @@ def ci_reparse_bans(script: str) -> list[str]:
     duration are skipped). An unknown wrapper option fails closed. The
     word's basename is what is matched.
 
-    Banned:
+    Tested failing spellings:
     - a command word that is not literal (`$`, backtick, or backslash),
-      including `"$SHELL"` and `b\\ash`
+      including `"$SHELL"` and `b\\ash`, and `ba\\` newline `sh -c true`
     - `eval`
     - `bash`, `sh`, `dash`, or `zsh` with `-c`, `--command`, or a combined
       short flag that contains `c` anywhere in that shell's arguments,
@@ -4131,7 +4183,12 @@ def ci_reparse_bans(script: str) -> list[str]:
     Quote removal joins `ba'sh'` into `bash` before the basename match.
     `<(...)` is a process substitution and is banned. `env -S`, `env -iS`,
     `env --split-string`, and `env --split=` re-parse the split string.
+    Continuations are joined before this scan. This check is a regression
+    guard against accidental misuse. It is not a security boundary: anyone
+    who can edit `ci.yml` can edit the guard. Deliberate obfuscation beyond
+    the tested forms is out of scope.
     """
+    script = _ci_join_continuations(script)
     hits: list[str] = []
     if "${!" in script:
         hits.append("${!")
@@ -4201,6 +4258,14 @@ def _ci_env_split_bans(script: str) -> list[str]:
 
 
 def assert_ci_run_blocks_have_no_expressions(text: str) -> None:
+    """Regression guard for ci.yml run, shell, and with.script text.
+
+    This is a regression guard against accidental misuse. It is not a
+    security boundary: anyone who can edit `ci.yml` can edit the guard.
+    Deliberate obfuscation beyond the tested forms is out of scope.
+    Continuations are joined before the expression, re-parse, form-ban,
+    and watched-name scans.
+    """
     hits = ci_run_expression_hits(text)
     if hits:
         raise AssertionError("ci.yml run: contains ${{ }}: " + "; ".join(hits))
@@ -4253,6 +4318,7 @@ def assert_ci_crate_select_status(text: str) -> None:
     calls = 0
     matched = 0
     for where, body in _ci_run_scripts(doc):
+        body = _ci_join_continuations(body)
         if "if bash scripts/ci/crate_is_selected.sh" in body:
             raise AssertionError(
                 f"{where} treats every non-zero crate_is_selected status as not selected"
