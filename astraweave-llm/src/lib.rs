@@ -3063,17 +3063,24 @@ mod tests {
     /// `fn next_read_wait` may be written in those files outside
     /// `#[cfg(test)] mod tests`. A plain `mod name;` opens `name.rs` or
     /// `name/mod.rs`. A child of an inline `mod name { ... }` is resolved in
-    /// `name/`. A file loaded through `#[path]` owns its directory: children
-    /// are resolved in the directory that contains that file. `#[path]`
-    /// written directly in a file is relative to that file's directory, not
-    /// to the child directory used for a plain `mod name;`. `#[path]` inside
-    /// an inline module is relative to that inline module's directory.
-    /// `#[path = "..."]` on an inline module sets that directory, and the
-    /// path is relative to the directory used for `#[path]` in the enclosing
-    /// file or inline module. `#[path = "..."]` on an out-of-line module
-    /// opens that file when the resolved path stays under `src`. A missing
-    /// file, an unparseable file, or a path that leaves `src` is an error.
-    /// `include!` is still not opened.
+    /// `name/`. The crate root and a `mod.rs` file own their directory. A
+    /// child module file named `lib.rs` or `main.rs` is an ordinary module
+    /// file: children are resolved in `lib/` or `main/`. A file loaded
+    /// through `#[path]` owns its directory: children are resolved in the
+    /// directory that contains that file. `#[path]` written directly in a
+    /// file is relative to that file's directory, not to the child directory
+    /// used for a plain `mod name;`. `#[path]` inside an inline module is
+    /// relative to that inline module's directory. `#[path = "..."]` on an
+    /// inline module sets that directory, and the path is relative to the
+    /// directory used for `#[path]` in the enclosing file or inline module.
+    /// `#[path = "..."]` on an out-of-line module opens that file when the
+    /// resolved path stays under `src`. The same file is scanned again when
+    /// it is loaded with a different child directory. A load with the same
+    /// file and the same child directory is skipped, so a cycle terminates.
+    /// Item gating uses each item's own attributes. The only module skip is
+    /// `#[cfg(test)] mod tests`, and that skip does not open the file. A
+    /// missing file, an unparseable file, or a path that leaves `src` is an
+    /// error. `include!` is still not opened.
     /// `pub` and `pub(crate)`
     /// count. A function in an impl, a trait, or an extern block counts.
     /// `r#ReadWait` and `r#next_read_wait` are those names: the ident is
@@ -4521,18 +4528,22 @@ mod tests {
             }
             write_gate_file(&path, text);
         }
-        assert_rustc_reads(&dir, rustc_file);
+        let decoy_names: Vec<&str> = decoys.iter().map(|(name, _)| *name).collect();
+        assert_rustc_reads(&dir, &[rustc_file], &decoy_names);
         let err = crate_gate_error(&dir, "struct ReadWait");
         assert!(err.contains("found 2"), "{label}: {err}");
         remove_gate_dir(&dir);
     }
 
-    fn assert_rustc_reads(dir: &std::path::Path, rustc_file: &str) {
+    fn assert_rustc_reads(dir: &std::path::Path, rustc_files: &[&str], decoys: &[&str]) {
         let out = dir.join("rustc-out");
         if let Err(err) = std::fs::create_dir_all(&out) {
             assert!(out.is_dir(), "rustc out: {err}");
         }
+        // Run from the fixture root with a relative input so dep-info names
+        // the path rustc opened relative to that root when it can.
         let status = std::process::Command::new("rustc")
+            .current_dir(dir)
             .args([
                 "--edition",
                 "2021",
@@ -4540,9 +4551,9 @@ mod tests {
                 "lib",
                 "--emit=dep-info",
                 "--out-dir",
+                "rustc-out",
+                "lib.rs",
             ])
-            .arg(&out)
-            .arg(dir.join("lib.rs"))
             .status();
         match status {
             Ok(status) => assert!(status.success(), "rustc failed for {}", dir.display()),
@@ -4555,10 +4566,23 @@ mod tests {
                 String::new()
             }
         };
-        assert!(
-            dep_info_names(&dep, rustc_file),
-            "rustc did not read {rustc_file}: {dep}"
-        );
+        let root = match dir.canonicalize() {
+            Ok(root) => root,
+            Err(_) => dir.to_path_buf(),
+        };
+        let root_text = root.to_string_lossy();
+        for rustc_file in rustc_files {
+            assert!(
+                dep_info_names(&dep, &root_text, rustc_file),
+                "rustc did not read {rustc_file}: {dep}"
+            );
+        }
+        for decoy in decoys {
+            assert!(
+                !dep_info_names(&dep, &root_text, decoy),
+                "rustc read decoy {decoy}: {dep}"
+            );
+        }
     }
 
     fn join_fixture_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -4575,27 +4599,245 @@ mod tests {
         text.replace('\\', "/")
     }
 
-    /// Dep-info paths are compared after `\` and `/` are the same separator.
-    /// The match is the whole path or a `/`-bounded suffix, so `xd/child.rs`
-    /// does not count as `d/child.rs`.
-    fn dep_info_names(dep: &str, rustc_file: &str) -> bool {
-        let want = normalize_separators(rustc_file);
-        let suffix = format!("/{want}");
-        normalize_separators(dep)
-            .split_whitespace()
-            .map(|token| token.trim_end_matches(':'))
-            .any(|token| token == want || token.ends_with(&suffix))
+    /// Dep-info paths are compared as the exact path relative to the fixture
+    /// root. `\` and `/` are the same separator. An absolute path, a `\\?\`
+    /// prefix, and a makefile-escaped space are reduced to that relative
+    /// path. `away/child.rs` does not count as `child.rs`, and
+    /// `outer/d/child.rs` does not count as `d/child.rs`.
+    fn dep_info_names(dep: &str, root: &str, rustc_file: &str) -> bool {
+        let want = fixture_relative_path(rustc_file, root);
+        dep_info_tokens(dep)
+            .into_iter()
+            .any(|token| fixture_relative_path(&token, root) == want)
     }
 
-    /// Windows dep-info uses `\`. The rustc path check treats that as `/`.
+    fn dep_info_tokens(dep: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut chars = dep.chars().peekable();
+        let has_target = dep.contains(':');
+        let mut started = !has_target;
+        while let Some(ch) = chars.next() {
+            if !started {
+                if ch == ':' {
+                    started = true;
+                    current.clear();
+                }
+                continue;
+            }
+            if ch == '\\' {
+                match chars.peek().copied() {
+                    // rustc dep-info escapes a space. Other backslashes are
+                    // Windows path separators, including the `\\?\` prefix.
+                    Some(' ') => {
+                        chars.next();
+                        current.push(' ');
+                    }
+                    Some('\n') | Some('\r') => {}
+                    _ => current.push('\\'),
+                }
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            current.push(ch);
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+        tokens
+    }
+
+    fn fixture_relative_path(token: &str, root: &str) -> String {
+        let mut path = normalize_separators(token);
+        path = path.trim_end_matches(':').to_string();
+        if let Some(rest) = path.strip_prefix("//?/") {
+            path = rest.to_string();
+        } else if let Some(rest) = path.strip_prefix("//./") {
+            path = rest.to_string();
+        }
+        if let Some(rest) = path.strip_prefix("./") {
+            path = rest.to_string();
+        }
+        let root = normalize_separators(root);
+        let root = root.trim_end_matches('/');
+        if !root.is_empty() {
+            let prefix = format!("{root}/");
+            if path == root {
+                return String::new();
+            }
+            if let Some(rest) = path.strip_prefix(&prefix) {
+                return rest.to_string();
+            }
+        }
+        path
+    }
+
+    /// Windows dep-info uses `\`. The rustc path check treats that as `/`
+    /// and matches the exact path relative to the fixture root.
     #[test]
     fn dep_info_path_check_accepts_windows_separators() {
         let windows = "lib.d: C:\\gate\\lib.rs C:\\gate\\outer.rs C:\\gate\\d\\child.rs\r\n";
-        assert!(dep_info_names(windows, "d/child.rs"));
-        assert!(!dep_info_names(windows, "outer/d/child.rs"));
+        assert!(dep_info_names(windows, "C:\\gate", "d/child.rs"));
+        assert!(!dep_info_names(windows, "C:\\gate", "outer/d/child.rs"));
+        assert!(!dep_info_names(
+            "lib.d: C:\\gate\\away\\child.rs\r\n",
+            "C:\\gate",
+            "child.rs"
+        ));
+        assert!(!dep_info_names(
+            "lib.d: away\\child.rs\r\n",
+            "C:\\gate",
+            "child.rs"
+        ));
+        assert!(!dep_info_names(
+            "lib.d: C:\\gate\\outer\\d\\child.rs\r\n",
+            "C:\\gate",
+            "d/child.rs"
+        ));
+        assert!(!dep_info_names(
+            "lib.d: outer\\d\\child.rs\r\n",
+            "C:\\gate",
+            "d/child.rs"
+        ));
+        assert!(dep_info_names(
+            "lib.d: \\\\?\\C:\\gate\\d\\child.rs\r\n",
+            "C:\\gate",
+            "d/child.rs"
+        ));
+        assert!(dep_info_names(
+            "lib.d: C:\\gate\\d\\child\\ file.rs\r\n",
+            "C:\\gate",
+            "d/child file.rs"
+        ));
         let unix = "lib.d: /gate/lib.rs /gate/outer.rs /gate/d/child.rs\n";
-        assert!(dep_info_names(unix, "d/child.rs"));
-        assert!(!dep_info_names("/gate/xd/child.rs", "d/child.rs"));
+        assert!(dep_info_names(unix, "/gate", "d/child.rs"));
+        assert!(!dep_info_names("/gate/xd/child.rs", "/gate", "d/child.rs"));
+        assert!(!dep_info_names("/gate/away/child.rs", "/gate", "child.rs"));
+        assert!(!dep_info_names("away/child.rs", "/gate", "child.rs"));
+        assert!(!dep_info_names(
+            "/gate/outer/d/child.rs",
+            "/gate",
+            "d/child.rs"
+        ));
+        assert!(!dep_info_names("outer/d/child.rs", "/gate", "d/child.rs"));
+        assert!(dep_info_names("d/child.rs", "/gate", "d/child.rs"));
+    }
+
+    /// A child module file named `lib.rs` resolves children in `lib/`.
+    /// rustc reads that file. An empty decoy at the old directory does not
+    /// hide the ungated struct.
+    #[test]
+    fn ollama_gate_treats_a_child_lib_rs_as_a_module_file() {
+        path_fixture_counts_the_rustc_file(
+            "inline-lib-child",
+            "mod outer {\nmod lib;\n}\n",
+            &[
+                ("outer/lib.rs", "mod child;\n"),
+                ("outer/lib/child.rs", "pub struct ReadWait {}\n"),
+            ],
+            &[("outer/child.rs", "")],
+            "outer/lib/child.rs",
+        );
+        path_fixture_counts_the_rustc_file(
+            "outline-lib-child",
+            "mod outer;\n",
+            &[
+                ("outer.rs", "mod lib;\n"),
+                ("outer/lib.rs", "mod child;\n"),
+                ("outer/lib/child.rs", "pub struct ReadWait {}\n"),
+            ],
+            &[("outer/child.rs", "")],
+            "outer/lib/child.rs",
+        );
+    }
+
+    /// A child module file named `main.rs` resolves children in `main/`.
+    #[test]
+    fn ollama_gate_treats_a_child_main_rs_as_a_module_file() {
+        path_fixture_counts_the_rustc_file(
+            "main-child",
+            "mod outer;\n",
+            &[
+                ("outer.rs", "mod main;\n"),
+                ("outer/main.rs", "mod child;\n"),
+                ("outer/main/child.rs", "pub struct ReadWait {}\n"),
+            ],
+            &[("outer/child.rs", "")],
+            "outer/main/child.rs",
+        );
+    }
+
+    /// The same file loaded with a different child directory is scanned
+    /// again. rustc reads both child files in either load order.
+    #[test]
+    fn ollama_gate_rescans_a_file_loaded_with_another_child_directory() {
+        second_load_counts_the_other_child(
+            "second-load-mod-then-path",
+            "mod a;\n#[path = \"a.rs\"]\nmod b;\n",
+            "c.rs",
+        );
+        second_load_counts_the_other_child(
+            "second-load-path-then-mod",
+            "#[path = \"a.rs\"]\nmod b;\nmod a;\n",
+            "a/c.rs",
+        );
+    }
+
+    fn second_load_counts_the_other_child(label: &str, lib_tail: &str, ungated: &str) {
+        let dir = gate_temp_dir(label);
+        write_gate_file(
+            &dir.join("lib.rs"),
+            &format!(
+                "#[cfg(feature = \"ollama\")]\nstruct ReadWait {{}}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {{}}\n{lib_tail}"
+            ),
+        );
+        write_gate_file(&dir.join("a.rs"), "mod c;\n");
+        if let Err(err) = std::fs::create_dir_all(dir.join("a")) {
+            assert!(dir.join("a").is_dir(), "a dir: {err}");
+        }
+        let gated_child = if ungated == "c.rs" { "a/c.rs" } else { "c.rs" };
+        write_gate_file(
+            &join_fixture_path(&dir, ungated),
+            "pub struct ReadWait {}\n",
+        );
+        write_gate_file(
+            &join_fixture_path(&dir, gated_child),
+            "pub struct Other {}\n",
+        );
+        assert_rustc_reads(&dir, &["a/c.rs", "c.rs"], &[]);
+        let err = crate_gate_error(&dir, "struct ReadWait");
+        assert!(err.contains("found 2"), "{label}: {err}");
+        remove_gate_dir(&dir);
+    }
+
+    /// A module cycle returns. The same file and child directory are not
+    /// scanned again.
+    #[test]
+    fn ollama_gate_module_cycle_terminates() {
+        let same = gate_temp_dir("cycle-same-dir");
+        write_gate_file(
+            &same.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\n#[path = \"a.rs\"]\nmod a;\n",
+        );
+        write_gate_file(&same.join("a.rs"), "#[path = \"a.rs\"]\nmod again;\n");
+        let same_scan = scan_crate_at(&same);
+        assert!(same_scan.is_ok(), "same-directory cycle did not return");
+        remove_gate_dir(&same);
+
+        let mixed = gate_temp_dir("cycle-mixed-dir");
+        write_gate_file(
+            &mixed.join("lib.rs"),
+            "#[cfg(feature = \"ollama\")]\nstruct ReadWait {}\n#[cfg(feature = \"ollama\")]\nfn next_read_wait() {}\nmod a;\n",
+        );
+        write_gate_file(&mixed.join("a.rs"), "#[path = \"a.rs\"]\nmod again;\n");
+        let mixed_scan = scan_crate_at(&mixed);
+        assert!(mixed_scan.is_ok(), "mixed-directory cycle did not return");
+        remove_gate_dir(&mixed);
     }
 
     /// A response banner formed only by the join is counted even when another
@@ -4708,7 +4950,7 @@ mod tests {
         module_dir: Option<std::path::PathBuf>,
         path_dir: Option<std::path::PathBuf>,
         src_root: Option<std::path::PathBuf>,
-        seen: Vec<std::path::PathBuf>,
+        seen: Vec<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>,
         follow_modules: bool,
     }
 
@@ -4859,10 +5101,19 @@ mod tests {
                 self.fail_closed("out-of-line module path leaves src");
                 return;
             }
-            if self.seen.iter().any(|seen| seen == &canon) {
+            let (child_dir, child_path_dir) = child_module_dirs(&canon, path_value.is_some());
+            // Same file, same child directories: already scanned. A second
+            // load with a different child directory is scanned again. Item
+            // gating uses each item's own attributes, and the test-module
+            // skip does not open the file, so those directories are the
+            // context that changes what this load resolves.
+            if self.seen.iter().any(|(file, dir, path_dir)| {
+                file == &canon && dir == &child_dir && path_dir == &child_path_dir
+            }) {
                 return;
             }
-            self.seen.push(canon.clone());
+            self.seen
+                .push((canon.clone(), child_dir.clone(), child_path_dir.clone()));
             let src = match std::fs::read_to_string(&canon) {
                 Ok(src) => src,
                 Err(err) => {
@@ -4877,7 +5128,6 @@ mod tests {
                     return;
                 }
             };
-            let (child_dir, child_path_dir) = child_module_dirs(&canon, path_value.is_some());
             let previous_dir = self.module_dir.replace(child_dir);
             let previous_path = self.path_dir.replace(child_path_dir);
             self.visit_file(&parsed);
@@ -5465,8 +5715,11 @@ mod tests {
     }
 
     /// Returns the directory for a plain `mod name;` and the directory for
-    /// `#[path]`. A `#[path]` file owns its directory. `#[path]` written
-    /// directly in a file is relative to that file's directory.
+    /// `#[path]`. A `#[path]` file and a `mod.rs` file own their directory.
+    /// The crate root is scanned with that directory set directly. A child
+    /// file named `lib.rs` or `main.rs` is an ordinary module file.
+    /// `#[path]` written directly in a file is relative to that file's
+    /// directory.
     fn child_module_dirs(
         file: &std::path::Path,
         loaded_via_path: bool,
@@ -5476,7 +5729,7 @@ mod tests {
             None => file.to_path_buf(),
         };
         let name = file.file_name().and_then(|name| name.to_str());
-        let owns = loaded_via_path || name == Some("lib.rs") || name == Some("mod.rs");
+        let owns = loaded_via_path || name == Some("mod.rs");
         let module_dir = if owns {
             parent.clone()
         } else {
@@ -5781,9 +6034,10 @@ mod tests {
         scan.module_dir = Some(root.to_path_buf());
         scan.path_dir = Some(root.to_path_buf());
         scan.src_root = Some(root.to_path_buf());
+        let root_buf = root.to_path_buf();
         match lib.canonicalize() {
-            Ok(canon) => scan.seen.push(canon),
-            Err(_) => scan.seen.push(lib),
+            Ok(canon) => scan.seen.push((canon, root_buf.clone(), root_buf)),
+            Err(_) => scan.seen.push((lib, root_buf.clone(), root_buf)),
         }
         scan.visit_file(&file);
         reject_unbound_metavar(&mut scan);

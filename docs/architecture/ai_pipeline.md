@@ -435,7 +435,7 @@ This section enumerates the load-bearing files. Per-file enumeration of all 112 
 | `astraweave-llm/src/scheduler.rs` | Request scheduler | Active | |
 | `astraweave-llm/src/batch_executor.rs` | `BatchInferenceExecutor`, `AgentId` | Active | Multi-agent batched inference |
 | `astraweave-llm/src/rate_limiter.rs` | `RateLimiter`, `RateLimiterConfig`, `RateLimitContext`, `RequestPriority` | Active | |
-| `astraweave-llm/src/circuit_breaker.rs` | `CircuitBreakerManager`, `CircuitBreakerConfig` + `circuit_breaker_execute` | Active | The gate unit test parses `lib.rs` and each out-of-line module under `astraweave-llm/src`. An out-of-line `mod` written in macro tokens is an error. |
+| `astraweave-llm/src/circuit_breaker.rs` | `CircuitBreakerManager`, `CircuitBreakerConfig` + `circuit_breaker_execute` | Active | The gate unit test parses `lib.rs` and each out-of-line module under `astraweave-llm/src`. An out-of-line `mod` written in macro tokens is an error. A child file named `lib.rs` is an ordinary module file. The same file is scanned again when its child directory differs. |
 | `astraweave-llm/src/backpressure.rs` | `BackpressureManager`, `BackpressureConfig`, `Priority`, `RequestMetadata` | Active | |
 | `astraweave-llm/src/ab_testing.rs` | `ABTestFramework`, `ABTestConfig` | Active | Experiment routing |
 | `astraweave-llm/src/retry.rs` | Retry policies | Active | |
