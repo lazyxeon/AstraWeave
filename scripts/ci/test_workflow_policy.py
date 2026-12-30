@@ -97,6 +97,9 @@ class CiYmlGuardGapTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             assert_ci_run_blocks_have_no_expressions(self._run_mutant(splice))
 
+    def _assert_run_allowed(self, splice: str) -> None:
+        assert_ci_run_blocks_have_no_expressions(self._run_mutant(splice))
+
     def _later_checkout(self, path_line: str, uses: str = _CHECKOUT_PIN) -> str:
         self.assertEqual(self.text.count(_ARCHIVE_CHECKOUT), 1)
         inserted = (
@@ -340,6 +343,24 @@ class CiYmlGuardGapTest(unittest.TestCase):
 
     def test_shell_long_command_flag(self) -> None:
         self._assert_run_rejected("bash --command true")
+
+    def test_coproc_bash_command(self) -> None:
+        self._assert_run_rejected("coproc bash -c true")
+
+    def test_coproc_named_brace_bash_command(self) -> None:
+        self._assert_run_rejected("coproc FOO { bash -c true; }")
+
+    def test_coproc_allowed_command(self) -> None:
+        self._assert_run_allowed("coproc echo ok")
+
+    def test_time_p_bash_command(self) -> None:
+        self._assert_run_rejected("time -p bash -c true")
+
+    def test_time_p_dashdash_bash_command(self) -> None:
+        self._assert_run_rejected("time -p -- bash -c true")
+
+    def test_function_body_bash_command(self) -> None:
+        self._assert_run_rejected("function foo { bash -c true; }")
 
     def test_continuation_expression(self) -> None:
         mutant = self._run_mutant("echo ${\\\n          { github.sha }}")

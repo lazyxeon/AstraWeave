@@ -3822,6 +3822,8 @@ _CI_KEYWORDS = frozenset(
         "{",
         "!",
         "time",
+        "coproc",
+        "function",
     }
 )
 
@@ -4055,7 +4057,20 @@ def _ci_command_index(words: list[str], index: int) -> tuple[int | None, bool]:
     while index < len(words) and (
         words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
     ):
+        word = words[index]
         index += 1
+        if word == "time":
+            while index < len(words) and words[index] in ("-p", "--"):
+                index += 1
+        elif word == "coproc":
+            if (
+                index + 1 < len(words)
+                and words[index + 1] in ("{", "(")
+                and assign.fullmatch(words[index]) is None
+            ):
+                index += 1
+        elif word == "function" and index < len(words):
+            index += 1
     while index < len(words):
         raw = words[index]
         if not _ci_literal_command(raw):
@@ -4191,7 +4206,10 @@ def ci_reparse_bans(script: str) -> list[str]:
     A command word is the first word after assignments, shell keywords, and
     the wrappers `command`, `builtin`, `exec`, `env`, `xargs`, `nice`,
     `timeout`, and `sudo` (their options, `env` assignments, and `timeout`'s
-    duration are skipped). An unknown wrapper option fails closed. The
+    duration are skipped). The skipped keywords include `time`, `time -p`,
+    `time --`, `!`, `coproc`, and `function`. After `coproc`, a name is
+    skipped only when the next word is `{` or `(`. After `function`, the
+    function name is skipped. An unknown wrapper option fails closed. The
     word's basename is what is matched.
 
     Tested failing spellings:
