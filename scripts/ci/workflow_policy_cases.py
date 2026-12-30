@@ -3707,7 +3707,8 @@ def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
 
     The bool is true when this segment follows `|` or `|&`, so the command
     reads the previous command's stdout. A newline or `(` after that pipe
-    keeps the flag when the segment between them is blank.
+    keeps the flag when the segment between them is blank. An `&` that is
+    part of `>&`, `<&`, `&>`, or `&>>` stays in the segment.
     """
     parts: list[tuple[str, bool]] = []
     buf: list[str] = []
@@ -3756,6 +3757,13 @@ def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
             if index < length and script[index] == "&":
                 index += 1
             continue
+        if ch == "&":
+            prev = script[index - 1] if index else ""
+            nxt = script[index + 1] if index + 1 < length else ""
+            if prev in "<>" or nxt == ">":
+                buf.append(ch)
+                index += 1
+                continue
         if ch in "\n;&()":
             segment = "".join(buf)
             parts.append((segment, after_pipe))
@@ -4047,17 +4055,32 @@ def _ci_skip_wrapper_options(words: list[str], index: int, wrapper: str) -> int 
     return index
 
 
-def _ci_command_index(words: list[str], index: int) -> tuple[int | None, bool]:
-    """Command word after keywords, assignments, and wrappers.
+def _ci_skip_leading_redirects(words: list[str], index: int) -> int:
+    """Skip redirection operators and their targets, starting at index."""
+    while index < len(words):
+        skipped = _ci_skip_redirect(words, index)
+        if skipped is None:
+            break
+        index = skipped
+    return index
 
-    The second value is true when a wrapper option is unknown. The caller
-    fails closed on that case.
+
+def _ci_command_index(words: list[str], index: int) -> tuple[int | None, bool]:
+    """Command word after keywords, assignments, redirections, and wrappers.
+
+    Leading redirections and their targets are skipped, including when they
+    are interleaved with assignments and prefixes such as `time`. The second
+    value is true when a wrapper option is unknown. The caller fails closed
+    on that case.
     """
     assign = re.compile(rf"{_CI_NAME}=.*")
-    while index < len(words) and (
-        words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
-    ):
+    while index < len(words):
+        index = _ci_skip_leading_redirects(words, index)
+        if index >= len(words):
+            break
         word = words[index]
+        if word not in _CI_KEYWORDS and assign.fullmatch(word) is None:
+            break
         index += 1
         if word == "time":
             while index < len(words) and words[index] in ("-p", "--"):
@@ -4072,6 +4095,9 @@ def _ci_command_index(words: list[str], index: int) -> tuple[int | None, bool]:
         elif word == "function" and index < len(words):
             index += 1
     while index < len(words):
+        index = _ci_skip_leading_redirects(words, index)
+        if index >= len(words):
+            break
         raw = words[index]
         if not _ci_literal_command(raw):
             return index, False
@@ -4203,18 +4229,32 @@ def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
 def ci_reparse_bans(script: str) -> list[str]:
     """Ban re-parse and nameref forms in a ci.yml run script.
 
-    A command word is the first word after assignments, shell keywords, and
-    the wrappers `command`, `builtin`, `exec`, `env`, `xargs`, `nice`,
-    `timeout`, and `sudo` (their options, `env` assignments, and `timeout`'s
-    duration are skipped). The skipped keywords include `time`, `time -p`,
+    A command word is the first word after assignments, shell keywords,
+    leading redirections and their targets, and the wrappers `command`,
+    `builtin`, `exec`, `env`, `xargs`, `nice`, `timeout`, and `sudo` (their
+    options, `env` assignments, and `timeout`'s duration are skipped).
+    Redirections may be interleaved with assignments and those keywords,
+    including `time`. The skipped keywords include `time`, `time -p`,
     `time --`, `!`, `coproc`, and `function`. After `coproc`, a name is
     skipped only when the next word is `{` or `(`. After `function`, the
     function name is skipped. An unknown wrapper option fails closed. The
-    word's basename is what is matched.
+    word's basename is what is matched. A backtick substitution, and a
+    `$(...)` substitution outside single quotes, is scanned as its own
+    command text, including inside double quotes.
 
     Tested failing spellings:
     - a command word that is not literal (`$`, backtick, or backslash),
       including `"$SHELL"` and `b\\ash`, and `ba\\` newline `sh -c true`
+    - a leading redirection before `bash -c` or `eval`, including
+      `2>/dev/null bash -c true`, `> /dev/null bash -c true`,
+      `>/dev/null bash -c true`, `&>/dev/null bash -c true`,
+      `2>&1 bash -c true`, `</dev/null bash -c true`,
+      `<<< hi bash -c true`, `FOO=1 2>/dev/null bash -c true`,
+      `time 2>/dev/null bash -c true`, and `2>/dev/null eval true`
+    - a backtick or quoted `$(...)` substitution whose body is `bash -c`,
+      including `` echo `bash -c true` ``, `` x=`bash -c true` ``,
+      `` x="`bash -c true`" ``, `"$(bash -c true)"`, and
+      `echo "$(bash -c true)"`
     - `eval`
     - `bash`, `sh`, `dash`, or `zsh` with `-c`, `--command`, or a combined
       short flag that contains `c` anywhere in that shell's arguments,
@@ -4247,6 +4287,85 @@ def ci_reparse_bans(script: str) -> list[str]:
     return hits
 
 
+def _ci_substitution_bodies(script: str) -> list[str]:
+    """Bodies of backtick and `$(...)` substitutions outside single quotes.
+
+    Double quotes do not hide either form. `$((` is arithmetic and is not a
+    command substitution. Single quotes keep the text literal.
+    """
+    bodies: list[str] = []
+    index = 0
+    length = len(script)
+    state = "bare"
+    while index < length:
+        char = script[index]
+        if state == "single":
+            if char == "'":
+                state = "bare"
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if state == "bare" and char == "'":
+            state = "single"
+            index += 1
+            continue
+        if char == '"':
+            state = "double" if state == "bare" else "bare"
+            index += 1
+            continue
+        if char == "`":
+            end = index + 1
+            while end < length and script[end] != "`":
+                if script[end] == "\\" and end + 1 < length:
+                    end += 2
+                    continue
+                end += 1
+            bodies.append(script[index + 1 : end])
+            index = end + 1 if end < length else end
+            continue
+        if (
+            char == "$"
+            and index + 1 < length
+            and script[index + 1] == "("
+            and not (index + 2 < length and script[index + 2] == "(")
+        ):
+            end = index + 2
+            depth = 1
+            inner = "bare"
+            while end < length and depth:
+                current = script[end]
+                if inner == "single":
+                    if current == "'":
+                        inner = "bare"
+                    end += 1
+                    continue
+                if current == "\\" and end + 1 < length:
+                    end += 2
+                    continue
+                if inner == "bare" and current == "'":
+                    inner = "single"
+                    end += 1
+                    continue
+                if current == '"':
+                    inner = "double" if inner == "bare" else "bare"
+                    end += 1
+                    continue
+                if inner == "bare" and current == "(":
+                    depth += 1
+                elif inner == "bare" and current == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                end += 1
+            bodies.append(script[index + 2 : end])
+            index = end + 1 if end < length else end
+            continue
+        index += 1
+    return bodies
+
+
 def _ci_reparse_bans_one(script: str) -> list[str]:
     hits: list[str] = []
     if "${!" in script:
@@ -4254,6 +4373,10 @@ def _ci_reparse_bans_one(script: str) -> list[str]:
     if "<(" in script:
         hits.append("<(")
     hits.extend(_ci_env_split_bans(script))
+    for body in _ci_substitution_bodies(script):
+        for hit in _ci_reparse_bans_one(body):
+            if hit not in hits:
+                hits.append(hit)
     for segment, after_pipe in _ci_bare_segments(script):
         words = _ci_words(segment)
         command_at, unknown_option = _ci_command_index(words, 0)

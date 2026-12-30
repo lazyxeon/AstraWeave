@@ -362,6 +362,57 @@ class CiYmlGuardGapTest(unittest.TestCase):
     def test_function_body_bash_command(self) -> None:
         self._assert_run_rejected("function foo { bash -c true; }")
 
+    def test_leading_stderr_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("2>/dev/null bash -c true")
+
+    def test_leading_spaced_stdout_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("> /dev/null bash -c true")
+
+    def test_leading_stdout_redirect_bash_command(self) -> None:
+        self._assert_run_rejected(">/dev/null bash -c true")
+
+    def test_leading_combined_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("&>/dev/null bash -c true")
+
+    def test_leading_dup_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("2>&1 bash -c true")
+
+    def test_leading_stdin_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("</dev/null bash -c true")
+
+    def test_leading_herestring_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("<<< hi bash -c true")
+
+    def test_assignment_then_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("FOO=1 2>/dev/null bash -c true")
+
+    def test_time_then_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("time 2>/dev/null bash -c true")
+
+    def test_leading_redirect_eval_command(self) -> None:
+        self._assert_run_rejected("2>/dev/null eval true")
+
+    def test_leading_redirect_allowed_command(self) -> None:
+        self._assert_run_allowed("2>/dev/null echo ok")
+
+    def test_backtick_argument_bash_command(self) -> None:
+        self._assert_run_rejected("echo `bash -c true`")
+
+    def test_backtick_assignment_bash_command(self) -> None:
+        self._assert_run_rejected("x=`bash -c true`")
+
+    def test_quoted_backtick_assignment_bash_command(self) -> None:
+        self._assert_run_rejected('x="`bash -c true`"')
+
+    def test_quoted_dollar_substitution_command(self) -> None:
+        self._assert_run_rejected('"$(bash -c true)"')
+
+    def test_quoted_dollar_substitution_argument(self) -> None:
+        self._assert_run_rejected('echo "$(bash -c true)"')
+
+    def test_single_quoted_substitution_is_literal(self) -> None:
+        self._assert_run_allowed("echo '$(bash -c true)'")
+
     def test_continuation_expression(self) -> None:
         mutant = self._run_mutant("echo ${\\\n          { github.sha }}")
         with self.assertRaises(AssertionError):
