@@ -3006,6 +3006,36 @@ def _ci_third_party(uses: str) -> bool:
     return "/" in uses and not uses.startswith(("./", "docker://"))
 
 
+def _ci_uses_action(uses: str, action: str) -> bool:
+    """True when the owner/repo of `uses` casefolds to `action`.
+
+    GitHub owner and repository names are case-insensitive. The ref is not
+    part of this match.
+    """
+    if "@" not in uses:
+        return False
+    name, _ref = uses.rsplit("@", 1)
+    return name.casefold() == action.casefold()
+
+
+def _ci_uses_is(uses: str, pinned: str) -> bool:
+    """Owner/repo casefolds to the pin, and the ref is exactly the pinned ref."""
+    if "@" not in uses or "@" not in pinned:
+        return False
+    name, ref = uses.rsplit("@", 1)
+    expect_name, expect_ref = pinned.rsplit("@", 1)
+    return name.casefold() == expect_name.casefold() and ref == expect_ref
+
+
+def _ci_pinned_action(action: str) -> str | None:
+    """Canonical `_CI_ACTION_PINS` key whose owner/repo casefolds to `action`."""
+    folded = action.casefold()
+    for name in _CI_ACTION_PINS:
+        if name.casefold() == folded:
+            return name
+    return None
+
+
 def _ci_require_digest(ref: str, where: str) -> None:
     if _CI_DIGEST_REF.fullmatch(ref) is None:
         raise AssertionError(
@@ -3072,13 +3102,14 @@ def assert_ci_action_pins(text: str) -> None:
             raise AssertionError(
                 f"ci.yml:{line_no}: {uses} comment {comment!r} is not a SHA pin"
             )
-        if action in _CI_ACTION_PINS:
-            expect_sha, expect_tag, _count = _CI_ACTION_PINS[action]
+        pinned = _ci_pinned_action(action)
+        if pinned is not None:
+            expect_sha, expect_tag, _count = _CI_ACTION_PINS[pinned]
             if ref != expect_sha or comment != expect_tag:
                 raise AssertionError(
                     f"ci.yml:{line_no}: {action}@{ref} #{comment}"
                 )
-            counts[action] += 1
+            counts[pinned] += 1
     if sorted(line_uses) != sorted(yaml_uses):
         raise AssertionError("ci.yml uses: line scan does not match the YAML walk")
     for action, (_sha, _tag, count) in _CI_ACTION_PINS.items():
@@ -3097,7 +3128,7 @@ def assert_ci_checkouts_drop_credentials(text: str) -> None:
     for job_name, job in doc["jobs"].items():
         for index, step in enumerate(job.get("steps") or [], 1):
             uses = str(step.get("uses") or "")
-            if not uses.startswith("actions/checkout@"):
+            if not _ci_uses_action(uses, "actions/checkout"):
                 continue
             count += 1
             with_ = step.get("with") or {}
@@ -3137,7 +3168,7 @@ def _ci_step_checks_out_this_repo(step: dict) -> bool:
     """
     if step.get("if") is not None:
         return False
-    if str(step.get("uses") or "") != _CI_CHECKOUT_USES:
+    if not _ci_uses_is(str(step.get("uses") or ""), _CI_CHECKOUT_USES):
         return False
     with_ = step.get("with")
     if with_ is None:
@@ -3150,34 +3181,40 @@ def _ci_step_checks_out_this_repo(step: dict) -> bool:
     return True
 
 
-def _ci_checkout_path_is_workspace_root(value: object) -> bool:
-    """True when a checkout `path` resolves to the workspace root.
+def _ci_checkout_path_is_plain_relative_subdir(value: object) -> bool:
+    """True only for a plain relative subdirectory of the workspace.
 
+    A later checkout keeps the earlier workspace flag only for that path.
+    An expression, an absolute path, an empty path, and a path that
+    normalizes to the workspace root are not a plain relative subdirectory.
     Leading and trailing whitespace is stripped, backslashes become slashes,
-    and `posixpath.normpath` collapses `.` segments. `././`, `.//`, `./`,
-    `.`, and an empty path are the workspace root. A subdirectory is not.
+    and `posixpath.normpath` collapses `.` segments, so `./elsewhere` is
+    the subdirectory `elsewhere`.
     """
     text = str(value).strip().replace("\\", "/")
-    if text == "":
-        return True
-    return posixpath.normpath(text) in {".", ""}
+    if text == "" or "$" in text or text.startswith("/"):
+        return False
+    normalized = posixpath.normpath(text)
+    if normalized in {".", "", ".."} or normalized.startswith("../") or normalized.startswith("/"):
+        return False
+    return True
 
 
 def _ci_checkout_replaces_workspace(step: dict) -> bool:
     """A checkout whose path is the workspace root.
 
-    A later checkout with `repository` and a workspace-root path replaces
-    the tree the earlier checkout wrote. A checkout into a subdirectory
-    does not. The path is normalized, so `././` and `.//` count as the root.
+    A later checkout replaces the tree unless its path is a plain relative
+    subdirectory. An expression path and an absolute path clear the flag.
+    `././` and `.//` normalize to the workspace root and also clear it.
     """
     uses = str(step.get("uses") or "")
-    if not uses.startswith("actions/checkout@"):
+    if not _ci_uses_action(uses, "actions/checkout"):
         return False
     with_ = step.get("with")
     if not isinstance(with_, dict):
         return True
     for key, value in with_.items():
-        if str(key).lower() == "path" and not _ci_checkout_path_is_workspace_root(value):
+        if str(key).lower() == "path" and _ci_checkout_path_is_plain_relative_subdir(value):
             return False
     return True
 
@@ -3189,7 +3226,7 @@ def assert_ci_repo_scripts_follow_checkout(text: str) -> None:
     `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`, the step has
     no `if`, and `with` has no `path`, `repository`, `sparse-checkout`,
     `github-server-url`, `ref`, `token`, `ssh-key`, or `clean`.
-    A later checkout whose normalized path is the workspace root clears that flag.
+    A later checkout clears that flag unless its path is a plain relative subdirectory.
     The path segment matches after `/` or `$GITHUB_WORKSPACE/`, and inside
     `.github/scripts/`. `myscripts/` does not match.
     """
@@ -3399,15 +3436,76 @@ def _ci_span_inside(span: tuple[int, int], regions: set[tuple[int, int]] | list[
     return any(region_start <= start and end <= region_end for region_start, region_end in regions)
 
 
+def _ci_quote_remove(script: str) -> tuple[str, list[int]]:
+    """Drop quotes and unquoted backslashes. `origin[i]` is the source index of plain[i].
+
+    `EVENT_NA''ME`, `EVENT_NA""ME`, and `EVENT_NA\\ME` become `EVENT_NAME`.
+    """
+    plain: list[str] = []
+    origin: list[int] = []
+    index = 0
+    length = len(script)
+    state = "bare"
+    while index < length:
+        ch = script[index]
+        if state == "single":
+            if ch == "'":
+                state = "bare"
+                index += 1
+                continue
+            plain.append(ch)
+            origin.append(index)
+            index += 1
+            continue
+        if state == "double":
+            if ch == "\\" and index + 1 < length:
+                plain.append(script[index + 1])
+                origin.append(index + 1)
+                index += 2
+                continue
+            if ch == '"':
+                state = "bare"
+                index += 1
+                continue
+            plain.append(ch)
+            origin.append(index)
+            index += 1
+            continue
+        if ch == "'":
+            state = "single"
+            index += 1
+            continue
+        if ch == '"':
+            state = "double"
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < length:
+            plain.append(script[index + 1])
+            origin.append(index + 1)
+            index += 2
+            continue
+        plain.append(ch)
+        origin.append(index)
+        index += 1
+    return "".join(plain), origin
+
+
 def _ci_bare_name_occurrences(script: str, names: set[str]) -> list[tuple[int, int, str]]:
-    """Whole-word NAME that is not an assignment target (`NAME=`)."""
+    """Whole-word NAME that is not an assignment target (`NAME=`).
+
+    The script is matched after quote and backslash removal. Spans are mapped
+    back to the source so an allowlisted expansion still covers the name.
+    """
+    plain, origin = _ci_quote_remove(script)
     found: list[tuple[int, int, str]] = []
     for name in names:
         for match in re.finditer(
             rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_=])",
-            script,
+            plain,
         ):
-            found.append((match.start(), match.end(), name))
+            start = origin[match.start()]
+            end = origin[match.end() - 1] + 1
+            found.append((start, end, name))
     return found
 
 
@@ -3451,10 +3549,11 @@ def ci_watched_use_violations(script: str, names: set[str]) -> list[str]:
 
 
 def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
-    """Split on command separators outside quotes. '(' starts a nested command.
+    """Split on command separators outside quotes. '(' and ')' bound a nested command.
 
-    The bool is true when this segment follows `|`, so the command reads the
-    previous command's stdout.
+    The bool is true when this segment follows `|` or `|&`, so the command
+    reads the previous command's stdout. A newline or `(` after that pipe
+    keeps the flag when the segment between them is blank.
     """
     parts: list[tuple[str, bool]] = []
     buf: list[str] = []
@@ -3495,10 +3594,22 @@ def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
             buf.append(script[index + 1])
             index += 2
             continue
-        if ch in "\n;&|(":
+        if ch == "|":
             parts.append(("".join(buf), after_pipe))
             buf = []
-            after_pipe = ch == "|"
+            after_pipe = True
+            index += 1
+            if index < length and script[index] == "&":
+                index += 1
+            continue
+        if ch in "\n;&()":
+            segment = "".join(buf)
+            parts.append((segment, after_pipe))
+            buf = []
+            if after_pipe and ch in "\n(" and segment.strip() == "":
+                after_pipe = True
+            else:
+                after_pipe = False
             index += 1
             continue
         buf.append(ch)
@@ -3576,7 +3687,9 @@ _CI_OPTION_TAKES_ARG = {
             "-L",
             "-s",
             "-a",
+            "-d",
             "-E",
+            "--delimiter",
             "--max-args",
             "--max-procs",
             "--max-lines",
@@ -3597,17 +3710,80 @@ _CI_OPTION_TAKES_ARG = {
             "-D",
             "-h",
             "-T",
+            "-R",
+            "-r",
+            "-t",
+            "-U",
             "--user",
             "--group",
             "--prompt",
             "--close-from",
             "--chdir",
             "--host",
+            "--chroot",
+            "--role",
+            "--type",
+            "--other-user",
         }
     ),
     "command": frozenset(),
     "builtin": frozenset(),
-    "exec": frozenset(),
+    "exec": frozenset({"-a"}),
+}
+_CI_OPTION_BOOLEAN = {
+    "env": frozenset(
+        {"-i", "--ignore-environment", "-0", "--null", "-v", "--debug", "-", "--help", "--version"}
+    ),
+    "xargs": frozenset(
+        {
+            "-0",
+            "--null",
+            "-r",
+            "--no-run-if-empty",
+            "-t",
+            "--verbose",
+            "-p",
+            "--interactive",
+            "-x",
+            "--exit",
+            "-o",
+            "--open-tty",
+        }
+    ),
+    "nice": frozenset(),
+    "timeout": frozenset({"--foreground", "--preserve-status", "-v", "--verbose"}),
+    "sudo": frozenset(
+        {
+            "-A",
+            "-b",
+            "-E",
+            "-e",
+            "-H",
+            "-K",
+            "-k",
+            "-l",
+            "-n",
+            "-P",
+            "-S",
+            "-V",
+            "-v",
+            "--askpass",
+            "--background",
+            "--preserve-env",
+            "--edit",
+            "--set-home",
+            "--remove-timestamp",
+            "--reset-timestamp",
+            "--list",
+            "--non-interactive",
+            "--stdin",
+            "--version",
+            "--validate",
+        }
+    ),
+    "command": frozenset({"-p", "-v", "-V"}),
+    "builtin": frozenset(),
+    "exec": frozenset({"-c", "-l"}),
 }
 
 
@@ -3619,22 +3795,102 @@ def _ci_basename(word: str) -> str:
     return word.rsplit("/", 1)[-1]
 
 
-def _ci_skip_options(words: list[str], index: int, takes_arg: frozenset[str]) -> int:
+def _ci_env_split_option(word: str) -> str | None:
+    """Return the attached split string, or '' when the next word is the string.
+
+    None means this word is not an env split flag. Combined `-iS` and an
+    abbreviated `--split` / `--split=` count.
+    """
+    if word.startswith("--"):
+        name, eq, value = word[2:].partition("=")
+        if name and "split-string".startswith(name):
+            return value if eq else ""
+        return None
+    if not word.startswith("-") or word == "-":
+        return None
+    body = word[1:]
+    cursor = 0
+    while cursor < len(body):
+        flag = body[cursor]
+        if flag == "S":
+            return body[cursor + 1 :]
+        if flag in "i0v":
+            cursor += 1
+            continue
+        if flag in "uC" and cursor + 1 == len(body):
+            return None
+        return None
+    return None
+
+
+def _ci_skip_wrapper_options(words: list[str], index: int, wrapper: str) -> int | None:
+    """Skip known wrapper options. None means an unknown option: fail closed."""
+    takes_arg = _CI_OPTION_TAKES_ARG[wrapper]
+    boolean = _CI_OPTION_BOOLEAN[wrapper]
     while index < len(words):
         word = words[index]
         if word == "--":
             return index + 1
-        if not word.startswith("-"):
+        if word == "-" or not word.startswith("-"):
             return index
+        if wrapper == "env":
+            split = _ci_env_split_option(word)
+            if split is not None:
+                if split == "" and not word.endswith("=") and "=" not in word:
+                    if index + 1 >= len(words):
+                        return None
+                    index += 2
+                else:
+                    index += 1
+                continue
         if word in takes_arg:
+            if index + 1 >= len(words):
+                return None
             index += 2
             continue
-        index += 1
+        if word in boolean:
+            index += 1
+            continue
+        if word.startswith("--"):
+            name, eq, _value = word[2:].partition("=")
+            long_name = "--" + name
+            if eq and long_name in takes_arg:
+                index += 1
+                continue
+            return None
+        body = word[1:]
+        cursor = 0
+        consumed_next = False
+        while cursor < len(body):
+            flag = "-" + body[cursor]
+            if flag in takes_arg:
+                attached = body[cursor + 1 :]
+                if attached:
+                    cursor = len(body)
+                else:
+                    if cursor + 1 != len(body):
+                        return None
+                    consumed_next = True
+                    cursor += 1
+                break
+            if flag in boolean:
+                cursor += 1
+                continue
+            return None
+        if cursor < len(body) and not consumed_next:
+            return None
+        index += 2 if consumed_next else 1
+        if consumed_next and index > len(words):
+            return None
     return index
 
 
-def _ci_command_index(words: list[str], index: int) -> int | None:
-    """Index of the command word after keywords, assignments, and wrappers."""
+def _ci_command_index(words: list[str], index: int) -> tuple[int | None, bool]:
+    """Command word after keywords, assignments, and wrappers.
+
+    The second value is true when a wrapper option is unknown. The caller
+    fails closed on that case.
+    """
     assign = re.compile(rf"{_CI_NAME}=.*")
     while index < len(words) and (
         words[index] in _CI_KEYWORDS or assign.fullmatch(words[index])
@@ -3643,17 +3899,20 @@ def _ci_command_index(words: list[str], index: int) -> int | None:
     while index < len(words):
         raw = words[index]
         if not _ci_literal_command(raw):
-            return index
+            return index, False
         base = _ci_basename(raw)
         if base not in _CI_WRAPPERS:
-            return index
-        index = _ci_skip_options(words, index + 1, _CI_OPTION_TAKES_ARG[base])
+            return index, False
+        skipped = _ci_skip_wrapper_options(words, index + 1, base)
+        if skipped is None:
+            return None, True
+        index = skipped
         if base == "env":
             while index < len(words) and assign.fullmatch(words[index]):
                 index += 1
         elif base == "timeout" and index < len(words) and not words[index].startswith("-"):
             index += 1
-    return None
+    return None, False
 
 
 def _ci_nameref(words: list[str]) -> bool:
@@ -3669,14 +3928,38 @@ def _ci_nameref(words: list[str]) -> bool:
     return False
 
 
+_CI_REDIRECT = re.compile(
+    r"^(?:[0-9]+)?(?:&>>|&>|>>|>\||>&|<<<|<<-|<<|<&-|<&|<>|<|>|&>)"
+)
+
+
+def _ci_skip_redirect(words: list[str], index: int) -> int | None:
+    """If words[index] is a redirection, return the index after it and its target."""
+    if index >= len(words):
+        return None
+    word = words[index]
+    match = _CI_REDIRECT.match(word)
+    if match is None:
+        return None
+    if match.end() == len(word):
+        return index + 2 if index + 1 < len(words) else index + 1
+    return index + 1
+
+
 def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
     """Flags among {c, s}, and the script operand when one is present.
 
+    `-o` and `-O`, including a combined short flag that contains either,
+    consume the option name. Redirections and their targets are skipped.
     `<<<` and other redirections are not a script operand.
     """
     flags: set[str] = set()
     index = 0
     while index < len(words):
+        skipped = _ci_skip_redirect(words, index)
+        if skipped is not None:
+            index = skipped
+            continue
         word = words[index]
         if word == "--":
             index += 1
@@ -3692,18 +3975,31 @@ def _ci_shell_invocation(words: list[str]) -> tuple[set[str], str | None]:
         if word.startswith("--"):
             index += 1
             continue
-        if word.startswith("-"):
-            if "c" in word[1:]:
+        if word.startswith("-") and word != "-":
+            body = word[1:]
+            if "c" in body:
                 flags.add("c")
-            if "s" in word[1:]:
+            if "s" in body:
                 flags.add("s")
+            option_at = max(body.rfind("o"), body.rfind("O"))
             index += 1
+            if option_at >= 0 and body[option_at + 1 :] == "":
+                redirect = _ci_skip_redirect(words, index)
+                if redirect is not None:
+                    index = redirect
+                elif index < len(words):
+                    index += 1
             continue
         break
+    while index < len(words):
+        skipped = _ci_skip_redirect(words, index)
+        if skipped is None:
+            break
+        index = skipped
     operand = None
     if index < len(words):
         word = words[index]
-        if word != "<<<" and not word.startswith("<<<") and not word.startswith("<"):
+        if not word.startswith("<"):
             operand = word
     return flags, operand
 
@@ -3714,26 +4010,30 @@ def ci_reparse_bans(script: str) -> list[str]:
     A command word is the first word after assignments, shell keywords, and
     the wrappers `command`, `builtin`, `exec`, `env`, `xargs`, `nice`,
     `timeout`, and `sudo` (their options, `env` assignments, and `timeout`'s
-    duration are skipped). The word's basename is what is matched.
+    duration are skipped). An unknown wrapper option fails closed. The
+    word's basename is what is matched.
 
     Banned:
     - a command word that is not literal (`$`, backtick, or backslash),
       including `"$SHELL"` and `b\\ash`
     - `eval`
     - `bash`, `sh`, `dash`, or `zsh` with `-c`, `--command`, or a combined
-      short flag that contains `c`, including when a long option precedes it
+      short flag that contains `c`, including when `-o` or `-O` and its
+      argument precede the flag
     - those shells with `-s`
     - those shells with no script operand when the segment follows `|` or
-      contains `<<<` (`env | bash`, `bash <<< text`)
+      `|&`, including across a newline or `(`, or the segment contains `<<<`
+      (`env | bash`, `bash <<< text`). Redirections are not a script operand.
     - the text `${!`
     - `declare`, `local`, or `typeset` with `-n` or `--nameref`
+    - an unknown wrapper option
 
     `bash scripts/ci/...` with a script operand and no `-c` or `-s` is not
     banned.
 
     Quote removal joins `ba'sh'` into `bash` before the basename match.
-    `<(...)` is a process substitution and is banned. `env -S` and
-    `env --split-string` re-parse the split string as a command.
+    `<(...)` is a process substitution and is banned. `env -S`, `env -iS`,
+    `env --split-string`, and `env --split=` re-parse the split string.
     """
     hits: list[str] = []
     if "${!" in script:
@@ -3743,7 +4043,10 @@ def ci_reparse_bans(script: str) -> list[str]:
     hits.extend(_ci_env_split_bans(script))
     for segment, after_pipe in _ci_bare_segments(script):
         words = _ci_words(segment)
-        command_at = _ci_command_index(words, 0)
+        command_at, unknown_option = _ci_command_index(words, 0)
+        if unknown_option:
+            hits.append("wrapper option")
+            continue
         if command_at is None:
             continue
         raw = words[command_at]
@@ -3767,7 +4070,11 @@ def ci_reparse_bans(script: str) -> list[str]:
 
 
 def _ci_env_split_bans(script: str) -> list[str]:
-    """Re-parse the command string passed to `env -S` or `env --split-string`."""
+    """Re-parse the command string passed to an env split flag.
+
+    `-S`, `-iS`, `--split-string`, and an abbreviation such as `--split=`
+    all count.
+    """
     hits: list[str] = []
     for segment, _after_pipe in _ci_bare_segments(script):
         words = _ci_words(segment)
@@ -3777,19 +4084,17 @@ def _ci_env_split_bans(script: str) -> list[str]:
             cursor = index + 1
             while cursor < len(words):
                 word = words[cursor]
-                split = None
-                if word in ("-S", "--split-string") and cursor + 1 < len(words):
-                    split = words[cursor + 1]
-                    cursor += 2
-                elif word.startswith("--split-string="):
-                    split = word.split("=", 1)[1]
-                    cursor += 1
-                elif word.startswith("-S") and word != "-S":
-                    split = word[2:]
-                    cursor += 1
-                else:
+                split = _ci_env_split_option(word)
+                if split is None:
                     cursor += 1
                     continue
+                if split == "" and "=" not in word:
+                    if cursor + 1 >= len(words):
+                        break
+                    split = words[cursor + 1]
+                    cursor += 2
+                else:
+                    cursor += 1
                 if not split:
                     continue
                 hits.append("env -S")

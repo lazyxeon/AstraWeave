@@ -4,7 +4,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
-from workflow_policy_cases import assert_ci_run_blocks_have_no_expressions
+from workflow_policy_cases import (
+    assert_ci_action_pins,
+    assert_ci_checkouts_drop_credentials,
+    assert_ci_repo_scripts_follow_checkout,
+    assert_ci_run_blocks_have_no_expressions,
+)
 from workflow_policy_suite import WorkflowPolicyTest
 
 _CLASSIFY_ANCHOR = 'if [ "$EVENT_NAME" != "pull_request" ]; then'
@@ -55,6 +60,139 @@ class CiYmlEchoCaptureBypassTest(unittest.TestCase):
             "code=$(echo 'printenv EVENT_NAME')\n"
             "          python3 -c \"import os; os.system('$code')\""
         )
+
+
+_CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+_ARCHIVE_CHECKOUT = (
+    "      - name: Checkout\n"
+    "        uses: " + _CHECKOUT_PIN + "\n"
+    "        with:\n"
+    "          persist-credentials: false\n"
+    "\n"
+    "      - name: Require the archive build and every partition\n"
+)
+
+
+class CiYmlGuardGapTest(unittest.TestCase):
+    """Ordinary spellings the ci.yml guard must reject."""
+
+    def setUp(self) -> None:
+        self.text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    def _run_mutant(self, splice: str) -> str:
+        mutant = self.text.replace(
+            _CLASSIFY_ANCHOR,
+            splice + "\n          " + _CLASSIFY_ANCHOR,
+            1,
+        )
+        self.assertNotEqual(mutant, self.text)
+        self.assertEqual(mutant.count("${{"), self.text.count("${{"))
+        return mutant
+
+    def _assert_run_rejected(self, splice: str) -> None:
+        with self.assertRaises(AssertionError):
+            assert_ci_run_blocks_have_no_expressions(self._run_mutant(splice))
+
+    def _later_checkout(self, path_line: str, uses: str = _CHECKOUT_PIN) -> str:
+        self.assertEqual(self.text.count(_ARCHIVE_CHECKOUT), 1)
+        inserted = (
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Replace the workspace\n"
+            "        uses: " + uses + "\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "          repository: octocat/Hello-World\n"
+            + path_line
+            + "\n"
+            "      - name: Require the archive build and every partition\n"
+        )
+        mutant = self.text.replace(
+            "          persist-credentials: false\n"
+            "\n"
+            "      - name: Require the archive build and every partition\n",
+            inserted,
+            1,
+        )
+        self.assertNotEqual(mutant, self.text)
+        return mutant
+
+    def test_quote_split_watched_name(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA''ME")
+
+    def test_double_quote_split_watched_name(self) -> None:
+        self._assert_run_rejected('printenv EVENT_NA""ME')
+
+    def test_backslash_split_watched_name(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA\\ME")
+
+    def test_env_combined_split_flag(self) -> None:
+        self._assert_run_rejected('env -iS "bash -c true"')
+
+    def test_env_abbreviated_split_flag(self) -> None:
+        self._assert_run_rejected('env --split="bash -c true"')
+
+    def test_shell_dash_o_before_command(self) -> None:
+        self._assert_run_rejected("bash -o pipefail -c true")
+
+    def test_shell_combined_dash_o_before_command(self) -> None:
+        self._assert_run_rejected("bash -euo pipefail -c true")
+
+    def test_shell_dash_o_upper_before_command(self) -> None:
+        self._assert_run_rejected("bash -O extglob -c true")
+
+    def test_pipe_ampersand_shell(self) -> None:
+        self._assert_run_rejected("echo hi |& bash")
+
+    def test_pipe_newline_shell(self) -> None:
+        self._assert_run_rejected("echo hi |\n          bash")
+
+    def test_pipe_subshell_shell(self) -> None:
+        self._assert_run_rejected("echo hi | (bash)")
+
+    def test_piped_shell_with_output_redirect(self) -> None:
+        self._assert_run_rejected("env | bash > /tmp/aw_pipe_out")
+
+    def test_exec_dash_a_hides_shell(self) -> None:
+        self._assert_run_rejected("exec -a name bash -c true")
+
+    def test_xargs_dash_d_hides_shell(self) -> None:
+        self._assert_run_rejected("xargs -d x bash -c true")
+
+    def test_unknown_wrapper_option_fails_closed(self) -> None:
+        self._assert_run_rejected("exec --wat bash -c true")
+
+    def test_later_checkout_expression_path_clears_flag(self) -> None:
+        mutant = self._later_checkout('          path: "${{ github.workspace }}"\n')
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(mutant)
+
+    def test_later_checkout_absolute_path_clears_flag(self) -> None:
+        mutant = self._later_checkout("          path: /home/runner/work/AstraWeave/AstraWeave\n")
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(mutant)
+
+    def test_mixed_case_checkout_without_persist_credentials(self) -> None:
+        mutant = self.text.replace(
+            "    steps:\n      - name: Checkout\n",
+            "    steps:\n"
+            "      - uses: Actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "      - name: Checkout\n",
+            1,
+        )
+        self.assertNotEqual(mutant, self.text)
+        with self.assertRaises(AssertionError):
+            assert_ci_checkouts_drop_credentials(mutant)
+        with self.assertRaises(AssertionError):
+            assert_ci_action_pins(mutant)
+
+    def test_mixed_case_later_checkout_clears_flag(self) -> None:
+        mutant = self._later_checkout(
+            "",
+            uses="Actions/Checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+        )
+        with self.assertRaises(AssertionError):
+            assert_ci_repo_scripts_follow_checkout(mutant)
 
 
 if __name__ == "__main__":
