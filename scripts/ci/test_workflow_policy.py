@@ -213,6 +213,45 @@ class CiYmlGuardGapTest(unittest.TestCase):
     def test_ansi_c_watched_name(self) -> None:
         self._assert_run_rejected("printenv $'EVENT_NA\\x4dE'")
 
+    def test_ansi_c_unicode_escape(self) -> None:
+        self._assert_run_rejected("printenv $'EVENT_NA\\u004dE'")
+
+    def test_ansi_c_long_unicode_escape(self) -> None:
+        self._assert_run_rejected("printenv $'EVENT_NA\\U0000004dE'")
+
+    def test_ansi_c_concatenated_hex(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA$'\\x4d'E")
+
+    def test_ansi_c_concatenated_letter(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA$'M'E")
+
+    def test_ansi_c_concatenated_hex_tail(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA$'\\x4dE'")
+
+    def test_ansi_c_without_watched_name(self) -> None:
+        self._assert_run_rejected("echo $'hello'")
+
+    def test_locale_string(self) -> None:
+        self._assert_run_rejected('echo $"hello"')
+
+    def test_letter_range_brace(self) -> None:
+        self._assert_run_rejected("printenv EVENT_NA{M..M}E")
+
+    def test_digit_range_brace(self) -> None:
+        self._assert_run_rejected("echo {1..3}")
+
+    def test_stepped_range_brace(self) -> None:
+        self._assert_run_rejected("echo {1..5..2}")
+
+    def test_letter_range_brace_word(self) -> None:
+        self._assert_run_rejected("echo {a..c}")
+
+    def test_nested_brace_expansion(self) -> None:
+        self._assert_run_rejected("echo {a,{b,c}}")
+
+    def test_comma_brace_expansion(self) -> None:
+        self._assert_run_rejected("echo {x,y}")
+
     def test_mixed_case_later_checkout_clears_flag(self) -> None:
         mutant = self._later_checkout(
             "",
