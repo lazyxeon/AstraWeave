@@ -4513,7 +4513,7 @@ mod tests {
             ),
         );
         for (name, text) in files.iter().chain(decoys.iter()) {
-            let path = dir.join(name);
+            let path = join_fixture_path(&dir, name);
             if let Some(parent) = path.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
                     assert!(parent.is_dir(), "dir {}: {err}", parent.display());
@@ -4556,9 +4556,46 @@ mod tests {
             }
         };
         assert!(
-            dep.contains(rustc_file),
+            dep_info_names(&dep, rustc_file),
             "rustc did not read {rustc_file}: {dep}"
         );
+    }
+
+    fn join_fixture_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let mut path = dir.to_path_buf();
+        for part in name.split(['/', '\\']) {
+            if !part.is_empty() {
+                path.push(part);
+            }
+        }
+        path
+    }
+
+    fn normalize_separators(text: &str) -> String {
+        text.replace('\\', "/")
+    }
+
+    /// Dep-info paths are compared after `\` and `/` are the same separator.
+    /// The match is the whole path or a `/`-bounded suffix, so `xd/child.rs`
+    /// does not count as `d/child.rs`.
+    fn dep_info_names(dep: &str, rustc_file: &str) -> bool {
+        let want = normalize_separators(rustc_file);
+        let suffix = format!("/{want}");
+        normalize_separators(dep)
+            .split_whitespace()
+            .map(|token| token.trim_end_matches(':'))
+            .any(|token| token == want || token.ends_with(&suffix))
+    }
+
+    /// Windows dep-info uses `\`. The rustc path check treats that as `/`.
+    #[test]
+    fn dep_info_path_check_accepts_windows_separators() {
+        let windows = "lib.d: C:\\gate\\lib.rs C:\\gate\\outer.rs C:\\gate\\d\\child.rs\r\n";
+        assert!(dep_info_names(windows, "d/child.rs"));
+        assert!(!dep_info_names(windows, "outer/d/child.rs"));
+        let unix = "lib.d: /gate/lib.rs /gate/outer.rs /gate/d/child.rs\n";
+        assert!(dep_info_names(unix, "d/child.rs"));
+        assert!(!dep_info_names("/gate/xd/child.rs", "d/child.rs"));
     }
 
     /// A response banner formed only by the join is counted even when another
