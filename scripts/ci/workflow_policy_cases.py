@@ -3708,7 +3708,8 @@ def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
     The bool is true when this segment follows `|` or `|&`, so the command
     reads the previous command's stdout. A newline or `(` after that pipe
     keeps the flag when the segment between them is blank. An `&` that is
-    part of `>&`, `<&`, `&>`, or `&>>` stays in the segment.
+    part of `>&`, `<&`, `&>`, or `&>>` stays in the segment. A `|` that is
+    part of `>|` stays in the segment.
     """
     parts: list[tuple[str, bool]] = []
     buf: list[str] = []
@@ -3750,6 +3751,11 @@ def _ci_bare_segments(script: str) -> list[tuple[str, bool]]:
             index += 2
             continue
         if ch == "|":
+            prev = script[index - 1] if index else ""
+            if prev == ">":
+                buf.append(ch)
+                index += 1
+                continue
             parts.append(("".join(buf), after_pipe))
             buf = []
             after_pipe = True

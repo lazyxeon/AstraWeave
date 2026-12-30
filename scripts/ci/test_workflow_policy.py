@@ -395,6 +395,33 @@ class CiYmlGuardGapTest(unittest.TestCase):
     def test_leading_redirect_allowed_command(self) -> None:
         self._assert_run_allowed("2>/dev/null echo ok")
 
+    def test_noclobber_redirect_bash_command(self) -> None:
+        self._assert_run_rejected(">|/tmp/x bash -c true")
+
+    def test_noclobber_spaced_redirect_bash_command(self) -> None:
+        self._assert_run_rejected(">| /tmp/x bash -c true")
+
+    def test_noclobber_fd_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("2>|/tmp/x bash -c true")
+
+    def test_noclobber_redirect_eval_command(self) -> None:
+        self._assert_run_rejected(">|/tmp/x eval true")
+
+    def test_assignment_then_noclobber_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("FOO=1 >|/tmp/x bash -c true")
+
+    def test_time_then_noclobber_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("time >|/tmp/x bash -c true")
+
+    def test_command_then_noclobber_redirect_bash_command(self) -> None:
+        self._assert_run_rejected("command >|/tmp/x bash -c true")
+
+    def test_noclobber_redirect_allowed_command(self) -> None:
+        self._assert_run_allowed(">|/tmp/x echo ok")
+
+    def test_pipe_bash_command_still_rejected(self) -> None:
+        self._assert_run_rejected("echo hi | bash -c true")
+
     def test_backtick_argument_bash_command(self) -> None:
         self._assert_run_rejected("echo `bash -c true`")
 
