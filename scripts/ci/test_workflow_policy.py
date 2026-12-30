@@ -365,6 +365,9 @@ class CiYmlGuardGapTest(unittest.TestCase):
     def test_leading_stderr_redirect_bash_command(self) -> None:
         self._assert_run_rejected("2>/dev/null bash -c true")
 
+    def test_leading_stderr_redirect_bash_lc_command(self) -> None:
+        self._assert_run_rejected("2>/dev/null bash -lc true")
+
     def test_leading_spaced_stdout_redirect_bash_command(self) -> None:
         self._assert_run_rejected("> /dev/null bash -c true")
 

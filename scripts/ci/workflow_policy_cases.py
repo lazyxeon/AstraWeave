@@ -4244,9 +4244,13 @@ def ci_reparse_bans(script: str) -> list[str]:
     `time --`, `!`, `coproc`, and `function`. After `coproc`, a name is
     skipped only when the next word is `{` or `(`. After `function`, the
     function name is skipped. An unknown wrapper option fails closed. The
-    word's basename is what is matched. A backtick substitution, and a
-    `$(...)` substitution outside single quotes, is scanned as its own
-    command text, including inside double quotes.
+    word's basename is what is matched. A single-level backtick
+    substitution, and a `$(...)` substitution whose parentheses balance,
+    is scanned as its own command text, including inside double quotes.
+    A substitution inside single quotes is not scanned. Nested backtick
+    substitutions are not scanned. A `case` inside `$(...)` ends at the
+    first `)`. Nested substitutions and compound commands (`case`, `if`,
+    loops, `{ }`) inside a substitution are out of scope.
 
     Tested failing spellings:
     - a command word that is not literal (`$`, backtick, or backslash),
@@ -4256,7 +4260,8 @@ def ci_reparse_bans(script: str) -> list[str]:
       `>/dev/null bash -c true`, `&>/dev/null bash -c true`,
       `2>&1 bash -c true`, `</dev/null bash -c true`,
       `<<< hi bash -c true`, `FOO=1 2>/dev/null bash -c true`,
-      `time 2>/dev/null bash -c true`, and `2>/dev/null eval true`
+      `time 2>/dev/null bash -c true`, `2>/dev/null eval true`, and
+      `2>/dev/null bash -lc true`
     - a backtick or quoted `$(...)` substitution whose body is `bash -c`,
       including `` echo `bash -c true` ``, `` x=`bash -c true` ``,
       `` x="`bash -c true`" ``, `"$(bash -c true)"`, and
