@@ -1,9 +1,9 @@
 # AstraWeave Miri UB Detection Workflow
 # Runs Miri on unsafe-heavy crates to detect undefined behavior.
 # Schedule: Weekly (Saturday 2 AM UTC)
-# Pull requests that touch BlobVec, SparseSet, Archetype, ComponentMeta, or
-# tests/archetype_blob_soundness.rs also run the ECS hot-path job. The nightly
-# channel is .github/rust-nightly-channel (#560).
+# Pull requests that touch BlobVec, SparseSet, Archetype, ComponentMeta,
+# system_param, or tests/archetype_blob_soundness.rs also run the ECS
+# hot-path job. The nightly channel is .github/rust-nightly-channel (#560).
 #
 # Miri detects:
 # - Out-of-bounds memory access, use-after-free
@@ -34,6 +34,7 @@ on:
       - 'astraweave-ecs/src/sparse_set.rs'
       - 'astraweave-ecs/src/archetype.rs'
       - 'astraweave-ecs/src/component_meta.rs'
+      - 'astraweave-ecs/src/system_param.rs'
       - 'astraweave-ecs/tests/archetype_blob_soundness.rs'
       - '.github/workflows/miri.yml'
       - '.github/rust-nightly-channel'
@@ -67,7 +68,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -109,7 +110,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -128,7 +129,7 @@ jobs:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
 
   miri-ecs-hotpath:
-    name: Miri - ECS blob_vec/sparse_set/archetype/component_meta
+    name: Miri - ECS blob_vec/sparse_set/archetype/component_meta/system_param
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -143,7 +144,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -155,10 +156,10 @@ jobs:
       - name: Setup Miri
         run: cargo +$AW_NIGHTLY miri setup
 
-      - name: Run Miri on BlobVec, SparseSet, Archetype, and ComponentMeta
+      - name: Run Miri on BlobVec, SparseSet, Archetype, ComponentMeta, and system_param
         run: |
           cargo +$AW_NIGHTLY miri test -p astraweave-ecs --lib -- \
-            blob_vec:: sparse_set:: archetype:: component_meta:: --test-threads=1
+            blob_vec:: sparse_set:: archetype:: component_meta:: system_param:: --test-threads=1
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
 
@@ -194,7 +195,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -231,7 +232,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -265,7 +266,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -305,7 +306,7 @@ jobs:
           components: miri, rust-src
 
       - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -355,7 +356,7 @@ jobs:
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-ecs --lib | $(miri_status "$ECS_LIB_RESULT") |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-ecs --tests | $(miri_status "$ECS_TESTS_RESULT") |" >> $GITHUB_STEP_SUMMARY
-          echo "| ecs blob_vec/sparse_set/archetype/component_meta | $(miri_status "$ECS_HOTPATH_RESULT") |" >> $GITHUB_STEP_SUMMARY
+          echo "| ecs blob_vec/sparse_set/archetype/component_meta/system_param | $(miri_status "$ECS_HOTPATH_RESULT") |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-sdk --lib --tests | $(miri_status "$SDK_RESULT") |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-core | $(miri_status "$CORE_RESULT") |" >> $GITHUB_STEP_SUMMARY
           echo "| astraweave-physics | non-blocking until #558 |" >> $GITHUB_STEP_SUMMARY
