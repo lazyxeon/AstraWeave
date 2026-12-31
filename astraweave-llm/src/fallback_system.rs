@@ -13,8 +13,9 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::batch_executor::{AgentId, BatchInferenceExecutor};
-use crate::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
-use crate::circuit_breaker_execute;
+use crate::circuit_breaker::{
+    circuit_breaker_execute, CircuitBreakerConfig, CircuitBreakerManager,
+};
 use crate::compression::PromptCompressor;
 use crate::heuristics::HeuristicConfig;
 use crate::plan_parser::parse_llm_response;
@@ -466,20 +467,20 @@ impl FallbackOrchestrator {
         let prompt = build_enhanced_prompt(snap, reg, &config);
 
         let response = match crate::plan_format::plan_format_for_request(reg) {
-            Some(format) => circuit_breaker_execute!(
-                self.circuit_breaker,
+            Some(format) => circuit_breaker_execute(
+                &self.circuit_breaker,
                 "full_llm",
-                client.complete_with_format(&prompt, &format).await
+                client.complete_with_format(&prompt, &format),
             )
+            .await
             .result
             .context("LLM request failed (circuit breaker)")?,
-            None => circuit_breaker_execute!(
-                self.circuit_breaker,
-                "full_llm",
-                client.complete(&prompt).await
-            )
-            .result
-            .context("LLM request failed (circuit breaker)")?,
+            None => {
+                circuit_breaker_execute(&self.circuit_breaker, "full_llm", client.complete(&prompt))
+                    .await
+                    .result
+                    .context("LLM request failed (circuit breaker)")?
+            }
         };
 
         let parse_result =
@@ -523,18 +524,20 @@ impl FallbackOrchestrator {
 
         let prompt_len = prompt.len();
         let response = match crate::plan_format::plan_format_for_request(&simplified_reg) {
-            Some(format) => circuit_breaker_execute!(
-                self.circuit_breaker,
+            Some(format) => circuit_breaker_execute(
+                &self.circuit_breaker,
                 "simplified_llm",
-                client.complete_with_format(&prompt, &format).await
+                client.complete_with_format(&prompt, &format),
             )
+            .await
             .result
             .context("Simplified LLM request failed (circuit breaker)")?,
-            None => circuit_breaker_execute!(
-                self.circuit_breaker,
+            None => circuit_breaker_execute(
+                &self.circuit_breaker,
                 "simplified_llm",
-                client.complete(&prompt).await
+                client.complete(&prompt),
             )
+            .await
             .result
             .context("Simplified LLM request failed (circuit breaker)")?,
         };
