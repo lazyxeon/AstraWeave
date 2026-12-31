@@ -35,6 +35,8 @@ criterion = { version = "0.7", features = ["async_tokio"] }
 env_logger = "0.11"
 mockito = "1.0"
 proptest = "1.5"
+# Gate tests parse lib.rs and out-of-line modules under src. `full` and `visit` add no crates.
+syn = { version = "2.0.106", features = ["full", "visit"] }
 
 # macOS probe tests arm a critical kqueue timer. libc is already in the
 # lockfile at 0.2.190; this only adds the direct edge for that cfg.
