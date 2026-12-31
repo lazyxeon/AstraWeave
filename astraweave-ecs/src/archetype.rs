@@ -924,8 +924,11 @@ impl Archetype {
 
         let mut components = HashMap::new();
         for (ty, column) in self.components.iter_mut() {
-            let component = column.swap_remove(row);
-            components.insert(*ty, component);
+            // Empty `add_entity` can leave a Box column shorter than the packed row.
+            if row < column.len() {
+                let component = column.swap_remove(row);
+                components.insert(*ty, component);
+            }
         }
 
         // Blob columns are not stored as `Box<dyn Any>`. Drop the removed row

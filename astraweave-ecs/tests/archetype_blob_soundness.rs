@@ -907,3 +907,20 @@ fn public_box_empty_add_entity_leftover_remove_skips_short_box_column() {
     assert_eq!(archetype.remove_entity(entity), Some(0));
     assert_eq!(archetype.len(), 0);
 }
+
+#[test]
+fn public_box_empty_add_entity_leftover_remove_components_skips_short_box_column() {
+    let mut world = World::new();
+    let entity = world.spawn();
+    let mut storage = ArchetypeStorage::new();
+    let id = storage.get_or_create_archetype(ArchetypeSignature::new(vec![TypeId::of::<Health>()]));
+    let archetype = storage
+        .get_archetype_mut(id)
+        .expect("created archetype must exist");
+
+    archetype.add_entity(entity, HashMap::new());
+    assert_eq!(archetype.len(), 1);
+    let removed = archetype.remove_entity_components(entity);
+    assert!(removed.is_empty());
+    assert_eq!(archetype.len(), 0);
+}
