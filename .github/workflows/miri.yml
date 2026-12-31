@@ -2,9 +2,9 @@
 # Runs Miri on unsafe-heavy crates to detect undefined behavior.
 # Schedule: Weekly (Saturday 2 AM UTC)
 # Pull requests that touch BlobVec, SparseSet, Archetype, ComponentMeta,
-# or system_param also run the ECS hot-path job. The nightly channel is
-# .github/rust-nightly-channel (#560). That job also runs the unguarded
-# --test archetype_blob_soundness step.
+# system_param, or tests/archetype_blob_soundness.rs also run the ECS
+# hot-path job. The nightly channel is .github/rust-nightly-channel (#560).
+# That job also runs the unguarded --test archetype_blob_soundness step.
 #
 # Miri detects:
 # - Out-of-bounds memory access, use-after-free
