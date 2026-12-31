@@ -442,12 +442,17 @@ pub struct CircuitBreakerMetrics {
     pub success_rate: f32,
 }
 
-/// Convenience macro for executing operations with circuit breaker
-#[macro_export]
-macro_rules! circuit_breaker_execute {
-    ($breaker:expr, $model:expr, $operation:expr) => {
-        $breaker.execute($model, || async move { $operation }).await
-    };
+/// Run `operation` through `breaker`. The future is polled only when the
+/// breaker lets the call proceed.
+pub async fn circuit_breaker_execute<T, Fut>(
+    breaker: &CircuitBreakerManager,
+    model: &str,
+    operation: Fut,
+) -> CircuitBreakerResult<T>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    breaker.execute(model, || operation).await
 }
 
 #[cfg(test)]

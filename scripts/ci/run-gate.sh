@@ -17,9 +17,9 @@ cargo fmt --all --check
 if [ "$full" = "true" ]; then
   mapfile -t clippy_args < <(python3 scripts/ci/affected_crates.py --clippy-workspace-args)
   cargo clippy "${clippy_args[@]}"
-  # AW_CI_EXCLUDES is a space-separated list of --exclude flags.
+  # EXCLUDED_PACKAGES is the workflow-level literal list of --exclude flags.
   # shellcheck disable=SC2086
-  cargo check --locked --workspace ${AW_CI_EXCLUDES:-}
+  cargo check --locked --workspace ${EXCLUDED_PACKAGES:-}
 elif [ -n "$packages" ]; then
   mapfile -t clippy_args < <(python3 scripts/ci/affected_crates.py --clippy-packages "$packages")
   if [ "${#clippy_args[@]}" -gt 0 ]; then

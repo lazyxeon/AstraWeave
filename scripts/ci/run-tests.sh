@@ -71,8 +71,9 @@ else
 fi
 
 if [ "$full" = "true" ]; then
-  # shellcheck disable=SC2086
-  extra=(${AW_CI_EXCLUDES:-})
+  # EXCLUDED_PACKAGES is the workflow-level literal list of --exclude flags.
+  # shellcheck disable=SC2206
+  extra=(${EXCLUDED_PACKAGES:-})
   args+=(--workspace)
   if [ "${#extra[@]}" -gt 0 ]; then
     args+=("${extra[@]}")
