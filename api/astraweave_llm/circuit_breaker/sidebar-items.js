@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["CircuitState"],"struct":["CircuitBreakerConfig","CircuitBreakerManager","CircuitBreakerMetrics","CircuitBreakerResult","CircuitBreakerStatus"]};
+window.SIDEBAR_ITEMS = {"enum":["CircuitState"],"fn":["circuit_breaker_execute"],"struct":["CircuitBreakerConfig","CircuitBreakerManager","CircuitBreakerMetrics","CircuitBreakerResult","CircuitBreakerStatus"]};
