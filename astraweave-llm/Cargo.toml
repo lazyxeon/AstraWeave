@@ -24,9 +24,9 @@ lazy_static = "1.4"
 
 # Phi-3 Medium Q4 inference (optional - requires GPU or CPU with AVX2)
 candle-core = { version = "0.8", optional = true }
-candle-nn = { version = "0.8", optional = true }
-candle-transformers = { version = "0.8", optional = true }
-tokenizers = { version = "0.22.2", optional = true }
+candle-nn = { version = "0.9", optional = true }
+candle-transformers = { version = "0.10", optional = true }
+tokenizers = { version = "0.23.2", optional = true }
 hf-hub = { version = "0.5", optional = true, default-features = false, features = ["tokio", "rustls-tls"] }
 
 [dev-dependencies]
@@ -36,7 +36,7 @@ env_logger = "0.11"
 mockito = "1.0"
 proptest = "1.5"
 # Gate tests parse lib.rs and out-of-line modules under src. `full` and `visit` add no crates.
-syn = { version = "2.0.106", features = ["full", "visit"] }
+syn = { version = "3.0.9", features = ["full", "visit"] }
 
 # macOS probe tests arm a critical kqueue timer. libc is already in the
 # lockfile at 0.2.190; this only adds the direct edge for that cfg.
