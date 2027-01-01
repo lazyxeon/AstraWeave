@@ -13,7 +13,9 @@ name = "secrets_adversarial"
 harness = false
 
 [dependencies]
-keyring = "3.6"
+# OS stores only: Credential Manager, Keychain, and Linux keyutils plus
+# secret-service. crypto-rust encrypts the secret-service bus. No file store.
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
 anyhow = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 zeroize = "1.8"
