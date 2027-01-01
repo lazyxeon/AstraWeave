@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Archetype","ArchetypeId","ArchetypeSignature","ArchetypeStorage"]};
+window.SIDEBAR_ITEMS = {"enum":["ArchetypeBlobError"],"struct":["Archetype","ArchetypeId","ArchetypeSignature","ArchetypeStorage"]};
