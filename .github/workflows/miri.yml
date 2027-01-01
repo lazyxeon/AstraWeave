@@ -2,9 +2,9 @@
 # Runs Miri on unsafe-heavy crates to detect undefined behavior.
 # Schedule: Weekly (Saturday 2 AM UTC)
 # Pull requests that touch BlobVec, SparseSet, Archetype, ComponentMeta,
-# or system_param also run the ECS hot-path job. The nightly channel is
-# .github/rust-nightly-channel (#560). The unguarded
-# --test archetype_blob_soundness step lands with #885.
+# system_param, or tests/archetype_blob_soundness.rs also run the ECS
+# hot-path job. The nightly channel is .github/rust-nightly-channel (#560).
+# That job also runs the unguarded --test archetype_blob_soundness step.
 #
 # Miri detects:
 # - Out-of-bounds memory access, use-after-free
@@ -36,6 +36,7 @@ on:
       - 'astraweave-ecs/src/archetype.rs'
       - 'astraweave-ecs/src/component_meta.rs'
       - 'astraweave-ecs/src/system_param.rs'
+      - 'astraweave-ecs/tests/archetype_blob_soundness.rs'
       - '.github/workflows/miri.yml'
       - '.github/rust-nightly-channel'
       - '.github/actions/rust-nightly/**'
@@ -160,6 +161,12 @@ jobs:
         run: |
           cargo +$AW_NIGHTLY miri test -p astraweave-ecs --lib -- \
             blob_vec:: sparse_set:: archetype:: component_meta:: system_param:: component_meta_mutation_tests --test-threads=1
+        env:
+          MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
+
+      - name: Run Miri on archetype_blob_soundness
+        run: |
+          cargo +$AW_NIGHTLY miri test -p astraweave-ecs --test archetype_blob_soundness -- --test-threads=1
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
 

@@ -32,17 +32,42 @@ use crate::Component;
 /// - Stores layout for proper allocation
 /// - Stores drop function for correct cleanup
 /// - Stores clone function for archetype transitions
+///
+/// Fields are private so safe callers cannot forge a `ComponentMeta` whose
+/// layout, drop, or clone functions disagree with [`Self::type_id`]. Construct
+/// values only through [`Self::of`].
+///
+/// ```compile_fail
+/// use astraweave_ecs::component_meta::ComponentMeta;
+///
+/// let mut meta = ComponentMeta::of::<u32>();
+/// meta.layout = std::alloc::Layout::new::<u8>();
+/// ```
+///
+/// ```compile_fail
+/// use astraweave_ecs::component_meta::ComponentMeta;
+///
+/// let _forged = ComponentMeta {
+///     type_id: std::any::TypeId::of::<u8>(),
+///     layout: std::alloc::Layout::new::<u8>(),
+///     drop_fn: None,
+///     clone_fn: |_, _| {},
+///     type_name: "u8",
+/// };
+/// ```
 #[derive(Clone)]
 pub struct ComponentMeta {
+    /// Concrete type this metadata was created for.
+    type_id: TypeId,
     /// Memory layout of the component type
-    pub layout: Layout,
+    layout: Layout,
     /// Drop function (None for types that don't need drop)
-    pub drop_fn: Option<unsafe fn(*mut u8)>,
+    drop_fn: Option<unsafe fn(*mut u8)>,
     /// Clone function for copying during archetype transitions
     /// Takes (src, dst) pointers
-    pub clone_fn: unsafe fn(*const u8, *mut u8),
+    clone_fn: unsafe fn(*const u8, *mut u8),
     /// Human-readable type name for debugging
-    pub type_name: &'static str,
+    type_name: &'static str,
 }
 
 impl ComponentMeta {
@@ -56,10 +81,12 @@ impl ComponentMeta {
     /// struct Position { x: f32, y: f32 }
     ///
     /// let meta = ComponentMeta::of::<Position>();
-    /// assert_eq!(meta.layout.size(), std::mem::size_of::<Position>());
+    /// assert_eq!(meta.layout().size(), std::mem::size_of::<Position>());
+    /// assert_eq!(meta.type_id(), std::any::TypeId::of::<Position>());
     /// ```
     pub fn of<T: Component + Clone>() -> Self {
         Self {
+            type_id: TypeId::of::<T>(),
             layout: Layout::new::<T>(),
             drop_fn: if std::mem::needs_drop::<T>() {
                 Some(Self::drop_fn_impl::<T>)
@@ -69,6 +96,39 @@ impl ComponentMeta {
             clone_fn: Self::clone_fn_impl::<T>,
             type_name: std::any::type_name::<T>(),
         }
+    }
+
+    /// `TypeId` of the component type this metadata describes.
+    #[inline]
+    pub fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
+    /// Memory layout of the component type.
+    #[inline]
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Drop function, or `None` when the type does not need drop.
+    #[inline]
+    pub fn drop_fn(&self) -> Option<unsafe fn(*mut u8)> {
+        self.drop_fn
+    }
+
+    /// Clone function used during archetype transitions.
+    ///
+    /// Calling the returned function is unsafe: `src` and `dst` must point to
+    /// valid storage for the type identified by [`Self::type_id`].
+    #[inline]
+    pub fn clone_fn(&self) -> unsafe fn(*const u8, *mut u8) {
+        self.clone_fn
+    }
+
+    /// Human-readable type name for debugging.
+    #[inline]
+    pub fn type_name(&self) -> &'static str {
+        self.type_name
     }
 
     /// Drop function implementation for type T.
@@ -98,6 +158,12 @@ impl ComponentMeta {
     /// Create a BlobVec with pre-allocated capacity.
     pub fn create_blob_vec_with_capacity(&self, capacity: usize) -> BlobVec {
         BlobVec::from_layout_with_capacity(self.layout, self.drop_fn, capacity)
+    }
+
+    /// Returns true when this metadata was created for `T`.
+    #[inline]
+    pub fn matches_type<T: 'static>(&self) -> bool {
+        self.type_id == TypeId::of::<T>()
     }
 }
 
@@ -168,15 +234,18 @@ mod tests {
     #[test]
     fn test_component_meta_layout() {
         let meta = ComponentMeta::of::<Position>();
-        assert_eq!(meta.layout.size(), std::mem::size_of::<Position>());
-        assert_eq!(meta.layout.align(), std::mem::align_of::<Position>());
-        assert!(meta.drop_fn.is_none()); // Copy type doesn't need drop
+        assert_eq!(meta.layout().size(), std::mem::size_of::<Position>());
+        assert_eq!(meta.layout().align(), std::mem::align_of::<Position>());
+        assert!(meta.drop_fn().is_none()); // Copy type doesn't need drop
+        assert_eq!(meta.type_id(), TypeId::of::<Position>());
+        assert!(meta.matches_type::<Position>());
+        assert!(!meta.matches_type::<Health>());
     }
 
     #[test]
     fn test_component_meta_drop_fn() {
         let meta = ComponentMeta::of::<WithDrop>();
-        assert!(meta.drop_fn.is_some()); // Has Vec, needs drop
+        assert!(meta.drop_fn().is_some()); // Has Vec, needs drop
     }
 
     #[test]
@@ -190,7 +259,7 @@ mod tests {
         let mut dst = std::mem::MaybeUninit::<Health>::uninit();
 
         unsafe {
-            (meta.clone_fn)(
+            (meta.clone_fn())(
                 &src as *const Health as *const u8,
                 dst.as_mut_ptr() as *mut u8,
             );
@@ -217,9 +286,10 @@ mod tests {
 
         let meta = registry.get(TypeId::of::<Position>()).unwrap();
         assert_eq!(
-            meta.type_name,
+            meta.type_name(),
             "astraweave_ecs::component_meta::tests::Position"
         );
+        assert_eq!(meta.type_id(), TypeId::of::<Position>());
 
         assert!(registry.get(TypeId::of::<Health>()).is_none());
     }
