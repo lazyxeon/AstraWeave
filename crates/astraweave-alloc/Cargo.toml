@@ -11,7 +11,7 @@ description = "Opt-in global allocator replacement (mimalloc) for AstraWeave bin
 # mimalloc is MIT-licensed, Microsoft-maintained, works on Windows/Linux/macOS
 # without extra build dependencies. See the mimalloc-rs README for platform
 # caveats. Pinned to the current 0.1.x minor line.
-mimalloc = { version = "0.1", optional = true, default-features = false }
+mimalloc = { version = "3.7", optional = true, default-features = false }
 
 [features]
 default = []
