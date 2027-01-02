@@ -3952,9 +3952,13 @@ fn deadline_miss_stays_on_its_invocation() {
 fn wait_for_exit_stops_when_its_miss_is_already_set() {
     let miss = DeadlineMiss::new();
     miss.note(std::time::Duration::from_secs(4));
+    // Spawn stays outside the timed window. `Command::spawn` cost follows
+    // machine load; on macos-latest the full suite measured 271–368 ms for
+    // this test even though the already-set miss stopped the wait before the
+    // 300 ms limit. The 150 ms bound is the wait, not the spawn.
+    let mut child = ReapedChild::spawn(&mut hang_command());
     let started = std::time::Instant::now();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut child = ReapedChild::spawn(&mut hang_command());
         wait_for_exit_sharing(
             &mut child,
             &miss,
@@ -3969,6 +3973,11 @@ fn wait_for_exit_stops_when_its_miss_is_already_set() {
             .as_ref(),
     );
     assert!(text.contains("sleep still running after 300ms"), "{text}");
+    assert_eq!(
+        child.waits, 1,
+        "an already-set miss polled try_wait {} times",
+        child.waits
+    );
     assert!(
         elapsed < std::time::Duration::from_millis(150),
         "the shared miss waited {elapsed:?}"
